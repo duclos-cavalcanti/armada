@@ -7,7 +7,7 @@
 help:                            ## Show this help
 	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z_-]+:.*?## / { printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
-install:                         ## Install the kit (Brewfile + stow) and fleetc onto PATH
+install:                         ## Install the kit (agents, skills, Claude config) and fleetc onto PATH
 	./install.sh
 
 uninstall:                       ## Uninstall the kit and remove fleetc

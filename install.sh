@@ -55,26 +55,17 @@ check_prereqs() {
         echo "error: expected agents/ and skills/ at repo root ($REPO)." >&2
         exit 1
     fi
-    # The Brewfile gate (the fleet's runtime prereqs, stow among them) applies only to the claude
-    # install — another harness only needs the agents/skills dirs above.
+    # The fleet's runtime prereqs gate only the claude install — another harness only needs the
+    # agents/skills dirs above. The forge's and tracker's CLIs are each project's: preflight checks them.
     [[ "$HARNESS" == "claude" ]] || return 0
-    if ! command -v brew >/dev/null; then
-        echo "error: Homebrew is required for the claude/fleet install." >&2
-        echo "  install: https://brew.sh/" >&2
-        exit 1
-    fi
-    local brewfile="$REPO/Brewfile"
-    if [[ ! -f "$brewfile" ]]; then
-        echo "error: $brewfile not found — cannot verify prerequisites." >&2
-        exit 1
-    fi
-    if ! brew bundle check --no-upgrade --file="$brewfile" >/dev/null 2>&1; then
-        echo "error: Brewfile entries not installed via brew:" >&2
-        brew bundle check --no-upgrade --verbose --file="$brewfile" 2>&1 | sed 's/^/  /' >&2
-        echo >&2
-        echo "  install: brew bundle --file=\"$brewfile\"" >&2
-        exit 1
-    fi
+    local cmd missing=()
+    for cmd in stow tmux jq git sqlite3 claude cargo; do
+        command -v "$cmd" >/dev/null || missing+=("$cmd")
+    done
+    [[ ${#missing[@]} -eq 0 ]] && return 0
+    echo "error: not on PATH: ${missing[*]}" >&2
+    [[ "$(uname -s)" == Darwin ]] && echo "  install: brew bundle --file=\"$REPO/Brewfile\"" >&2
+    exit 1
 }
 
 # ---- Harness resolution ----

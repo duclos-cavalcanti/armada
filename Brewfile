@@ -1,4 +1,4 @@
-# Brewfile — armada prerequisites.
+# Brewfile — armada prerequisites, for macOS (install.sh checks they're on PATH, not how).
 #
 #   $ brew bundle --file=Brewfile
 #
