@@ -38,6 +38,8 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc anchor   <KEY-N> [--reason <why>] [--not-ready]   (hold everything on it: off the frontier, its cogs stopped, its MR disarmed + drafted; --not-ready: a captain's Ready check failed it, and an admiral is convened to groom it)\n  \
      fleetc anchor   --convoy <KEY> | --cog lookout   (a convoy: its captain, so nothing new is dispatched, and every open ticket in it, as above; lookout: every one)\n  \
      fleetc weigh    <KEY-N> | --convoy <KEY> | --cog lookout   (release what anchor held; a convoy: its captain and the tickets its anchor held)\n  \
+     fleetc moor     <KEY-N>   (keep its MR sailing — rebased, reviews answered, CI fixed — but never armed: you merge it)\n  \
+     fleetc unmoor   <KEY-N>   (cast it off: the next sweep arms it)\n  \
      fleetc sink     --cog <kind> [--ticket <KEY-N>|--convoy <KEY>|--iid <N>]   (scuttle — hard teardown)\n  \
      fleetc send     --cog <kind> [--ticket <KEY-N>|--convoy <KEY>|--iid <N>] <message>   (message into the cog's pane)\n  \
      fleetc rework   <KEY-N> [--hand]   (its ACs changed: back to a worker — or a hand — in its worktree, on its MR)\n  \
@@ -62,7 +64,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc rebase   [--iid <N>]       (server-side rebase an MR)\n  \
      fleetc ci       [--iid <N>] [--job <name>]   (the MR's CI: status + each failed job's log excerpt, as JSON; --job: is that job's failure fleet-wide — the same job on up to 15 other open red MRs, newest first, stopping at 2 that fail it too, each with its first failure line)\n  \
      fleetc retry-ci [--iid <N>]       (re-run the MR's failed CI jobs)\n  \
-     fleetc arm      [<KEY-N>]        (arm the ticket's MR to merge once green; refused while held or blocked)\n  \
+     fleetc arm      [<KEY-N>]        (arm the ticket's MR to merge once green; refused while held, moored or blocked)\n  \
      fleetc ticket   [<KEY-N>] [--where]    (a ticket's full text; --where: its URL or file path)\n  \
      fleetc ticket   new --title <t> --type <story|bug|task|epic> [--convoy <KEY>] [--blocked-by <KEY-N>]… [--component <c>]… [--label <l>]… [--points <N>] [--priority <p>] [--fix-version <v>]… [--body <text>|-]   (prints the new key)\n  \
      fleetc ticket   search <query> | --terms <term>… [--convoy <KEY>] [--full]   (the tickets it matches, one line each, or in full; Jira: the query is JQL; --terms: the open tickets whose title or description holds every term, a hyphen read as a space — the duplicate check)\n  \
@@ -144,6 +146,8 @@ fn run() -> Result<()> {
         Some("propose") => propose(&args[1..]),
         Some("proposal") => proposal(&args[1..]),
         Some("arm") => arm(&args[1..]),
+        Some("moor") => moor(&args[1..], true),
+        Some("unmoor") => moor(&args[1..], false),
         Some("settings") => settings(&args[1..]),
         Some("project") => project(),
         Some("cost") => cost(&args[1..]),
@@ -1515,6 +1519,14 @@ fn launch(args: &[String]) -> Result<()> {
 fn arm(args: &[String]) -> Result<()> {
     let ticket = ticket_or_own(args, "arm")?;
     post_and_print("/arm", &wire::ArmCmd { ticket })
+}
+
+/// `fleetc moor <KEY-N>` — keep the ticket's MR sailing (its sailor rebases, answers reviews, fixes
+/// CI) but never armed: fleetd disarms it and `arm` refuses. `fleetc unmoor` casts it off.
+fn moor(args: &[String], moored: bool) -> Result<()> {
+    let verb = if moored { "moor" } else { "unmoor" };
+    let [key] = args else { bail!("usage: fleetc {verb} <KEY-N>") };
+    post_and_print("/moor", &wire::MoorCmd { ticket: ticket_key(key, verb)?, moored })
 }
 
 /// `fleetc ticket <KEY-N> | new … | block|unblock … | relate|unrelate … | epic … | edit … | comment …` — read or write tickets through

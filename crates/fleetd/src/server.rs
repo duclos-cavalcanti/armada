@@ -166,6 +166,7 @@ fn loop_route(method: Option<&str>, path: Option<&str>, request: &str, cmds: &Se
         (Some("POST"), Some("/memory")) => handle_memory(request, cmds),
         (Some("POST"), Some("/launch")) => handle_launch(request, cmds, deployment),
         (Some("POST"), Some("/arm")) => handle_arm(request, cmds),
+        (Some("POST"), Some("/moor")) => handle_moor(request, cmds),
         (Some("POST"), Some("/ticket-link")) => handle_ticket_link(request, cmds),
         (Some("POST"), Some("/ticket-epic")) => handle_ticket_epic(request, cmds),
         (Some("POST"), Some("/ticket-edit")) => handle_ticket_edit(request, cmds),
@@ -588,6 +589,28 @@ fn handle_arm(request: &str, cmds: &Sender<Command>) -> String {
     }
     match reply_rx.recv() {
         Ok(Ok(())) => http_response("200 OK", "text/plain", "armed"),
+        Ok(Err(e)) => http_response("409 Conflict", "text/plain", &e),
+        Err(_) => http_response("503 Service Unavailable", "text/plain", "no reply from writer"),
+    }
+}
+
+/// `POST /moor` — moor a ticket's MR (kept sailing, never armed) or cast it off.
+fn handle_moor(request: &str, cmds: &Sender<Command>) -> String {
+    let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
+    let dto: wire::MoorCmd = match serde_json::from_str(body) {
+        Ok(d) => d,
+        Err(e) => return http_response("400 Bad Request", "text/plain", &format!("bad json: {e}")),
+    };
+    let ticket = match parse_ticket(&dto.ticket) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    if cmds.send(Command::Moor { ticket, moored: dto.moored, reply: reply_tx }).is_err() {
+        return http_response("503 Service Unavailable", "text/plain", "writer unavailable");
+    }
+    match reply_rx.recv() {
+        Ok(Ok(())) => http_response("200 OK", "text/plain", if dto.moored { "moored" } else { "cast off" }),
         Ok(Err(e)) => http_response("409 Conflict", "text/plain", &e),
         Err(_) => http_response("503 Service Unavailable", "text/plain", "no reply from writer"),
     }
@@ -1236,7 +1259,7 @@ mod tests {
             let refused = route("POST", here).expect(here);
             assert!(refused.starts_with("HTTP/1.1 400"), "{here} is answered here, its empty body refused: {refused}");
         }
-        for ledger_write in ["/status", "/launch", "/arm", "/ticket-edit", "/ticket-link", "/ticket-epic", "/propose"] {
+        for ledger_write in ["/status", "/launch", "/arm", "/moor", "/ticket-edit", "/ticket-link", "/ticket-epic", "/propose"] {
             assert!(route("POST", ledger_write).is_none(), "{ledger_write} goes to the loop");
         }
         let _ = std::fs::remove_file(&path);
@@ -1461,7 +1484,7 @@ mod tests {
                     Command::LinkTicket { reply, .. }
                     | Command::EditTicket { reply, .. }
                     | Command::SetEpic { reply, .. } => { let _ = reply.send(Ok(())); }
-                    Command::Arm { reply, .. } => { let _ = reply.send(Ok(())); }
+                    Command::Arm { reply, .. } | Command::Moor { reply, .. } => { let _ = reply.send(Ok(())); }
                 }
             }
         });
@@ -1519,7 +1542,7 @@ mod tests {
                     Command::LinkTicket { reply, .. }
                     | Command::EditTicket { reply, .. }
                     | Command::SetEpic { reply, .. } => { let _ = reply.send(Ok(())); }
-                    Command::Arm { reply, .. } => { let _ = reply.send(Ok(())); }
+                    Command::Arm { reply, .. } | Command::Moor { reply, .. } => { let _ = reply.send(Ok(())); }
                 }
             }
         });

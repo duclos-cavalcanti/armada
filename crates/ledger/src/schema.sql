@@ -95,6 +95,13 @@ CREATE TABLE IF NOT EXISTS hand_tickets (
     marked_at TEXT NOT NULL
 );
 
+-- Tickets the operator moors (`fleetc moor`): its MR is kept sailing (rebased, reviews answered,
+-- CI fixed) but never armed — the operator merges it.
+CREATE TABLE IF NOT EXISTS moored_tickets (
+    ticket    TEXT PRIMARY KEY REFERENCES tickets(key),
+    moored_at TEXT NOT NULL
+);
+
 -- The lookouts' own control row: the hold over the whole review loop has no existing row to hang
 -- on, so this one-row table IS its home. `anchored_at` = operator anchor on the review loop (NULL =
 -- under way), which reconcile's lookout launch gate reads. One row, seeded at init.

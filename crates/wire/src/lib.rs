@@ -196,6 +196,13 @@ pub struct ArmCmd {
     pub ticket: String,
 }
 
+/// Moor a ticket's MR (`POST /moor`, `fleetc moor` / `unmoor`): `moored` = kept sailing, never armed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoorCmd {
+    pub ticket: String,
+    pub moored: bool,
+}
+
 /// Create a ticket (`POST /ticket-new`, `fleetc ticket new`): the tracker picks the key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TicketNewCmd {

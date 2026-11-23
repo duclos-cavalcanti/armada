@@ -66,6 +66,7 @@ pub enum Command {
     Forget { id: String, reply: UrlReply },               // drop one → what it holds
     Launch { launch: Launch, reply: UrlReply }, // an action: open a ticket's MR (forge)
     Arm { ticket: TicketKey, reply: Reply }, // an action: arm the ticket's MR, unless held/blocked (forge)
+    Moor { ticket: TicketKey, moored: bool, reply: Reply }, // keep its MR sailing but never armed, or cast it off
     LinkTicket { ticket: TicketKey, other: TicketKey, link: domain::TicketLink, on: bool, captain: Option<ConvoyKey>, reply: Reply }, // an action: add or remove a link (tracker, + ledger)
     EditTicket { ticket: TicketKey, description: String, amend: Option<Amend>, reply: Reply }, // an action: replace its description (tracker)
     SetEpic { ticket: TicketKey, epic: ConvoyKey, reply: Reply }, // an action: move it under an epic (tracker, + ledger)
@@ -356,6 +357,10 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
         }
         Command::Arm { ticket, reply } => {
             let _ = reply.send(arm(ledger, forge, &ticket, cfg.forge.auto_merge).map_err(|e| format!("{e:#}")));
+        }
+        Command::Moor { ticket, moored, reply } => {
+            let res = ensure_ticket(ledger, tracker, &ticket).and_then(|()| moor(ledger, forge, &ticket, moored));
+            let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
         Command::LinkTicket { ticket, other, link, on, captain, reply } => {
             let res = match &captain {
@@ -838,6 +843,7 @@ fn waiting_on(ledger: &Ledger, blockers: &[TicketKey]) -> Result<Vec<TicketKey>>
 fn arm(ledger: &Ledger, forge: &dyn Forge, key: &TicketKey, merges: bool) -> Result<()> {
     let ticket = TicketRepo::get(ledger, key)?.ok_or_else(|| anyhow!("{}: not on the board", key.0))?;
     anyhow::ensure!(!ticket.held, "{} is anchored — not arming (fleetc weigh it first)", key.0);
+    anyhow::ensure!(!TicketRepo::is_moored(ledger, key)?, "{} is moored — not arming (fleetc unmoor it to land)", key.0);
     let open = reconcile::open_blockers(ledger, &ticket.blocked_by)?;
     if !open.is_empty() {
         let keys: Vec<&str> = open.iter().map(|b| b.0.as_str()).collect();
@@ -851,6 +857,20 @@ fn arm(ledger: &Ledger, forge: &dyn Forge, key: &TicketKey, merges: bool) -> Res
         .ok_or_else(|| anyhow!("{}: no open MR to arm", key.0))?;
     forge.arm_merge(ship.iid)?;
     refresh(ledger, forge, &ship);
+    Ok(())
+}
+
+/// Moor a ticket — its MR keeps its sailor (rebase, parley, repair) but `arm` refuses it — or cast
+/// it off. Mooring disarms an armed MR; casting off clears `swept`, so the next pass sweeps and arms.
+fn moor(ledger: &Ledger, forge: &dyn Forge, key: &TicketKey, moored: bool) -> Result<()> {
+    TicketRepo::set_moored(ledger, key, moored, &now_rfc3339())?;
+    let Some(ship) = open_ship(ledger, key)? else { return Ok(()) };
+    if moored {
+        forge.disarm(ship.iid).with_context(|| format!("moored, but disarming !{} failed", ship.iid))?;
+        refresh(ledger, forge, &ship);
+    } else {
+        ShipRepo::set_swept(ledger, &ship.id, None)?;
+    }
     Ok(())
 }
 
@@ -2788,6 +2808,43 @@ mod tests {
         assert_eq!(*forge.armed.borrow(), vec![7], "armed only once clear");
         let snap = ShipRepo::snapshot(&db, &db.armada().unwrap()[0].id).unwrap().unwrap();
         assert!(snap.armed, "the ledger shows the arm at once, not at the next sync");
+    }
+
+    #[test]
+    fn a_moored_ticket_is_disarmed_and_never_armed_until_cast_off() {
+        let db = Ledger::in_memory().unwrap();
+        sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-2", TicketStatus::InQa)]), "now").unwrap();
+        let key = TicketKey("PROJ-2".into());
+        let ship = Ship {
+            id: ShipId(0),
+            ticket: Some(key.clone()),
+            iid: 7,
+            url: "u".into(),
+            target: "main".into(),
+            source: String::new(),
+            pilot: "me".into(),
+            created_at: "t".into(),
+            ended_at: None,
+            swept: None,
+            reviewed: None,
+            rounds: 0, trials: 0,
+        };
+        ShipRepo::upsert(&db, &ship).unwrap();
+        ShipRepo::set_swept(&db, &db.armada().unwrap()[0].id, Some("fp")).unwrap();
+        let forge = FakeForge::default();
+        let swept = |db: &Ledger| db.armada().unwrap()[0].swept.clone();
+
+        moor(&db, &forge, &key, true).unwrap();
+        assert_eq!(*forge.disarmed.borrow(), vec![7], "an armed MR mustn't merge once moored");
+        assert!(forge.drafted.borrow().is_empty(), "kept ready for review, not drafted");
+        assert_eq!(swept(&db).as_deref(), Some("fp"), "its sailor keeps the sweep it had");
+        let e = arm(&db, &forge, &key, true).unwrap_err().to_string();
+        assert!(e.contains("is moored"), "{e}");
+
+        moor(&db, &forge, &key, false).unwrap();
+        assert_eq!(swept(&db), None, "cast off: the next pass sweeps, and arms");
+        arm(&db, &forge, &key, true).unwrap();
+        assert_eq!(*forge.armed.borrow(), vec![7]);
     }
 
     #[test]
