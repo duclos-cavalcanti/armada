@@ -129,6 +129,8 @@ pub struct Fleet {
     pub board: Vec<Ticket>,
     /// Why each held ticket is held (its key → the hold's reason, `""` when none was given).
     pub held_reasons: HashMap<String, String>,
+    /// The moored tickets (`fleetc moor`): their MRs kept sailing, never armed.
+    pub moored: HashSet<String>,
     pub armada: Vec<ShipRow>,
     pub convoys: Vec<Convoy>,
     /// The open convoys' critical paths: each goal and every ticket of its convoy it waits on.
@@ -222,6 +224,12 @@ impl Fleet {
         let mut held_reasons = HashMap::new();
         for t in board.iter().filter(|t| t.held) {
             held_reasons.insert(t.key.0.clone(), db.held_reason(&t.key)?.unwrap_or_default());
+        }
+        let mut moored = HashSet::new();
+        for t in &board {
+            if TicketRepo::is_moored(&db, &t.key)? {
+                moored.insert(t.key.0.clone());
+            }
         }
 
         let orders = OrderRepo::queue(&db)?;
@@ -320,6 +328,7 @@ impl Fleet {
             admirals,
             board,
             held_reasons,
+            moored,
             armada,
             convoys,
             critical,

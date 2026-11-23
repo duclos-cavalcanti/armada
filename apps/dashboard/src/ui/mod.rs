@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
 use ratatui::Frame;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How long a notice stays up.
 const NOTICE_SECS: u64 = 5;
@@ -199,7 +199,8 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
                 .iter()
                 .map(|c| {
                     let t = c.session.ticket.as_ref();
-                    builder_row(c, f.is_up(c), f.ship_of(t), ticket_convoy_cell(f.convoy_of(t), f.on_path(t)))
+                    let moored = t.is_some_and(|t| f.moored.contains(&t.0));
+                    builder_row(c, f.is_up(c), f.ship_of(t), ticket_convoy_cell(f.convoy_of(t), f.on_path(t)), moored)
                 })
                 .collect(),
         ),
@@ -226,7 +227,8 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
                     let admiral = r.ship.ticket.as_ref().and_then(|t| f.admirals.get(t)).map(String::as_str);
                     let t = r.ship.ticket.as_ref();
                     let held = t.is_some_and(|t| f.held_reasons.contains_key(&t.0));
-                    landing_row(r, r.sailor.as_ref().is_some_and(|s| f.is_up(s)), ticket_convoy_cell(f.convoy_of(t), f.on_path(t)), admiral, held)
+                    let moored = t.is_some_and(|t| f.moored.contains(&t.0));
+                    landing_row(r, r.sailor.as_ref().is_some_and(|s| f.is_up(s)), ticket_convoy_cell(f.convoy_of(t), f.on_path(t)), admiral, held, moored)
                 })
                 .collect(),
         ),
@@ -239,7 +241,7 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
         Pane::Tickets => (
             format!(" board · {} tickets ", f.board.len()),
             None,
-            ticket_rows(&f.board, &f.held_reasons),
+            ticket_rows(&f.board, &f.held_reasons, &f.moored),
         ),
         Pane::Convoys => (
             format!(" Convoys · {} open ", f.convoys.len()),
@@ -320,7 +322,7 @@ fn order_row(o: &OrderRow, convoy: (String, usize, Style)) -> Line<'static> {
     ])
 }
 
-fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, usize, Style)) -> Line<'static> {
+fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, usize, Style), moored: bool) -> Line<'static> {
     let s = &c.session;
     let state = c.state.clone().unwrap_or_else(|| "·".into());
     // An anchored builder shows ⚓ before its state, as an anchored ship does.
@@ -333,7 +335,7 @@ fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, us
         None => ("—".into(), ("—".into(), dim())),
     };
     cells(vec![
-        ticket_cell(s.ticket.as_ref(), ship.and_then(|r| r.snapshot.as_ref())),
+        ticket_cell(s.ticket.as_ref(), ship.and_then(|r| r.snapshot.as_ref()), moored),
         convoy,
         (s.kind.as_str().into(), 7, Style::default()),
         (state, 13, state_style),
@@ -344,7 +346,7 @@ fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, us
     ])
 }
 
-fn landing_row(r: &LandingRow, up: bool, convoy: (String, usize, Style), admiral: Option<&str>, held: bool) -> Line<'static> {
+fn landing_row(r: &LandingRow, up: bool, convoy: (String, usize, Style), admiral: Option<&str>, held: bool, moored: bool) -> Line<'static> {
     let snap = r.snapshot.as_ref();
     // An ended sailor's last word stays visible, dimmed: the ship is at rest. An anchored ticket
     // shows ⚓ before it, whatever its sailor last said: no sailor sweeps it until it's weighed.
@@ -378,7 +380,7 @@ fn landing_row(r: &LandingRow, up: bool, convoy: (String, usize, Style), admiral
         None => "—".into(),
     };
     cells(vec![
-        ticket_cell(r.ship.ticket.as_ref(), snap),
+        ticket_cell(r.ship.ticket.as_ref(), snap, moored),
         convoy,
         (sailor, 15, sailor_style),
         // An admiral convened on its confirmed escalation: `e` switches to it.
@@ -463,14 +465,18 @@ fn ship_rows(app: &App) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// One line per ticket; an anchored one shows `⚓ <reason>`, one waiting on open blockers `⛔ <keys>`.
-fn ticket_rows(board: &[Ticket], held_reasons: &HashMap<String, String>) -> Vec<Line<'static>> {
+/// One line per ticket; a moored one shows `🪢`, one waiting on open blockers `⛔ <keys>`, an
+/// anchored one `⚓ <reason>`.
+fn ticket_rows(board: &[Ticket], held_reasons: &HashMap<String, String>, moored: &HashSet<String>) -> Vec<Line<'static>> {
     board
         .iter()
         .map(|t| {
             let status = t.status.map(|s| s.as_str().to_string()).unwrap_or_else(|| "—".into());
             let convoy = t.convoy.as_ref().map(|c| c.0.clone()).unwrap_or_default();
             let mut gate = String::new();
+            if moored.contains(&t.key.0) {
+                gate += " 🪢";
+            }
             let waiting = open_blockers(t, board);
             if !waiting.is_empty() {
                 gate += &format!(" ⛔ {}", waiting.join(", "));
@@ -543,11 +549,17 @@ fn convoy_style(no: Option<i64>) -> Style {
     }
 }
 
-/// A ticket's key, `📝` beside it when a reviewer requested changes on its MR.
-fn ticket_cell(ticket: Option<&domain::TicketKey>, snap: Option<&ShipSnapshot>) -> (String, usize, Style) {
-    let key = ticket.map_or_else(|| "—".into(), |t| t.0.clone());
-    let changes = snap.is_some_and(|s| s.merge_status.as_deref() == Some("requested_changes"));
-    (if changes { format!("{key} 📝") } else { key }, 12, Style::default())
+/// A ticket's key, `🪢` beside it when it's moored (its MR never armed), `📝` when a reviewer
+/// requested changes on its MR.
+fn ticket_cell(ticket: Option<&domain::TicketKey>, snap: Option<&ShipSnapshot>, moored: bool) -> (String, usize, Style) {
+    let mut key = ticket.map_or_else(|| "—".into(), |t| t.0.clone());
+    if moored {
+        key += " 🪢";
+    }
+    if snap.is_some_and(|s| s.merge_status.as_deref() == Some("requested_changes")) {
+        key += " 📝";
+    }
+    (key, 12, Style::default())
 }
 
 /// A ticket's convoy cell (`#N`), starred when the ticket is on its convoy's critical path.
@@ -885,6 +897,7 @@ mod tests {
     fn a_wide_glyph_keeps_its_column() {
         let width = |t: &str| cells(vec![(t.into(), 12, Style::default())]).width();
         assert_eq!(width("ARMT-1 📝"), width("ARMT-1"));
+        assert_eq!(width("ARMT-1 🪢 📝"), width("ARMT-1"));
         assert_eq!(width("⚓ sleeping"), width("sleeping"));
     }
 }

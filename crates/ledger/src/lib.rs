@@ -534,7 +534,11 @@ impl TicketRepo for Ledger {
     }
 
     fn is_moored(&self, key: &TicketKey) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM moored_tickets WHERE ticket = ?1)", params![key.0], |r| r.get(0))?)
+        // Read-only readers can run ahead of fleetd's schema: a ledger without the table moors nothing.
+        match self.conn.query_row("SELECT EXISTS (SELECT 1 FROM moored_tickets WHERE ticket = ?1)", params![key.0], |r| r.get(0)) {
+            Err(rusqlite::Error::SqliteFailure(_, Some(m))) if m.contains("no such table") => Ok(false),
+            r => Ok(r?),
+        }
     }
 
     fn set_held(&self, key: &TicketKey, held: bool, reason: Option<&str>, at: &str) -> Result<()> {
