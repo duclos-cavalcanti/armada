@@ -59,6 +59,7 @@ pub trait ShipRepo {
     fn get_by_iid(&self, iid: i64) -> Result<Option<Ship>>;
     /// The armada — all open ships (ours + allies).
     fn armada(&self) -> Result<Vec<Ship>>;
+    fn merged_from(&self, branch: &str) -> Result<Option<Ship>>;
     fn sync_snapshot(&self, snap: &ShipSnapshot) -> Result<()>;
     fn snapshot(&self, id: &ShipId) -> Result<Option<ShipSnapshot>>;
     /// When the ship's review threads last moved (opened or resolved), as the syncs saw it: a sailor
@@ -258,6 +259,7 @@ pub trait Forge {
     /// Rewrite an open MR's title + description — a relaunch, after a rework changed its ticket. Its
     /// draft state stays as it is: drafting is `set_draft`'s.
     fn describe_mr(&self, iid: i64, title: &str, description: &str) -> Result<()>;
+    fn retarget(&self, iid: i64, target: &str) -> Result<()>;
     /// The MR's CI: its status and every failed job with its log tail (child pipelines included).
     fn ci(&self, iid: i64) -> Result<CiReport>;
     /// The ref an MR's head can be fetched by from `origin` (GitHub `pull/N/head`, GitLab

@@ -1537,6 +1537,18 @@ impl ShipRepo for Ledger {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    fn merged_from(&self, branch: &str) -> Result<Option<Ship>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT s.* FROM ships s JOIN ship_snapshots ss ON ss.ship_id = s.id
+                 WHERE s.source = ?1 AND ss.state = 'merged' ORDER BY s.ended_at DESC LIMIT 1",
+                params![branch],
+                row_to_ship,
+            )
+            .optional()?)
+    }
+
     fn sync_snapshot(&self, s: &ShipSnapshot) -> Result<()> {
         self.conn.execute(
             "INSERT INTO ship_snapshots(ship_id, title, state, head_sha, has_conflicts, open_threads, total_threads,

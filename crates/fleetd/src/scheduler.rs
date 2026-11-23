@@ -1639,6 +1639,9 @@ mod tests {
             self.noted.borrow_mut().push((iid, title.into()));
             Ok(())
         }
+        fn retarget(&self, _: i64, _: &str) -> Result<()> {
+            Ok(())
+        }
         fn request_review(&self, _: &TicketKey) -> Result<Vec<String>> {
             Ok(vec![])
         }

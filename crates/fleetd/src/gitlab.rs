@@ -297,6 +297,14 @@ impl Forge for GlabForge {
         Ok(())
     }
 
+    fn retarget(&self, iid: i64, target: &str) -> Result<()> {
+        let out = Command::new("glab")
+            .args(["mr", "update", &iid.to_string(), "-R", &self.repo()?, "--target-branch", target])
+            .output_within(crate::proc::API)?;
+        ensure!(out.status.success(), "glab mr update --target-branch failed: {}", crate::preflight::one_line(&out.stderr));
+        Ok(())
+    }
+
     fn close_mr(&self, iid: i64) -> Result<()> {
         let mr: serde_json::Value =
             serde_json::from_str(&self.api(&format!("projects/{}/merge_requests/{iid}", self.project))?)?;

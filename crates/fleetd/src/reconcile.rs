@@ -570,6 +570,36 @@ fn tend_blocks<F: Forge + ?Sized>(ledger: &Ledger, forge: &F) -> Result<()> {
     Ok(())
 }
 
+fn tend_targets<F: Forge + ?Sized>(ledger: &Ledger, forge: &F) -> Result<()> {
+    let armada = ledger.armada()?;
+    for ship in &armada {
+        let Some(ticket) = &ship.ticket else { continue };
+        if OrderRepo::get(ledger, ticket)?.is_none() || armada.iter().any(|s| s.source == ship.target) {
+            continue;
+        }
+        let Some(parent) = ledger.merged_from(&ship.target)? else { continue };
+        let blockers = TicketRepo::get(ledger, ticket)?.map(|t| t.blocked_by).unwrap_or_default();
+        if !parent.ticket.as_ref().is_some_and(|p| blockers.contains(p)) {
+            continue;
+        }
+        let retargeted = forge.snapshot(ship.iid).and_then(|mut live| {
+            let stale = live.target == ship.target;
+            if stale {
+                forge.retarget(ship.iid, &parent.target)?;
+                live.target = parent.target.clone();
+            }
+            crate::sync::record_ship(ledger, live, &now_rfc3339())?;
+            Ok(stale)
+        });
+        match retargeted {
+            Ok(true) => tracing::info!("!{}: {} merged in !{}, retargeted to {}", ship.iid, ship.target, parent.iid, parent.target),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("!{} not retargeted to {}: {e:#}", ship.iid, parent.target),
+        }
+    }
+    Ok(())
+}
+
 /// Ready = To Do, not held, and every blocker is terminal (Done/Cancelled). The absorbed
 /// `candidate` frontier — `pub(crate)` so the convoy view reuses the one definition. Kept
 /// lightweight (no armada) for the hot spawn-gate path; the richer `classify` builds on it.
@@ -848,6 +878,7 @@ pub fn tick<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
     if forge.stacks() {
         tend_blocks(ledger, forge)?;
     }
+    tend_targets(ledger, forge)?;
     ledger.append(
         &now_rfc3339(),
         EventKind::TickRan,
@@ -2655,10 +2686,16 @@ mod tests {
         snapshot: RefCell<Option<ForgeShip>>,
         review_requested: RefCell<Vec<String>>, // tickets request_review was called for
         blocks: RefCell<Vec<(i64, Vec<i64>)>>,  // the sync_blocks calls
+        retargets: RefCell<Vec<(i64, String)>>,
     }
     impl FakeForge {
         fn new() -> Self {
-            Self { snapshot: RefCell::new(None), review_requested: RefCell::new(vec![]), blocks: RefCell::new(vec![]) }
+            Self {
+                snapshot: RefCell::new(None),
+                review_requested: RefCell::new(vec![]),
+                blocks: RefCell::new(vec![]),
+                retargets: RefCell::new(vec![]),
+            }
         }
     }
     impl Forge for FakeForge {
@@ -2704,6 +2741,10 @@ mod tests {
             Ok("https://x/1".into())
         }
         fn describe_mr(&self, _: i64, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn retarget(&self, iid: i64, target: &str) -> Result<()> {
+            self.retargets.borrow_mut().push((iid, target.into()));
             Ok(())
         }
         fn ci(&self, _: i64) -> Result<domain::CiReport> {
@@ -3982,6 +4023,84 @@ mod tests {
         db.sync_snapshot(&snap).unwrap();
         tick(&db, &tracker, &host, &forge, &[], "/project", &LIVE).unwrap();
         assert_eq!(forge.blocks.borrow().len(), 1, "declared as wanted: no forge call");
+    }
+
+    fn target(db: &Ledger, iid: i64, target: &str) {
+        let mut s = db.get_by_iid(iid).unwrap().unwrap();
+        s.target = target.into();
+        ShipRepo::upsert(db, &s).unwrap();
+    }
+
+    #[test]
+    fn a_stacked_child_is_retargeted_once_its_parent_merges() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
+        ticket(&db, "PROJ-2", TicketStatus::InProgress, false, vec!["PROJ-1"]);
+        order_wt(&db, "PROJ-2", true, Some("/wt"));
+        ship(&db, 101, "PROJ-1", ShipState::Open);
+        ship(&db, 102, "PROJ-2", ShipState::Open);
+        target(&db, 102, "feature/PROJ-1");
+        let (tracker, host, forge) = (FakeTracker::new(), FakeHost::new(), FakeForge::new());
+        *forge.snapshot.borrow_mut() = Some(live(102, "PROJ-2", "feature/PROJ-1"));
+        tick(&db, &tracker, &host, &forge, &[], "/project", &LIVE).unwrap();
+        assert!(forge.retargets.borrow().is_empty(), "the parent is still open");
+
+        merge(&db, 101);
+        tick(&db, &tracker, &host, &forge, &[], "/project", &DRY).unwrap();
+        assert!(forge.retargets.borrow().is_empty(), "a dry run touches no forge");
+        tick(&db, &tracker, &host, &forge, &[], "/project", &LIVE).unwrap();
+        assert_eq!(*forge.retargets.borrow(), vec![(102, "master".to_string())]);
+        assert_eq!(db.get_by_iid(102).unwrap().unwrap().target, "master");
+    }
+
+    #[test]
+    fn a_child_the_forge_already_moved_is_only_recorded() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::Done, false, vec![]);
+        ticket(&db, "PROJ-2", TicketStatus::InProgress, false, vec!["PROJ-1"]);
+        order_wt(&db, "PROJ-2", true, Some("/wt"));
+        ship(&db, 101, "PROJ-1", ShipState::Open);
+        ship(&db, 102, "PROJ-2", ShipState::Open);
+        target(&db, 102, "feature/PROJ-1");
+        merge(&db, 101);
+        let (tracker, host, forge) = (FakeTracker::new(), FakeHost::new(), FakeForge::new());
+        *forge.snapshot.borrow_mut() = Some(live(102, "PROJ-2", "master"));
+        tick(&db, &tracker, &host, &forge, &[], "/project", &LIVE).unwrap();
+        assert!(forge.retargets.borrow().is_empty());
+        assert_eq!(db.get_by_iid(102).unwrap().unwrap().target, "master");
+    }
+
+    #[test]
+    fn a_child_of_a_branch_its_ticket_does_not_wait_on_stays_put() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::Done, false, vec![]);
+        ticket(&db, "PROJ-2", TicketStatus::InProgress, false, vec![]);
+        order_wt(&db, "PROJ-2", true, Some("/wt"));
+        ship(&db, 101, "PROJ-1", ShipState::Open);
+        ship(&db, 102, "PROJ-2", ShipState::Open);
+        target(&db, 102, "feature/PROJ-1");
+        merge(&db, 101);
+        let (tracker, host, forge) = (FakeTracker::new(), FakeHost::new(), FakeForge::new());
+        *forge.snapshot.borrow_mut() = Some(live(102, "PROJ-2", "feature/PROJ-1"));
+        tick(&db, &tracker, &host, &forge, &[], "/project", &LIVE).unwrap();
+        assert!(forge.retargets.borrow().is_empty(), "a long-lived branch once merged is no stack");
+    }
+
+    fn merge(db: &Ledger, iid: i64) {
+        let s = db.get_by_iid(iid).unwrap().unwrap();
+        let mut snap = ShipRepo::snapshot(db, &s.id).unwrap().unwrap();
+        snap.state = ShipState::Merged;
+        db.sync_snapshot(&snap).unwrap();
+        db.retire(&s.id, "t2").unwrap();
+    }
+
+    fn live(iid: i64, key: &str, target: &str) -> ForgeShip {
+        ForgeShip {
+            target: target.into(),
+            source: format!("feature/{key}"),
+            ticket: Some(TicketKey(key.into())),
+            ..forge_ship(iid, "s")
+        }
     }
 
     // ── stand-down (the cold-cog session close) ──────────────────────────────────────

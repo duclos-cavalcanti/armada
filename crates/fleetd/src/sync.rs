@@ -252,6 +252,9 @@ mod tests {
         fn describe_mr(&self, _: i64, _: &str, _: &str) -> Result<()> {
             Ok(())
         }
+        fn retarget(&self, _: i64, _: &str) -> Result<()> {
+            Ok(())
+        }
         fn ci(&self, _: i64) -> Result<domain::CiReport> {
             unimplemented!()
         }
