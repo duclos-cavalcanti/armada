@@ -161,16 +161,13 @@ fn git(checkout: &str) -> Vec<HealthCheck> {
     out.push(verdict("Git", "ref-guard", "the ref guard is linked into the checkout's hooks", HealthStatus::Fail, miss));
 
     let config = git_dir.join("config");
-    let set: Vec<String> = [(Some(config.as_path()), "core.hooksPath"), (None, "core.hooksPath")]
-        .into_iter()
-        .filter_map(|(scope, key)| setting(scope, key).map(|v| format!("{key} = {v} ({})", if scope.is_some() { "the checkout's" } else { "global" })))
-        .collect();
-    let miss = (!set.is_empty()).then(|| format!("{}, so git skips the ref guard: unset it", set.join("; ")));
+    let hooks_path = setting(&config, "core.hooksPath").map(|v| ("the checkout's".to_string(), v)).or_else(|| inherited("core.hooksPath"));
+    let miss = skipped_hooks(checkout, hooks_path);
     out.push(verdict("Git", "hooks-path", "no core.hooksPath lets git skip the ref guard", HealthStatus::Fail, miss));
 
     let carried: Vec<String> = ["core.worktree", "user.name", "user.email"]
         .into_iter()
-        .filter_map(|key| setting(Some(&config), key).map(|v| format!("{key} = {v}")))
+        .filter_map(|key| setting(&config, key).map(|v| format!("{key} = {v}")))
         .collect();
     let miss = (!carried.is_empty())
         .then(|| format!("carries {} (a borrowed .git?): git config --file {} --unset <key>", carried.join(", "), config.display()));
@@ -304,16 +301,33 @@ pub fn lookout_settings() -> String {
         .to_string()
 }
 
-/// One git setting from `file` (the global one when `None`), read with no repository in play, so a
-/// broken `core.worktree` can't stop the read that finds it.
-fn setting(file: Option<&Path>, key: &str) -> Option<String> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir("/").arg("config");
-    match file {
-        Some(f) => cmd.arg("--file").arg(f),
-        None => cmd.arg("--global"),
-    };
-    let out = cmd.args(["--get", key]).output_within(crate::proc::GIT).ok()?;
+/// Why git skips the checkout's `.git/hooks`, given the `core.hooksPath` in effect (its scope and
+/// value): a path elsewhere. One naming the checkout's own hooks skips nothing.
+fn skipped_hooks(checkout: &str, hooks_path: Option<(String, String)>) -> Option<String> {
+    let (scope, path) = hooks_path?;
+    let hooks = Path::new(checkout).join(".git/hooks");
+    if Path::new(checkout).join(&path).canonicalize().ok() == hooks.canonicalize().ok() {
+        return None;
+    }
+    Some(format!("core.hooksPath = {path} ({scope}), so git skips the ref guard: unset it, or set the checkout's to {}", hooks.display()))
+}
+
+/// One git setting from `file`, read with no repository in play, so a broken `core.worktree` can't
+/// stop the read that finds it.
+fn setting(file: &Path, key: &str) -> Option<String> {
+    git_config(&["--file", &file.to_string_lossy(), "--get", key])
+}
+
+/// The setting every repository inherits (system, global, or the command line's, as a host may
+/// set), with its scope.
+fn inherited(key: &str) -> Option<(String, String)> {
+    let v = git_config(&["--show-scope", "--get", key])?;
+    let (scope, value) = v.split_once('\t')?;
+    Some((scope.to_string(), value.to_string()))
+}
+
+fn git_config(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").current_dir("/").arg("config").args(args).output_within(crate::proc::GIT).ok()?;
     let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !v.is_empty()).then_some(v)
 }
@@ -388,6 +402,16 @@ pub(crate) mod tests {
         for name in ["checkout", "ref-guard", "hooks-path", "git-settings", "follows-origin", "worktrees"] {
             assert_eq!(status(&c, name).0, HealthStatus::Ok, "{name}");
         }
+
+        // A hooks path elsewhere skips the guard, whatever its scope; one naming the checkout's own hooks doesn't.
+        let d = skipped_hooks(&checkout, Some(("system".into(), "/opt/host/githooks".into()))).unwrap();
+        assert!(d.contains("/opt/host/githooks (system)"), "{d}");
+        git(&["config", "core.hooksPath", "/opt/host/githooks"]);
+        let (s, d) = status(&checks(&cfg), "hooks-path");
+        assert!(s == HealthStatus::Fail && d.contains("(the checkout's)"), "{d}");
+        git(&["config", "core.hooksPath", &format!("{checkout}/.git/hooks")]);
+        assert_eq!(status(&checks(&cfg), "hooks-path").0, HealthStatus::Ok, "the checkout's own hooks: guarded");
+        git(&["config", "--unset", "core.hooksPath"]);
 
         // Behind origin: the check fast-forwards it.
         let head = |r: &str| String::from_utf8_lossy(&Command::new("git").arg("-C").arg(&checkout).args(["rev-parse", r]).output().unwrap().stdout).trim().to_string();
