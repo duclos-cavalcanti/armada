@@ -190,6 +190,7 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
                 ("Convoy", 7),
                 ("Crew", 7),
                 ("State", 13),
+                ("Admiral", 11),
                 ("Live", 7),
                 ("MR", 7),
                 ("Pipeline", 9),
@@ -200,7 +201,8 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
                 .map(|c| {
                     let t = c.session.ticket.as_ref();
                     let moored = t.is_some_and(|t| f.moored.contains(&t.0));
-                    builder_row(c, f.is_up(c), f.ship_of(t), ticket_convoy_cell(f.convoy_of(t), f.on_path(t)), moored)
+                    let admiral = t.and_then(|t| f.admirals.get(t)).map(String::as_str);
+                    builder_row(c, f.is_up(c), f.ship_of(t), ticket_convoy_cell(f.convoy_of(t), f.on_path(t)), admiral, moored)
                 })
                 .collect(),
         ),
@@ -322,7 +324,7 @@ fn order_row(o: &OrderRow, convoy: (String, usize, Style)) -> Line<'static> {
     ])
 }
 
-fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, usize, Style), moored: bool) -> Line<'static> {
+fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, usize, Style), admiral: Option<&str>, moored: bool) -> Line<'static> {
     let s = &c.session;
     let state = c.state.clone().unwrap_or_else(|| "·".into());
     // An anchored builder shows ⚓ before its state, as an anchored ship does.
@@ -339,6 +341,7 @@ fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, us
         convoy,
         (s.kind.as_str().into(), 7, Style::default()),
         (state, 13, state_style),
+        admiral_cell(admiral),
         live_cell(c.liveness.as_deref(), up),
         (mr, 7, Style::default()),
         (pipe.0, 9, pipe.1),
@@ -383,11 +386,7 @@ fn landing_row(r: &LandingRow, up: bool, convoy: (String, usize, Style), admiral
         ticket_cell(r.ship.ticket.as_ref(), snap, moored),
         convoy,
         (sailor, 15, sailor_style),
-        // An admiral convened on its confirmed escalation: `e` switches to it.
-        match admiral {
-            Some(a) => (a.to_string(), 11, state_style(a)),
-            None => ("—".into(), 11, dim()),
-        },
+        admiral_cell(admiral),
         live,
         (format!("!{}", r.ship.iid), 7, Style::default()),
         (pipe.0, 9, pipe.1),
@@ -790,6 +789,14 @@ fn cells(cols: Vec<(String, usize, Style)>) -> Line<'static> {
         })
         .collect();
     Line::from(spans)
+}
+
+/// An admiral convened on the cog's confirmed escalation, by its state: `e` switches to it.
+fn admiral_cell(admiral: Option<&str>) -> (String, usize, Style) {
+    match admiral {
+        Some(a) => (a.to_string(), 11, state_style(a)),
+        None => ("—".into(), 11, dim()),
+    }
 }
 
 fn header(cols: &[(&str, usize)]) -> Line<'static> {
