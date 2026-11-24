@@ -51,6 +51,12 @@ pub struct Config {
     /// Rulings a ticket may need from the operator, since it was last weighed, before its sailors
     /// stop: at that many, reconcile anchors it and escalates it to the operator instead of a sweep.
     pub max_rulings: u64,
+    /// How long a cog's pane must sit quiet, its last turn ended on an API error, before fleetd
+    /// refloats it (sends `Please continue.`): the first try's wait, each next one ×3.
+    pub refloat_secs: i64,
+    /// Refloats a cog gets per aground run (since it last reported); past them, the health check
+    /// names it. 0 = never refloat.
+    pub refloats: u64,
     /// The project's own review skill (its name, e.g. `mr-review`, run as `/<name> <iid>` from the
     /// project's `.claude/skills/`), which every lookout runs. Unset = the kit's `/fleet-review`.
     pub review_skill: Option<String>,
@@ -181,6 +187,8 @@ impl Default for Config {
             trial_rounds: 5,
             review_settle_secs: 300,
             max_rulings: 6,
+            refloat_secs: 300,
+            refloats: 3,
             review_skill: None,
             groom_skill: None,
             assess_skill: None,

@@ -795,7 +795,7 @@ fn holds_open_ticket(ledger: &Ledger, convoy: &ConvoyKey) -> Result<bool> {
 }
 
 /// An RFC 3339 time, parsed: the ledger's text times vary in their fraction, so never compare them as text.
-fn instant(t: &str) -> Option<time::OffsetDateTime> {
+pub(crate) fn instant(t: &str) -> Option<time::OffsetDateTime> {
     time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
 }
 
@@ -2792,6 +2792,9 @@ mod tests {
         }
         fn last_activity(&self, _name: &str) -> Result<Option<i64>> {
             Ok(None)
+        }
+        fn attached(&self, _: &str) -> Result<bool> {
+            Ok(false)
         }
         fn kill(&self, name: &str) -> Result<()> {
             self.killed.borrow_mut().push(name.into());

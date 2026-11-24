@@ -99,6 +99,8 @@ review_rounds      = 5
 trial_rounds       = 5                 # red pipelines a worker repairs on its MR before it escalates
 review_settle_secs = 300               # how long an MR's review threads hold still before a sailor answers them
 max_rulings        = 6                 # the operator's rulings a ticket may need, since last weighed, before it's anchored + escalated
+refloat_secs       = 300               # a cog aground on an API error, its pane this quiet, gets `Please continue.` (each next try ×3)
+refloats           = 3                 # refloats per aground run before the health check names it; 0 = never
 # review_skill     = "<name>"          # the project's own review skill; unset = /fleet-review
 # groom_skill      = "<name>"          # the project's own grooming skill; unset = /fleet-ready-done
 # assess_skill     = "<name>"          # its read-only readiness check, run before dispatch; unset = /fleet-ready-done

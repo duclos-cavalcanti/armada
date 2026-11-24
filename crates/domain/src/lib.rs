@@ -208,6 +208,7 @@ pub enum EventKind {
     LookoutAnchored, LookoutWeighed,
     TickRan,
     HealthChecked,
+    CogRefloated, // fleetd nudged a cog its last turn's API error left aground
 }
 
 // ── entities (facts) ───────────────────────────────────────────────────────────
@@ -1441,6 +1442,7 @@ impl EventKind {
             EventKind::LookoutWeighed => "lookout_weighed",
             EventKind::TickRan => "tick_ran",
             EventKind::HealthChecked => "health_checked",
+            EventKind::CogRefloated => "cog_refloated",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1479,6 +1481,7 @@ impl EventKind {
             "lookout_weighed" => Some(Self::LookoutWeighed),
             "tick_ran" => Some(Self::TickRan),
             "health_checked" => Some(Self::HealthChecked),
+            "cog_refloated" => Some(Self::CogRefloated),
             _ => None,
         }
     }

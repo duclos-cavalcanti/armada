@@ -5,6 +5,7 @@
 //! derived liveness). The ~5s background poll loop and the UDS `/context` endpoint
 //! are the next increment — this proves the read path end-to-end first.
 
+mod claude;
 mod collector;
 mod config;
 mod crossings;
@@ -19,6 +20,7 @@ mod otlp;
 mod preflight;
 mod proc;
 mod reconcile;
+mod refloat;
 mod scheduler;
 mod server;
 mod settings;
@@ -277,6 +279,9 @@ mod tests {
         fn last_activity(&self, _: &str) -> Result<Option<i64>> {
             // Return an epoch instant `age_secs` in the past.
             Ok(self.age_secs.map(|a| now_epoch() - a))
+        }
+        fn attached(&self, _: &str) -> Result<bool> {
+            Ok(false)
         }
         fn kill(&self, _: &str) -> Result<()> {
             Ok(())

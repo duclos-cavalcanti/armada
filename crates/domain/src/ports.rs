@@ -385,7 +385,16 @@ pub trait SessionHost {
     /// Last observed activity as a unix epoch (seconds); tmux reads `#{window_activity}`.
     /// Epoch (not RFC3339) because it's a transient liveness probe, never stored.
     fn last_activity(&self, name: &str) -> Result<Option<i64>>;
+    /// Someone's attached to the session (an operator in its pane): fleetd leaves it to them.
+    fn attached(&self, name: &str) -> Result<bool>;
     fn kill(&self, name: &str) -> Result<()>;
     fn send(&self, name: &str, text: &str) -> Result<()>;
     fn list(&self) -> Result<Vec<String>>;
+}
+
+/// The harness a cog runs in (Claude Code), read through its transcript.
+pub trait Harness {
+    /// The API error the session's last turn ended on (`None`: it ended otherwise, or its
+    /// transcript can't be read) — a cog run aground, alive at its prompt with nothing to do.
+    fn aground(&self, session: &Session) -> Result<Option<String>>;
 }

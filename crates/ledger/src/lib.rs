@@ -87,6 +87,21 @@ impl Ledger {
             .optional()?)
     }
 
+    /// The session's refloats since it last reported (fleetd's reports on its behalf count, a wake
+    /// among them), oldest first: one aground run's tries, the next run's counted afresh.
+    pub fn refloats(&self, session: &SessionId) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM events WHERE kind = ?1 AND entity_kind = ?2 AND entity_ref = ?3
+               AND seq > COALESCE((SELECT max(seq) FROM events WHERE kind = ?4 AND entity_kind = ?2 AND entity_ref = ?3), 0)
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(
+            params![EventKind::CogRefloated.as_str(), EntityKind::Session.as_str(), session.0.to_string(), EventKind::StatusReported.as_str()],
+            row_to_event,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The convoy's plan history, oldest first: each `ConvoyPlanned` (`payload.plan`: the plan as
     /// set; `null`: cleared). The read behind `fleetc convoy plan`.
     pub fn plan_history(&self, convoy: &ConvoyKey) -> Result<Vec<Event>> {

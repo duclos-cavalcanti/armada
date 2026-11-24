@@ -91,6 +91,11 @@ impl SessionHost for TmuxHost {
         Ok(String::from_utf8_lossy(&out.stdout).trim().parse::<i64>().ok())
     }
 
+    fn attached(&self, name: &str) -> Result<bool> {
+        let out = tmux(&["display-message", "-p", "-t", &target(name), "#{session_attached}"])?;
+        Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().is_ok_and(|n| n > 0))
+    }
+
     fn kill(&self, name: &str) -> Result<()> {
         tmux(&["kill-session", "-t", &target(name)])?;
         Ok(())

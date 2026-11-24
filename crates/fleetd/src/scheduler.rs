@@ -10,7 +10,7 @@
 use crate::config::Config;
 use crate::settings;
 use crate::tmux::TmuxHost;
-use crate::{context, now_rfc3339, reconcile, sync, Snapshot};
+use crate::{context, now_rfc3339, reconcile, refloat, sync, Snapshot};
 use anyhow::{anyhow, bail, Context, Result};
 use domain::ports::{
     CaseRepo, ConvoyRepo, EventLog, Forge, LookoutRepo, MemoryRepo, OrderRepo, ProposalRepo, ReportRepo, SessionHost, SessionRepo,
@@ -188,6 +188,10 @@ pub fn run(
                 }
                 Ok(_) => {}
                 Err(e) => tracing::error!("reconcile tick error: {e:#}"),
+            }
+            let refloat = refloat::Levers { dry_run, after_secs: settings::refloat_secs(&cfg, &ledger), cap: settings::refloats(&cfg, &ledger) };
+            if let Err(e) = refloat::tick(&ledger, &host, &crate::claude::ClaudeCode, &cogs, &refloat) {
+                tracing::error!("refloat error: {e:#}");
             }
             next_reconcile = now + Duration::from_secs(settings::reconcile_secs(&cfg, &ledger));
         }
@@ -1483,6 +1487,7 @@ fn prune(cmd: &str, checkout: &str) -> std::thread::JoinHandle<()> {
 fn tick_health(ledger: &Ledger, cfg: &Config, reach: &crate::health::Reach, last: &mut Option<Vec<domain::HealthCheck>>) -> Result<()> {
     let mut checks = crate::health::checks(cfg);
     checks.extend(reach.checks());
+    checks.push(crate::refloat::health(ledger, settings::refloats(cfg, ledger))?);
     if last.as_ref() == Some(&checks) {
         return Ok(());
     }
@@ -2916,6 +2921,9 @@ mod tests {
         }
         fn last_activity(&self, _: &str) -> Result<Option<i64>> {
             Ok(None)
+        }
+        fn attached(&self, _: &str) -> Result<bool> {
+            Ok(false)
         }
         fn kill(&self, name: &str) -> Result<()> {
             self.killed.borrow_mut().push(name.into());

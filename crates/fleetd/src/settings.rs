@@ -101,6 +101,12 @@ pub fn trial_rounds(cfg: &Config, l: &Ledger) -> u64 {
 pub fn max_rulings(cfg: &Config, l: &Ledger) -> u64 {
     resolve_u64(l, None, "max_rulings", cfg.max_rulings)
 }
+pub fn refloat_secs(cfg: &Config, l: &Ledger) -> i64 {
+    resolve_i64(l, None, "refloat_secs", cfg.refloat_secs)
+}
+pub fn refloats(cfg: &Config, l: &Ledger) -> u64 {
+    resolve_u64(l, None, "refloats", cfg.refloats)
+}
 pub fn dry_run(cfg: &Config, l: &Ledger) -> bool {
     resolve_bool(l, Some("FLEET_DRY_RUN"), "dry_run", cfg.dry_run)
 }
@@ -165,6 +171,8 @@ const LEVERS: &[Lever] = &[
     Lever { key: "trial_rounds", env: None, ty: Ty::U64 },
     Lever { key: "review_settle_secs", env: None, ty: Ty::U64 },
     Lever { key: "max_rulings", env: None, ty: Ty::U64 },
+    Lever { key: "refloat_secs", env: None, ty: Ty::I64 },
+    Lever { key: "refloats", env: None, ty: Ty::U64 },
     Lever { key: "dry_run", env: Some("FLEET_DRY_RUN"), ty: Ty::Bool },
     Lever { key: "active_secs", env: Some("FLEET_ACTIVE_SECS"), ty: Ty::I64 },
     Lever { key: "quiet_secs", env: Some("FLEET_QUIET_SECS"), ty: Ty::I64 },
@@ -239,6 +247,8 @@ fn value_of(cfg: &Config, l: &Ledger, key: &str) -> String {
         "trial_rounds" => trial_rounds(cfg, l).to_string(),
         "review_settle_secs" => review_settle_secs(cfg, l).to_string(),
         "max_rulings" => max_rulings(cfg, l).to_string(),
+        "refloat_secs" => refloat_secs(cfg, l).to_string(),
+        "refloats" => refloats(cfg, l).to_string(),
         "dry_run" => dry_run(cfg, l).to_string(),
         "active_secs" => thresholds(cfg, l).active_secs.to_string(),
         "quiet_secs" => thresholds(cfg, l).quiet_secs.to_string(),
