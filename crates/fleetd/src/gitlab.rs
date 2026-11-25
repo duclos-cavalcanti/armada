@@ -266,9 +266,14 @@ impl Forge for GlabForge {
         self.cancel_auto_merge(iid)
     }
 
-    fn open_mr(&self, d: &MrDraft) -> Result<String> {
+    fn me(&self) -> Result<String> {
         let me: serde_json::Value = serde_json::from_str(&self.api("user")?)?;
-        let me = me.get("username").and_then(|u| u.as_str()).context("glab api user: no username")?;
+        Ok(me.get("username").and_then(|u| u.as_str()).context("glab api user: no username")?.to_string())
+    }
+
+    fn open_mr(&self, d: &MrDraft) -> Result<String> {
+        let me = self.me()?;
+        let me = me.as_str();
         let repo = self.repo()?;
         // `--head` too: glab otherwise takes the SOURCE project from the git remote of fleetd's own
         // cwd (the kit repo), and GitLab refuses an MR from a project that isn't a fork of the

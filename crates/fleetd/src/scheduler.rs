@@ -545,6 +545,29 @@ fn decommission<H: SessionHost>(
 /// the reason commented. It stays anchored, so no captain dispatches it again until it's weighed;
 /// `weigh` releases it at once (any hold on it too), its blocker edges alone gating its next dispatch.
 /// Refused once its MR has merged: that work landed.
+fn ours_to_recall(ledger: &Ledger, forge: &dyn Forge, tracker: &dyn Tracker, ticket: &TicketKey) -> Result<()> {
+    anyhow::ensure!(OrderRepo::get(ledger, ticket)?.is_some(), "{} has no order of the fleet's: nothing dispatched to recall", ticket.0);
+    let fresh = tracker.get(ticket)?;
+    TicketRepo::sync(ledger, &fresh, &now_rfc3339())?;
+    if let Some(held) = held_by_peers(ledger, tracker, std::slice::from_ref(&fresh))?.pop() {
+        anyhow::bail!("NOT-OURS: {held}: not recalled");
+    }
+    anyhow::ensure!(
+        fresh.status == TicketStatus::Todo || fresh.assignee.is_some(),
+        "{} is {} yet assigned to no one: its claim is gone, so it isn't recalled",
+        ticket.0,
+        fresh.status.as_str()
+    );
+    let ships: Vec<_> = ledger.armada()?.into_iter().filter(|s| s.ticket.as_ref() == Some(ticket) && s.ended_at.is_none()).collect();
+    if !ships.is_empty() {
+        let me = forge.me()?;
+        if let Some(s) = ships.iter().find(|s| s.pilot != me) {
+            anyhow::bail!("NOT-OURS: {}'s MR !{} is {}'s, not the fleet's ({me}): not recalled", ticket.0, s.iid, s.pilot);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recall<H: SessionHost>(
     ledger: &Ledger,
@@ -556,7 +579,7 @@ fn recall<H: SessionHost>(
     reason: &str,
     weigh: bool,
 ) -> Result<String> {
-    ensure_ticket(ledger, tracker, ticket)?;
+    ours_to_recall(ledger, forge, tracker, ticket)?;
     let mut ships = Vec::new();
     for ship in ledger.armada()?.into_iter().filter(|s| s.ticket.as_ref() == Some(ticket)) {
         let state = forge.snapshot(ship.iid)?.state;
@@ -1585,6 +1608,9 @@ mod tests {
         fn preflight(&self) -> Result<String> {
             Ok("fake".into())
         }
+        fn me(&self) -> Result<String> {
+            Ok("me".into())
+        }
         fn changed_paths(&self, iids: &[i64]) -> Result<Vec<(i64, Vec<String>)>> {
             Ok(self.paths.iter().filter(|(i, _)| iids.contains(i)).cloned().collect())
         }
@@ -2010,8 +2036,7 @@ mod tests {
         assert_eq!(status(&db, &forge, &me, implementing, None).unwrap(), "ok");
     }
 
-    /// Our ship on `key` at `iid`, its ticket dispatched (an order), so the fleet owns it.
-    fn our_ship(db: &Ledger, key: &str, iid: i64) -> ShipId {
+    fn dispatched(db: &Ledger, key: &str) {
         db.dispatch(&Order {
             ticket: TicketKey(key.into()),
             auto_impl: true,
@@ -2022,6 +2047,11 @@ mod tests {
             created_at: "t".into(),
         })
         .unwrap();
+    }
+
+    /// Our ship on `key` at `iid`, its ticket dispatched (an order), so the fleet owns it.
+    fn our_ship(db: &Ledger, key: &str, iid: i64) -> ShipId {
+        dispatched(db, key);
         ShipRepo::upsert(
             db,
             &Ship {
@@ -3128,6 +3158,7 @@ mod tests {
     #[test]
     fn recall_closes_the_mr_forgets_the_work_and_returns_the_ticket_anchored() {
         let (db, id) = db_with_live_worker();
+        dispatched(&db, "PROJ-1");
         let key = TicketKey("PROJ-1".into());
         let ship = Ship {
             id: ShipId(0),
@@ -3172,6 +3203,7 @@ mod tests {
         let run = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&project).args(args).output().unwrap();
         assert!(run(&["push", "-q", "origin", "HEAD:refs/heads/feature/PROJ-1-x"]).status.success());
         let (db, _) = db_with_live_worker();
+        dispatched(&db, "PROJ-1");
         let key = TicketKey("PROJ-1".into());
         let ship = Ship {
             id: ShipId(0),
@@ -3188,7 +3220,7 @@ mod tests {
             rounds: 0, trials: 0,
         };
         ShipRepo::upsert(&db, &ship).unwrap();
-        let tracker = FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]);
+        let tracker = FakeTracker::new(vec![TrackerTicket { assignee: Some("me".into()), ..tt("PROJ-1", TicketStatus::InProgress) }]);
         let forge = FakeForge { state: Some(ShipState::Open), ..Default::default() };
 
         let said = recall(&db, &forge, &tracker, &FakeHost::new(), &project, &key, "stale", false).unwrap();
@@ -3201,11 +3233,44 @@ mod tests {
     }
 
     #[test]
-    fn recall_with_weigh_returns_the_ticket_unanchored_even_one_held_before() {
+    fn recall_refuses_work_that_isnt_the_fleets() {
         let (db, id) = db_with_live_worker();
         let key = TicketKey("PROJ-1".into());
+        let mine = || FakeTracker::new(vec![TrackerTicket { assignee: Some("me".into()), ..tt("PROJ-1", TicketStatus::InProgress) }]);
+        let forge = FakeForge::default();
+        let refused = |tracker: &FakeTracker| recall(&db, &forge, tracker, &FakeHost::new(), "/p", &key, "x", true).unwrap_err().to_string();
+
+        assert!(refused(&mine()).contains("no order"), "never dispatched");
+        dispatched(&db, "PROJ-1");
+        let peer = FakeTracker::new(vec![TrackerTicket { assignee: Some("Morgan".into()), ..tt("PROJ-1", TicketStatus::InProgress) }]);
+        assert!(refused(&peer).contains("NOT-OURS"), "a teammate holds it in the tracker");
+        assert!(refused(&FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)])).contains("claim is gone"), "claimed, yet unassigned");
+        let ship = Ship {
+            id: ShipId(0),
+            ticket: Some(key.clone()),
+            iid: 9,
+            url: "u".into(),
+            target: "master".into(),
+            source: String::new(),
+            pilot: "Morgan".into(),
+            created_at: "t".into(),
+            ended_at: None,
+            swept: None,
+            reviewed: None,
+            rounds: 0, trials: 0,
+        };
+        ShipRepo::upsert(&db, &ship).unwrap();
+        assert!(refused(&mine()).contains("!9 is Morgan's"), "an MR the fleet's user didn't author");
+        assert!(forge.closed.borrow().is_empty() && SessionRepo::get(&db, &id).unwrap().unwrap().ended_at.is_none(), "nothing touched");
+    }
+
+    #[test]
+    fn recall_with_weigh_returns_the_ticket_unanchored_even_one_held_before() {
+        let (db, id) = db_with_live_worker();
+        dispatched(&db, "PROJ-1");
+        let key = TicketKey("PROJ-1".into());
         TicketRepo::set_held(&db, &key, true, Some("waits on PROJ-2"), "t").unwrap();
-        let tracker = FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]);
+        let tracker = FakeTracker::new(vec![TrackerTicket { assignee: Some("me".into()), ..tt("PROJ-1", TicketStatus::InProgress) }]);
 
         let said = recall(&db, &FakeForge::default(), &tracker, &FakeHost::new(), "/p", &key, "dispatched too early", true).unwrap();
         let t = TicketRepo::get(&db, &key).unwrap().unwrap();

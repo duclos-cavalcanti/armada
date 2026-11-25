@@ -49,7 +49,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc ruling   <KEY-N> --question <text> --answer <text|->   (the operator's ruling: on the ticket's confirmed escalation, or on its own; recorded, then sent to the worker or sailor on it; refused while the escalation awaits its inspection)\n  \
      fleetc memory   [refused | rulings] | set --file <path|-> | drop <id>   (the project's memory, as TOML: what no MR may build, and the standing rulings; set adds or updates entries by id, drop retires one — the operator's)\n  \
      fleetc decommission <KEY-N> --reason <why> [--yes]   (withdraw it for good: close its MR, cancel it with the reason, reap its cogs + worktree)\n  \
-     fleetc recall   <KEY-N> --reason <why> [--weigh] [--yes]   (forget its work: close its MR, keep its branch as recalled/<iid>/<branch>, end its cogs, discard its worktree; back to the backlog, anchored, or with --weigh dispatched again once its blockers clear)\n  \
+     fleetc recall   <KEY-N> --reason <why> [--weigh] [--yes]   (forget the fleet's work on it, refused unless it's dispatched, claimed by you and its MRs yours: close its MR, keep its branch as recalled/<iid>/<branch>, end its cogs, discard its worktree; back to the backlog, anchored, or with --weigh dispatched again once its blockers clear)\n  \
      fleetc packet   [<KEY-N>]        (the cog's work-packet: order + ship + ticket)\n  \
      fleetc context  [--convoy <KEY>] [--format table]   (a captain's convoy slice)\n  \
      fleetc plan                       (fleetd's latest reconcile plan — the parity lens)\n  \

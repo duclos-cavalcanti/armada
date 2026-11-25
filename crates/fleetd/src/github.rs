@@ -99,6 +99,11 @@ impl GhForge {
 }
 
 impl Forge for GhForge {
+    fn me(&self) -> Result<String> {
+        let me: Value = serde_json::from_str(&self.gh(&["api", "user"])?)?;
+        Ok(me.get("login").and_then(Value::as_str).context("gh api user: no login")?.to_string())
+    }
+
     fn preflight(&self) -> Result<String> {
         crate::preflight::cli("gh", &["auth", "status"])?; // installed + logged in
         let repo: Value = serde_json::from_str(&crate::preflight::cli("gh", &["api", &format!("repos/{}", self.repo)])?)?;
