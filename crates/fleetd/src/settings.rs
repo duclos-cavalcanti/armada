@@ -83,6 +83,10 @@ pub fn priority(cfg: &Config, l: &Ledger) -> Vec<i64> {
     setting(l, "priority").and_then(|v| convoy_numbers(&v)).unwrap_or_else(|| cfg.priority.clone())
 }
 
+pub fn path_only(l: &Ledger) -> Vec<i64> {
+    setting(l, "path_only").and_then(|v| convoy_numbers(&v)).unwrap_or_default()
+}
+
 /// A comma-separated list of convoy numbers (`"2, 4"`, `"#2,#4"`); `""` is the empty list.
 fn convoy_numbers(value: &str) -> Option<Vec<i64>> {
     value
@@ -167,6 +171,7 @@ const LEVERS: &[Lever] = &[
     Lever { key: "workers", env: None, ty: Ty::I64 },
     Lever { key: "sailors", env: None, ty: Ty::I64 },
     Lever { key: "priority", env: None, ty: Ty::Convoys },
+    Lever { key: "path_only", env: None, ty: Ty::Convoys },
     Lever { key: "review_rounds", env: None, ty: Ty::U64 },
     Lever { key: "trial_rounds", env: None, ty: Ty::U64 },
     Lever { key: "review_settle_secs", env: None, ty: Ty::U64 },
@@ -243,6 +248,7 @@ fn value_of(cfg: &Config, l: &Ledger, key: &str) -> String {
         "workers" => workers(cfg, l).to_string(),
         "sailors" => sailors(cfg, l).to_string(),
         "priority" => priority(cfg, l).iter().map(i64::to_string).collect::<Vec<_>>().join(","),
+        "path_only" => path_only(l).iter().map(i64::to_string).collect::<Vec<_>>().join(","),
         "review_rounds" => review_rounds(cfg, l).to_string(),
         "trial_rounds" => trial_rounds(cfg, l).to_string(),
         "review_settle_secs" => review_settle_secs(cfg, l).to_string(),

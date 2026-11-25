@@ -58,7 +58,8 @@ DAG, the blockers, the holds — and handed you a verdict per ticket:
     merge. **Also your frontier.** A worker builds it ahead, then waits for the parent to
     merge before it concludes.
   - **`blocked`** — a dependency isn't ready; wait.
-  - **`hold`** — anchored off the frontier (by you or the operator); skip.
+  - **`hold`** — anchored off the frontier (by you or the operator), or off the critical path
+    of a convoy the operator set `path_only`; skip.
 - **`dispatched`** — an order already exists (a cog is coming or here). `live_cog`
   and `ship_state` are your awareness of in-flight tickets — you do **not** touch
   those; their worker / sailor owns them.

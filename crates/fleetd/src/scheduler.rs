@@ -17,7 +17,7 @@ use domain::ports::{
     InspectionRepo, ShipRepo, TicketRepo, Tracker,
 };
 use domain::{
-    CogState, ConvoyKey, ConvoyTicketView, ConvoyView, CrewKind, EntityKind, EventKind, HandState, Inspection,
+    Classification, CogState, ConvoyKey, ConvoyTicketView, ConvoyView, CrewKind, EntityKind, EventKind, HandState, Inspection,
     CaseId, Ruler, Ruling, TicketLabel, Verdict,
     LivenessThresholds, MrDraft, Order, Packet, Proposal, ProposalId, Proposed, Report, Session, Ship, ShipState, TicketDraft,
     TicketKey, TicketStatus, WorkerState,
@@ -1052,12 +1052,18 @@ pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: boo
     let board = TicketRepo::board(ledger)?;
     let goal = ConvoyRepo::goal(ledger, convoy)?;
     let path = goal.as_ref().map(|g| domain::upstream(g, &board)).unwrap_or_default();
+    let active = ConvoyRepo::active(ledger)?;
+    let this = active.iter().find(|c| &c.key == convoy);
+    let path_only = this.is_some_and(|c| crate::settings::path_only(ledger).contains(&c.no));
     let mut tickets = Vec::new();
     for t in board {
         if t.convoy.as_ref() != Some(convoy) {
             continue;
         }
-        let classification = crate::reconcile::classify(ledger, &t, &armada, stacks)?;
+        let classification = match crate::reconcile::classify(ledger, &t, &armada, stacks)? {
+            Some(Classification::Clean | Classification::Stacked) if path_only && !path.contains(&t.key) => Some(Classification::Hold),
+            c => c,
+        };
         let dispatched = OrderRepo::get(ledger, &t.key)?.is_some();
         let live_cog = SessionRepo::for_ticket(ledger, &t.key)?
             .into_iter()
@@ -1094,7 +1100,7 @@ pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: boo
             inspect,
         });
     }
-    let standing = ConvoyRepo::active(ledger)?.iter().any(|c| &c.key == convoy && c.standing);
+    let standing = this.is_some_and(|c| c.standing);
     Ok(ConvoyView { convoy: convoy.clone(), plan: ConvoyRepo::plan(ledger, convoy)?, goal, standing, tickets })
 }
 
@@ -3479,6 +3485,21 @@ mod tests {
         path.sort();
         assert_eq!(path, ["PROJ-1", "PROJ-2"]);
         assert_eq!(build_convoy_view(&db, &convoy, true).unwrap().goal, Some(TicketKey("PROJ-2".into())));
+
+        let verdicts = |db: &Ledger| -> Vec<(String, Option<Classification>)> {
+            let mut v: Vec<_> = build_convoy_view(db, &convoy, true).unwrap().tickets.into_iter().map(|t| (t.key.0, t.classification)).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        let no = ConvoyRepo::active(&db).unwrap()[0].no;
+        db.setting_set("path_only", &format!("#{no}")).unwrap();
+        assert_eq!(
+            verdicts(&db),
+            [("PROJ-1".into(), Some(Classification::Clean)), ("PROJ-2".into(), Some(Classification::Blocked)), ("PROJ-3".into(), Some(Classification::Hold))],
+            "path_only: the stream off the path is held off the frontier"
+        );
+        db.setting_set("path_only", "").unwrap();
+        assert_eq!(verdicts(&db)[2].1, Some(Classification::Clean), "cleared: the stream is frontier again");
     }
 
     #[test]
