@@ -368,8 +368,19 @@ impl Fleet {
     }
 
     pub fn keep_critical(&mut self) {
-        let path = &self.critical;
-        let on = |t: Option<&TicketKey>| t.is_some_and(|t| path.contains(t));
+        let path = self.critical.clone();
+        self.keep(|t| t.is_some_and(|t| path.contains(t)));
+    }
+
+    pub fn keep_under_way(&mut self) {
+        let anchored: HashSet<ConvoyKey> = self.convoys.iter().filter(|c| c.anchored_at.is_some()).map(|c| c.key.clone()).collect();
+        let moored: HashSet<TicketKey> =
+            self.board.iter().filter(|t| t.convoy.as_ref().is_some_and(|c| anchored.contains(c))).map(|t| t.key.clone()).collect();
+        self.convoys.retain(|c| c.anchored_at.is_none());
+        self.keep(|t| !t.is_some_and(|t| moored.contains(t)));
+    }
+
+    fn keep(&mut self, on: impl Fn(Option<&TicketKey>) -> bool) {
         self.dispatched.retain(|o| on(Some(&o.order.ticket)));
         self.workers.retain(|c| on(c.session.ticket.as_ref()));
         self.hands.retain(|c| on(c.session.ticket.as_ref()));
@@ -520,4 +531,46 @@ fn probe_liveness(socket: &str) -> Option<HashMap<i64, String>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn convoy(key: &str, no: i64, anchored: bool) -> Convoy {
+        Convoy {
+            key: ConvoyKey(key.into()),
+            no,
+            title: None,
+            created_at: "t".into(),
+            ended_at: None,
+            anchored_at: anchored.then(|| "t".into()),
+            goal: None,
+            standing: false,
+            delegation: false,
+        }
+    }
+
+    fn ticket(key: &str, convoy: Option<&str>) -> Ticket {
+        Ticket {
+            key: TicketKey(key.into()),
+            convoy: convoy.map(|c| ConvoyKey(c.into())),
+            held: true,
+            created_at: "t".into(),
+            blocked_by: vec![],
+            title: None,
+            assignee: None,
+            status: Some(TicketStatus::Todo),
+            synced_at: None,
+        }
+    }
+
+    #[test]
+    fn under_way_drops_the_anchored_convoys_and_their_tickets_only() {
+        let board = vec![ticket("P-1", Some("C-1")), ticket("P-2", Some("C-2")), ticket("P-3", None)];
+        let mut f = Fleet { convoys: vec![convoy("C-1", 1, true), convoy("C-2", 2, false)], held: board.clone(), board, ..Default::default() };
+        f.keep_under_way();
+        assert_eq!(f.convoys.iter().map(|c| c.no).collect::<Vec<_>>(), [2]);
+        assert_eq!(f.held.iter().map(|t| t.key.0.as_str()).collect::<Vec<_>>(), ["P-2", "P-3"]);
+    }
 }

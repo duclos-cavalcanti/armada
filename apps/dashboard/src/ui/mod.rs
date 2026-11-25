@@ -42,6 +42,7 @@ const HELP: &[(&str, &str)] = &[
     ("h / l", "swap a pane for its alternate: proposals ↔ anchored, workers ↔ hands"),
     ("space", "zoom the focused pane"),
     ("c", "show only the critical paths' work"),
+    ("u", "hide the anchored convoys and their work"),
     ("y / Y", "yank the pane / the page"),
     ("?", "this help"),
 ];
@@ -148,7 +149,7 @@ pub fn plain(lines: impl Iterator<Item = String>) -> (usize, String) {
 /// whether it holds anything before you switch. Empty for a pane with no alternate.
 fn peek(app: &App, pane: Pane) -> String {
     match pane.alternate() {
-        Some(alt) => format!("/ {} ({}) ", alt.peek_label(), app.len(alt)),
+        Some(alt) => format!("/ {} ({}) ", alt.peek_label(), app.count(alt)),
         None => String::new(),
     }
 }
@@ -159,9 +160,9 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
     match pane {
         Pane::Dispatched | Pane::HandOrders => (
             if pane == Pane::Dispatched {
-                format!(" Dispatch · {} worker orders {}", app.len(pane), peek(app, pane))
+                format!(" Dispatch · {} worker orders {}", app.count(pane), peek(app, pane))
             } else {
-                format!(" Dispatch · {} hand orders {}", app.len(pane), peek(app, pane))
+                format!(" Dispatch · {} hand orders {}", app.count(pane), peek(app, pane))
             },
             Some(header(&[
                 ("Ticket", 12),
@@ -182,9 +183,9 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
         ),
         Pane::Impl | Pane::Hands => (
             if pane == Pane::Impl {
-                format!(" Workers · {} {}", f.workers.len(), peek(app, pane))
+                format!(" Workers · {} {}", app.count(pane), peek(app, pane))
             } else {
-                format!(" Hands · {} {}", f.hands.len(), peek(app, pane))
+                format!(" Hands · {} {}", app.count(pane), peek(app, pane))
             },
             Some(header(&[
                 ("Ticket", 12),
@@ -208,7 +209,7 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
                 .collect(),
         ),
         Pane::Merge => (
-            format!(" Merge · {} landing ", f.landing.len()),
+            format!(" Merge · {} landing ", app.count(pane)),
             Some(header(&[
                 ("Ticket", 12),
                 ("Convoy", 7),
@@ -236,28 +237,28 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
                 .collect(),
         ),
         Pane::Reviews => (
-            format!(" Reviews · {} on watch ", f.lookouts().count()),
+            format!(" Reviews · {} on watch ", app.count(pane)),
             Some(header(&[("MR", 7), ("On", 11), ("Pilot", 14), ("Lookout", 10), ("Live", 7), ("Age", 6), ("Title", 0)])),
             f.lookouts().map(|c| review_row(c, f.is_up(c), f.ship_on(c))).collect(),
         ),
         Pane::Ships => (ships_title(app), None, ship_rows(app)),
         Pane::Tickets => (
-            format!(" board · {} tickets ", f.board.len()),
+            format!(" board · {} tickets ", app.count(pane)),
             None,
             ticket_rows(&f.board, &f.held_reasons, &f.moored),
         ),
         Pane::Convoys => (
-            format!(" Convoys · {} open ", f.convoys.len()),
+            format!(" Convoys · {} open ", app.count(pane)),
             Some(header(&[("Convoy", 16), ("Captain", 10), ("Live", 7), ("Launched", 9), ("Open", 6), ("Path", 6), ("Ref/Conf", 9), ("Title", 0)])),
             f.convoys.iter().map(|c| convoy_row(c, f)).collect(),
         ),
         Pane::Proposals => (
-            format!(" Proposals · {} open {}", f.proposals.len(), peek(app, pane)),
+            format!(" Proposals · {} open {}", app.count(pane), peek(app, pane)),
             Some(header(&[("Id", 5), ("Ticket", 12), ("From", 12), ("Convoy", 16), ("Age", 6), ("Detail", 0)])),
             f.proposals.iter().map(|p| proposal_row(p, f.convoy_no(p.proposed.convoy()))).collect(),
         ),
         Pane::Anchored => (
-            format!(" Anchored · {} tickets {}", f.held.len(), peek(app, pane)),
+            format!(" Anchored · {} tickets {}", app.count(pane), peek(app, pane)),
             Some(header(&[("Ticket", 12), ("Convoy", 16), ("Why", 0)])),
             f.held.iter().map(|t| held_row(t, &f.held_reasons, f.convoy_no(t.convoy.as_ref()))).collect(),
         ),
@@ -277,9 +278,10 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
 fn render_footer(f: &mut Frame, area: Rect, app: &App) {
     let dim = Style::default().fg(Color::DarkGray);
     let zoom = format!(
-        "{}{}",
+        "{}{}{}",
         if app.zoomed { "[ZOOMED]  " } else { "" },
-        if app.critical_only { "[CRITICAL PATH]  " } else { "" }
+        if app.critical_only { "[CRITICAL PATH]  " } else { "" },
+        if app.under_way_only { "[UNDER WAY]  " } else { "" }
     );
     let status = match &app.fleet.load_error {
         Some(e) => format!("ledger unreachable: {}", short(e, 48)),
@@ -431,9 +433,9 @@ fn review_row(c: &CogRow, up: bool, ship: Option<&ShipRow>) -> Line<'static> {
 fn ships_title(app: &App) -> String {
     let lookouts = match app.fleet.lookouts().count() {
         0 => "no lookout on watch".into(),
-        n => format!("{n} lookout{} on watch", if n == 1 { "" } else { "s" }),
+        n => format!("{} lookout{} on watch", app.count(Pane::Reviews), if n == 1 { "" } else { "s" }),
     };
-    format!(" ships · {} open · {} ", app.fleet.armada.len(), lookouts)
+    format!(" ships · {} open · {} ", app.count(Pane::Ships), lookouts)
 }
 
 /// One line per ship; the last column is its review: `◎` a lookout is on it, `✓` reviewed at its

@@ -91,6 +91,21 @@ pub enum Pane {
 
 impl Pane {
     const COUNT: usize = 13;
+    const ALL: [Pane; Pane::COUNT] = [
+        Pane::Dispatched,
+        Pane::HandOrders,
+        Pane::Impl,
+        Pane::Hands,
+        Pane::Merge,
+        Pane::Reviews,
+        Pane::Ships,
+        Pane::Tickets,
+        Pane::Convoys,
+        Pane::Proposals,
+        Pane::Anchored,
+        Pane::Health,
+        Pane::Log,
+    ];
     /// The coordinate the action handler keys on: `tab/pane`.
     fn coordinate(self) -> &'static str {
         match self {
@@ -163,6 +178,8 @@ pub struct App {
     /// Zoom: the focused pane fills the body; `space` toggles it.
     pub zoomed: bool,
     pub critical_only: bool,
+    pub under_way_only: bool,
+    totals: [usize; Pane::COUNT],
     pub project: wire::Project,
     pub fleet: Fleet,
     pub last_refresh: Instant,
@@ -183,6 +200,8 @@ impl App {
             yank_requested: None,
             zoomed: false,
             critical_only: false,
+            under_way_only: false,
+            totals: [0; Pane::COUNT],
             fleet: Fleet::load(&project),
             project,
             last_refresh: Instant::now(),
@@ -215,6 +234,13 @@ impl App {
         let mut orders: Vec<_> = self.fleet.dispatched.iter().filter(|o| o.order.auto_impl != hands).collect();
         orders.sort_by_key(|o| self.fleet.convoy_of(Some(&o.order.ticket)).unwrap_or(i64::MAX));
         orders
+    }
+
+    pub fn count(&self, pane: Pane) -> String {
+        match (self.len(pane), self.totals[pane as usize]) {
+            (n, total) if n < total => format!("{n}/{total}"),
+            (n, _) => n.to_string(),
+        }
     }
 
     pub fn len(&self, pane: Pane) -> usize {
@@ -398,6 +424,11 @@ impl App {
                 self.refresh(true);
                 return;
             }
+            KeyCode::Char('u') => {
+                self.under_way_only = !self.under_way_only;
+                self.refresh(true);
+                return;
+            }
             KeyCode::Tab => {
                 self.tab = self.tab.step(1);
                 return;
@@ -450,8 +481,12 @@ impl App {
     fn refresh(&mut self, force: bool) {
         if force || self.last_refresh.elapsed() >= Duration::from_secs(1) {
             self.fleet = Fleet::load(&self.project);
+            self.totals = Pane::ALL.map(|p| self.len(p));
             if self.critical_only {
                 self.fleet.keep_critical();
+            }
+            if self.under_way_only {
+                self.fleet.keep_under_way();
             }
             self.notify_health();
             self.last_refresh = Instant::now();
