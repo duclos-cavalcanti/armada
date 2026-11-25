@@ -49,7 +49,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc ruling   <KEY-N> --question <text> --answer <text|->   (the operator's ruling: on the ticket's confirmed escalation, or on its own; recorded, then sent to the worker or sailor on it; refused while the escalation awaits its inspection)\n  \
      fleetc memory   [refused | rulings] | set --file <path|-> | drop <id>   (the project's memory, as TOML: what no MR may build, and the standing rulings; set adds or updates entries by id, drop retires one — the operator's)\n  \
      fleetc decommission <KEY-N> --reason <why> [--yes]   (withdraw it for good: close its MR, cancel it with the reason, reap its cogs + worktree)\n  \
-     fleetc recall   <KEY-N> --reason <why> [--weigh] [--yes]   (forget its work: close its MR, end its cogs, discard its worktree; back to the backlog, anchored, or with --weigh dispatched again once its blockers clear)\n  \
+     fleetc recall   <KEY-N> --reason <why> [--weigh] [--yes]   (forget its work: close its MR, keep its branch as recalled/<iid>/<branch>, end its cogs, discard its worktree; back to the backlog, anchored, or with --weigh dispatched again once its blockers clear)\n  \
      fleetc packet   [<KEY-N>]        (the cog's work-packet: order + ship + ticket)\n  \
      fleetc context  [--convoy <KEY>] [--format table]   (a captain's convoy slice)\n  \
      fleetc plan                       (fleetd's latest reconcile plan — the parity lens)\n  \
@@ -738,7 +738,8 @@ fn decommission(args: &[String]) -> Result<()> {
 }
 
 /// `fleetc recall <KEY-N> --reason <why> [--weigh] [--yes]` — take a ticket off the line and forget its
-/// work, without cancelling it: fleetd closes its open MR (noting why; the branch stays on the forge),
+/// work, without cancelling it: fleetd closes its open MR (noting why; its branch kept on the forge as
+/// `recalled/<iid>/<branch>`, for the next attempt to read),
 /// ends its cogs, discards its worktree and order, and returns it to the backlog (To Do, unassigned,
 /// out of the sprint, the reason commented), anchored until it's weighed. `--weigh` weighs it at once
 /// (any hold on it too): dispatched too early, it goes again once its blockers clear. The operator's
@@ -788,6 +789,9 @@ fn withdraw_preview(ticket: &str, verb: &str, weigh: bool) -> Result<String> {
     let mut out = if recall { format!("recall {ticket} — its work forgotten:\n") } else { format!("decommission {ticket} — for good:\n") };
     for ship in ShipRepo::armada(&ledger)?.into_iter().filter(|s| s.ticket.as_ref() == Some(&key)) {
         out += &format!("  close !{} (disarmed first, the reason noted on it)\n", ship.iid);
+        if recall && !ship.source.is_empty() {
+            out += &format!("  keep its branch {} on the forge as recalled/{}/{}\n", ship.source, ship.iid, ship.source);
+        }
     }
     for s in SessionRepo::for_ticket(&ledger, &key)?.into_iter().filter(|s| s.ended_at.is_none()) {
         out += &format!("  end {} (its tmux too)\n", s.tmux_session);

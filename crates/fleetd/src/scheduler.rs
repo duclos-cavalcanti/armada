@@ -540,7 +540,7 @@ fn decommission<H: SessionHost>(
 }
 
 /// Recall a ticket from the fleet and forget its work, without cancelling it: close its open MR
-/// (noting why; its branch stays on the forge), end its cogs, discard its worktree and branch (unsaved
+/// (noting why; its branch kept on the forge as `recalled/<iid>/<branch>`), end its cogs, discard its worktree and branch (unsaved
 /// work and all) and its order, and return it to the backlog: To Do, unassigned, out of the sprint,
 /// the reason commented. It stays anchored, so no captain dispatches it again until it's weighed;
 /// `weigh` releases it at once (any hold on it too), its blocker edges alone gating its next dispatch.
@@ -574,6 +574,16 @@ fn recall<H: SessionHost>(
         }
         ShipRepo::retire(ledger, &ship.id, &now)?;
     }
+    let mut kept = Vec::new();
+    for (ship, _) in ships.iter().filter(|(s, _)| !s.source.is_empty()) {
+        match crate::git::GitWorktrees::new(project).lay_up(&ship.source, ship.iid) {
+            Ok(branch) => {
+                did.push(format!("kept {} as {branch}", ship.source));
+                kept.push(branch);
+            }
+            Err(e) => did.push(format!("left {} as it was: {e:#}", ship.source)),
+        }
+    }
 
     let cogs = SessionRepo::for_ticket(ledger, ticket)?.iter().filter(|s| s.ended_at.is_none()).count();
     let worktree = OrderRepo::get(ledger, ticket)?.and_then(|o| o.worktree_path);
@@ -592,7 +602,8 @@ fn recall<H: SessionHost>(
         Ok(()) => did.push(format!("{} → To Do, unassigned, out of the sprint", ticket.0)),
         Err(e) => did.push(format!("{}: {e:#}", ticket.0)),
     }
-    tracker.comment(ticket, &format!("Recalled from the fleet to the backlog: {reason}"))?;
+    let shelf = kept.iter().map(|b| format!("; its pushed work is on `{b}`")).collect::<String>();
+    tracker.comment(ticket, &format!("Recalled from the fleet to the backlog: {reason}{shelf}"))?;
     TicketRepo::sync(ledger, &tracker.get(ticket)?, &now)?; // the board shows it back in To Do now
     if weigh {
         TicketRepo::set_held(ledger, ticket, false, None, &now)?;
@@ -605,7 +616,7 @@ fn recall<H: SessionHost>(
         EventKind::TicketRecalled,
         EntityKind::Ticket,
         &ticket.0,
-        &serde_json::json!({ "reason": reason, "weighed": weigh, "closed": ships.iter().map(|(s, _)| s.iid).collect::<Vec<_>>() }),
+        &serde_json::json!({ "reason": reason, "weighed": weigh, "closed": ships.iter().map(|(s, _)| s.iid).collect::<Vec<_>>(), "kept": kept }),
     )?;
     Ok(did.join(" · "))
 }
@@ -3147,6 +3158,40 @@ mod tests {
         assert!(db.armada().unwrap().is_empty(), "the ship ended");
         assert!(said.contains("closed !7") && said.contains("To Do") && said.contains("anchored"), "said: {said}");
         assert!(db.since(Seq(0)).unwrap().iter().any(|e| e.kind == EventKind::TicketRecalled));
+    }
+
+    #[test]
+    fn recall_keeps_the_mrs_pushed_branch_as_recalled_and_says_where() {
+        let (dir, project, _) = crate::git::fixture::checkout("recall", &[]);
+        let run = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&project).args(args).output().unwrap();
+        assert!(run(&["push", "-q", "origin", "HEAD:refs/heads/feature/PROJ-1-x"]).status.success());
+        let (db, _) = db_with_live_worker();
+        let key = TicketKey("PROJ-1".into());
+        let ship = Ship {
+            id: ShipId(0),
+            ticket: Some(key.clone()),
+            iid: 7,
+            url: "u".into(),
+            target: "master".into(),
+            source: "feature/PROJ-1-x".into(),
+            pilot: "me".into(),
+            created_at: "t".into(),
+            ended_at: None,
+            swept: None,
+            reviewed: None,
+            rounds: 0, trials: 0,
+        };
+        ShipRepo::upsert(&db, &ship).unwrap();
+        let tracker = FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]);
+        let forge = FakeForge { state: Some(ShipState::Open), ..Default::default() };
+
+        let said = recall(&db, &forge, &tracker, &FakeHost::new(), &project, &key, "stale", false).unwrap();
+        assert!(said.contains("kept feature/PROJ-1-x as recalled/7/feature/PROJ-1-x"), "said: {said}");
+        let heads = String::from_utf8_lossy(&run(&["ls-remote", "--heads", "origin"]).stdout).into_owned();
+        assert!(heads.contains("refs/heads/recalled/7/feature/PROJ-1-x") && !heads.contains("refs/heads/feature/"), "{heads}");
+        let ev = db.since(Seq(0)).unwrap();
+        assert!(ev.iter().any(|e| e.kind == EventKind::TicketRecalled && e.payload["kept"][0] == "recalled/7/feature/PROJ-1-x"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

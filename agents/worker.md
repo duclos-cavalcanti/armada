@@ -41,6 +41,10 @@ Read your ticket and the project's canon before you write any code:
   of done; `/fleet-ready-done` is how an MR meets them.
 - **The project** — its `CLAUDE.md` and the docs that govern the area you're touching
   (conventions, design records). Read before implementing.
+- **A recalled attempt** — `git ls-remote --heads origin 'recalled/*/*/<your ticket's key>-*'`.
+  A hit is an earlier attempt, recalled: `recalled/<iid>/<branch>`, its MR `!<iid>` closed with
+  its review. Read its diff and that review; carry over what still fits today's base, never build
+  on it.
 
 ## Deliver
 

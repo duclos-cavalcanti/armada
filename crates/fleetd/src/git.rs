@@ -123,6 +123,15 @@ impl GitWorktrees {
         Ok(())
     }
 
+    pub fn lay_up(&self, branch: &str, iid: i64) -> Result<String> {
+        let kept = format!("recalled/{iid}/{branch}");
+        let tracking = format!("refs/remotes/origin/{branch}");
+        self.git(&["fetch", "--quiet", "--no-tags", "origin", &format!("+refs/heads/{branch}:{tracking}")])?;
+        self.git(&["push", "--quiet", "--atomic", "origin", &format!("{tracking}:refs/heads/{kept}"), &format!(":refs/heads/{branch}")])?;
+        let _ = self.git(&["update-ref", "-d", &tracking]);
+        Ok(kept)
+    }
+
     fn git(&self, args: &[&str]) -> Result<()> {
         let out = Command::new("git").arg("-C").arg(&self.project).args(args).output_within(crate::proc::GIT)?;
         ensure!(out.status.success(), "git {} failed: {}", args.join(" "), crate::preflight::one_line(&out.stderr));
@@ -188,6 +197,21 @@ mod tests {
 
         git(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
         assert_eq!(wt.default_branch().unwrap(), "origin/main");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_laid_up_branch_moves_to_recalled_on_origin_and_frees_its_name() {
+        let (dir, project, sha) = fixture::checkout("lay-up", &[]);
+        git(Path::new(&project), &["push", "-q", "origin", "HEAD:refs/heads/feature/PROJ-1-x"]);
+        let wt = GitWorktrees::new(&project);
+
+        assert_eq!(wt.lay_up("feature/PROJ-1-x", 7).unwrap(), "recalled/7/feature/PROJ-1-x");
+        let heads = Command::new("git").arg("-C").arg(dir.join("origin.git")).args(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]).output().unwrap();
+        let heads = String::from_utf8_lossy(&heads.stdout);
+        assert!(heads.contains(&format!("refs/heads/recalled/7/feature/PROJ-1-x {sha}")), "{heads}");
+        assert!(!heads.contains("refs/heads/feature/"), "{heads}");
+        assert!(wt.lay_up("feature/PROJ-1-x", 7).is_err(), "nothing left to lay up");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
