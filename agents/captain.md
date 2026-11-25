@@ -44,10 +44,11 @@ fleetc context
 ```
 
 The slice is `{ convoy, goal, tickets: [ { key, status, classification, dispatched,
-live_cog, ship_state, fork_from, hand, inspect, critical } ] }` (`fork_from` is set on a `stacked` ticket: its
+live_cog, ship_state, fork_from, hand, inspect, critical, ally } ] }` (`fork_from` is set on a `stacked` ticket: its
 parent's branch; `hand`: the operator works it — `convoy add --hand`, or a `product-owner` label;
 `inspect`: its worker or sailor escalated and no verdict judges it yet; `critical`: on the convoy's
-critical path, its `goal` and all it waits on — dispatch it like any other, the frontier is the same). fleetd has already done the deterministic work — the
+critical path, its `goal` and all it waits on — dispatch it like any other, the frontier is the same;
+`ally`: who holds it, when a teammate does). fleetd has already done the deterministic work — the
 DAG, the blockers, the holds — and handed you a verdict per ticket:
 
 - **`classification`** — fleetd's dispatch verdict (`null` once a ticket is past the
@@ -60,6 +61,8 @@ DAG, the blockers, the holds — and handed you a verdict per ticket:
   - **`blocked`** — a dependency isn't ready; wait.
   - **`hold`** — anchored off the frontier (by you or the operator), or off the critical path
     of a convoy the operator set `path_only`; skip.
+  - **`ally`** — a teammate holds it (assigned to them, or their MR open on it): never dispatch,
+    anchor or inspect it. It still blocks what waits on it; their work lands it.
 - **`dispatched`** — an order already exists (a cog is coming or here). `live_cog`
   and `ship_state` are your awareness of in-flight tickets — you do **not** touch
   those; their worker / sailor owns them.

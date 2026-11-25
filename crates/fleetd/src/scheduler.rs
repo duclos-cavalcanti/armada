@@ -52,7 +52,7 @@ pub enum Command {
     RecordStatus { target: ControlTarget, state: CogState, last_action: Option<String>, polled: Option<domain::ShipSnapshot>, reply: UrlReply }, // → "ok", or its case's note
     Dispatch { order: Order, reply: Reply },
     LaunchHand { worktree_path: String, reply: Reply }, // ticketless operator-driven hand, no order
-    OpenConvoy { key: ConvoyKey, title: Option<String>, plan: Option<String>, goal: Option<TicketKey>, standing: bool, delegation: Option<bool>, reply: Reply },
+    OpenConvoy { key: ConvoyKey, title: Option<String>, plan: Option<String>, goal: Option<TicketKey>, standing: bool, delegation: Option<bool>, reply: UrlReply },
     CloseConvoy { key: ConvoyKey, captain: bool, reply: Reply }, // `captain`: its own captain signs it off
     Anchor { target: ControlTarget, reply: Reply },
     Weigh { target: ControlTarget, reply: Reply },
@@ -233,8 +233,8 @@ fn ensure_ticket(ledger: &Ledger, tracker: &dyn Tracker, key: &TicketKey) -> Res
 /// gate reads it fresh.
 fn own(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, assign: bool) -> Result<()> {
     let fresh = tracker.get(ticket)?;
-    TicketRepo::sync(ledger, &fresh, &now_rfc3339())?;
-    if let Some(held) = held_by_peers(ledger, tracker, std::slice::from_ref(&fresh))?.pop() {
+    sync::record(ledger, tracker, std::slice::from_ref(&fresh), &now_rfc3339())?;
+    if let Some(held) = held_by_peers(ledger, std::slice::from_ref(ticket))?.pop() {
         bail!("NOT-OURS: {held} is a teammate's. The fleet takes on only a ticket that's yours or nobody's: leave it to them, or settle it with them first");
     }
     if assign && fresh.assignee.is_none() {
@@ -244,23 +244,13 @@ fn own(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, assign: bool)
     Ok(())
 }
 
-/// Which of `tickets` a teammate holds, each said with who: assigned to them, or, unassigned, their
-/// MR open on it (one the fleet didn't open: no order). Assigned to the operator, it's ours, whoever
-/// else has an MR on it.
-fn held_by_peers(ledger: &Ledger, tracker: &dyn Tracker, tickets: &[domain::TrackerTicket]) -> Result<Vec<String>> {
-    if tickets.is_empty() {
-        return Ok(vec![]);
-    }
-    let peers = tracker.assigned_peers(&tickets.iter().map(|t| t.key.clone()).collect::<Vec<_>>())?;
+fn held_by_peers(ledger: &Ledger, keys: &[TicketKey]) -> Result<Vec<String>> {
     let armada = ShipRepo::armada(ledger)?;
     let mut held = Vec::new();
-    for t in tickets {
-        if let Some((_, peer)) = peers.iter().find(|(k, _)| k == &t.key) {
-            held.push(format!("{} (assigned to {peer})", t.key.0));
-        } else if t.assignee.is_none() && OrderRepo::get(ledger, &t.key)?.is_none() {
-            if let Some(mr) = armada.iter().find(|s| s.ticket.as_ref() == Some(&t.key) && s.ended_at.is_none()) {
-                held.push(format!("{} (unassigned, but !{} by {} is open on it)", t.key.0, mr.iid, mr.pilot));
-            }
+    for key in keys {
+        let Some(t) = TicketRepo::get(ledger, key)? else { continue };
+        if let Some(who) = crate::reconcile::ally(ledger, &t, &armada)? {
+            held.push(format!("{} ({who})", key.0));
         }
     }
     Ok(held)
@@ -296,7 +286,7 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
         }
         Command::OpenConvoy { key, title, plan, goal, standing, delegation, reply } => {
             let res = open_convoy(ledger, tracker, &key, title.as_deref(), plan.as_deref(), goal.as_ref(), standing)
-                .and_then(|()| delegation.map_or(Ok(()), |on| ledger.set_delegation(&key, on, &now_rfc3339())))
+                .and_then(|said| delegation.map_or(Ok(()), |on| ledger.set_delegation(&key, on, &now_rfc3339())).map(|()| said))
                 .map_err(|e| e.to_string());
             let _ = reply.send(res);
         }
@@ -548,8 +538,8 @@ fn decommission<H: SessionHost>(
 fn ours_to_recall(ledger: &Ledger, forge: &dyn Forge, tracker: &dyn Tracker, ticket: &TicketKey) -> Result<()> {
     anyhow::ensure!(OrderRepo::get(ledger, ticket)?.is_some(), "{} has no order of the fleet's: nothing dispatched to recall", ticket.0);
     let fresh = tracker.get(ticket)?;
-    TicketRepo::sync(ledger, &fresh, &now_rfc3339())?;
-    if let Some(held) = held_by_peers(ledger, tracker, std::slice::from_ref(&fresh))?.pop() {
+    sync::record(ledger, tracker, std::slice::from_ref(&fresh), &now_rfc3339())?;
+    if let Some(held) = held_by_peers(ledger, std::slice::from_ref(ticket))?.pop() {
         anyhow::bail!("NOT-OURS: {held}: not recalled");
     }
     anyhow::ensure!(
@@ -775,26 +765,30 @@ fn open_convoy(
     plan: Option<&str>,
     goal: Option<&TicketKey>,
     standing: bool,
-) -> Result<()> {
+) -> Result<String> {
     let now = now_rfc3339();
-    let mut open = sync::sync_convoy(ledger, tracker, key, &now)?;
-    open.retain(|t| !matches!(t.status, TicketStatus::Done | TicketStatus::Cancelled));
-    let held = held_by_peers(ledger, tracker, &open)?;
-    anyhow::ensure!(
-        held.is_empty(),
-        "NOT-OURS: convoy {} would take on what a teammate holds: {}. The fleet can't dispatch or land it, so it'd be a \
-         blocker in the convoy that we don't control: move it out of the epic, or settle it with its owner, first",
-        key.0,
-        held.join(", ")
-    );
+    let open: Vec<TicketKey> = sync::sync_convoy(ledger, tracker, key, &now)?
+        .into_iter()
+        .filter(|t| !matches!(t.status, TicketStatus::Done | TicketStatus::Cancelled))
+        .map(|t| t.key)
+        .collect();
     ledger.open(key, title, standing, &now)?;
     if let Some(plan) = plan {
         ledger.set_plan(key, Some(plan), &now)?;
     }
-    match goal {
-        Some(goal) => ledger.set_goal(key, goal, &now),
-        None => Ok(()),
+    if let Some(goal) = goal {
+        ledger.set_goal(key, goal, &now)?;
     }
+    let allies = held_by_peers(ledger, &open)?;
+    if allies.is_empty() {
+        return Ok(format!("convoy {} open", key.0));
+    }
+    Ok(format!(
+        "convoy {} open, with {} allies, a teammate's: never dispatched, still blocking what waits on them: {}",
+        key.0,
+        allies.len(),
+        allies.join(", ")
+    ))
 }
 
 /// A captain's amendment of a ticket in its convoy: why, and the escalation case it settles, if any.
@@ -1106,8 +1100,10 @@ pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: boo
             },
             None => false,
         };
+        let ally = crate::reconcile::ally(ledger, &t, &armada)?;
         tickets.push(ConvoyTicketView {
             critical: path.contains(&t.key),
+            ally,
             key: t.key,
             status: t.status,
             classification,
@@ -1821,22 +1817,58 @@ mod tests {
     }
 
     #[test]
-    fn a_convoy_wont_open_on_an_epic_holding_a_teammates_ticket() {
+    fn a_convoy_opens_on_an_epic_holding_a_teammates_ticket_and_names_it_an_ally() {
         let db = Ledger::in_memory().unwrap();
         let epic = ConvoyKey("PROJ-50".into());
         let child = |k: &str, who: Option<&str>, status| TrackerTicket { convoy: Some(epic.clone()), assignee: who.map(String::from), ..tt(k, status) };
         let tracker = FakeTracker::new(vec![
             child("PROJ-1", Some("me"), TicketStatus::Todo),
             child("PROJ-2", Some("Jack"), TicketStatus::InProgress),
-            child("PROJ-3", Some("Ana"), TicketStatus::Done), // landed: history, not a blocker
+            child("PROJ-3", Some("Ana"), TicketStatus::Done),
         ]);
-        let err = open_convoy(&db, &tracker, &epic, None, None, None, false).unwrap_err().to_string();
-        assert!(err.starts_with("NOT-OURS: convoy PROJ-50 would take on what a teammate holds: PROJ-2 (assigned to Jack)."), "{err}");
-        assert!(err.contains("a blocker in the convoy that we don't control"), "{err}");
-        assert!(ConvoyRepo::active(&db).unwrap().is_empty(), "not opened");
+        let said = open_convoy(&db, &tracker, &epic, None, None, None, false).unwrap();
+        assert_eq!(
+            said,
+            "convoy PROJ-50 open, with 1 allies, a teammate's: never dispatched, still blocking what waits on them: PROJ-2 (assigned to Jack)"
+        );
+        assert_eq!(ConvoyRepo::active(&db).unwrap().len(), 1, "opened");
 
-        tracker.tickets.borrow_mut().retain(|t| t.key.0 != "PROJ-2"); // moved out of the epic
-        open_convoy(&db, &tracker, &epic, None, None, None, false).expect("only ours and nobody's left: it opens");
+        open_convoy(&db, &tracker, &epic, None, Some("land the seed"), None, false).expect("re-opening to amend the plan");
+        assert_eq!(ConvoyRepo::plan(&db, &epic).unwrap().as_deref(), Some("land the seed"));
+
+        tracker.tickets.borrow_mut().iter_mut().find(|t| t.key.0 == "PROJ-2").unwrap().assignee = Some("me".into());
+        assert_eq!(open_convoy(&db, &tracker, &epic, None, None, None, false).unwrap(), "convoy PROJ-50 open", "reassigned to us: ours again");
+    }
+
+    #[test]
+    fn a_teammates_todo_ticket_in_a_convoy_is_an_ally_never_dispatched_that_still_blocks() {
+        let db = Ledger::in_memory().unwrap();
+        let epic = ConvoyKey("PROJ-50".into());
+        let child = |k: &str, who: &str, blockers: &[&str]| TrackerTicket {
+            convoy: Some(epic.clone()),
+            assignee: Some(who.into()),
+            blocked_by: blockers.iter().map(|b| TicketKey((*b).into())).collect(),
+            ..tt(k, TicketStatus::Todo)
+        };
+        let tracker = FakeTracker::new(vec![child("PROJ-1", "me", &["PROJ-2"]), child("PROJ-2", "Morgan", &[])]);
+        open_convoy(&db, &tracker, &epic, None, None, Some(&TicketKey("PROJ-1".into())), false).unwrap();
+
+        let view = build_convoy_view(&db, &epic, false).unwrap();
+        let of = |k: &str| view.tickets.iter().find(|t| t.key.0 == k).unwrap().clone();
+        assert_eq!(of("PROJ-2").classification, Some(Classification::Ally));
+        assert_eq!(of("PROJ-2").ally.as_deref(), Some("assigned to Morgan"));
+        assert!(of("PROJ-2").critical, "the goal waits on it");
+        assert_eq!(of("PROJ-1").classification, Some(Classification::Blocked), "its dependent waits on it");
+        assert_eq!(of("PROJ-1").waiting_on, [TicketKey("PROJ-2".into())]);
+
+        let two = TicketKey("PROJ-2".into());
+        assert!(own(&db, &tracker, &two, false).unwrap_err().to_string().starts_with("NOT-OURS"), "never dispatched");
+
+        tracker.tickets.borrow_mut().iter_mut().find(|t| t.key.0 == "PROJ-2").unwrap().assignee = None;
+        sync::sync_board(&db, &tracker, "later").unwrap();
+        let view = build_convoy_view(&db, &epic, false).unwrap();
+        let two = view.tickets.iter().find(|t| t.key.0 == "PROJ-2").unwrap();
+        assert_eq!((two.classification, two.ally.as_deref()), (Some(Classification::Clean), None), "unassigned, no MR: a convoy ticket again");
     }
 
     #[test]

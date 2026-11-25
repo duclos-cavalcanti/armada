@@ -99,7 +99,7 @@ const mrCell = t => t.mr ? [mr(t), ' ', h('span', { class: 'why' }, t.mr.state)]
 const stageCell = t => h('span', { class: 'nowrap' }, h('i', { class: 'sw', style: `background:var(--${t.stage})` }), label(t.stage));
 const pill = (text, dot) => h('span', { class: 'pill' }, dot ? h('span', { class: 'dot', style: `background:var(--${dot})` }) : null, text);
 const flags = t => [t.critical ? pill('critical path', 'critical') : null, t.escalated ? pill('✕ escalated', 'critical') : null,
-  t.manual ? pill('✋ by hand') : null];
+  t.manual ? pill('✋ by hand') : null, t.ally ? pill(`🤝 ${t.ally}`) : null];
 // The title, and under it why the ticket is anchored: two lines, the rest on hover.
 const titleCell = t => [t.title, t.held != null && t.stage !== 'done'
   ? h('div', { class: 'why clamp', 'data-tip': t.held || 'anchored' }, `⚓ ${t.held || 'anchored'}`) : null];
@@ -170,7 +170,7 @@ const board = h('div', { class: 'card board', role: 'img',
 
 const row = [['Ticket', ticket], ['Title', titleCell], ['MR', mrCell], ['Cog', t => t.cog ?? '—'], ['Flags', flags]];
 // The critical path as a diagram, drawn the first time it's opened: each ticket in its column's
-// color, the goal ringed in red, an open blocker outside the convoy dashed. An edge a longer chain
+// color, the goal ringed in red, an open blocker outside the convoy or an ally dashed. An edge a longer chain
 // already implies is left out. Mermaid comes from the CDN, pinned; offline, its source shows.
 const MERMAID = 'https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.esm.min.mjs';
 const FILL = { todo: ['#86b6ef', '#0b0b0b'], progress: ['#5598e7', '#0b0b0b'], qa: ['#256abf', '#fff'],
@@ -194,7 +194,9 @@ const pathChart = cp => {
   return ['flowchart TB',
     ...Object.entries(FILL).map(([c, [fill, ink]]) => `classDef ${c} fill:${fill},color:${ink},stroke:${fill}`),
     'classDef outside fill:none,color:#898781,stroke:#898781,stroke-dasharray:4 3',
-    ...keys.map(k => ticketOf[k]
+    ...keys.map(k => ticketOf[k]?.ally && ticketOf[k].stage !== 'done'
+      ? `${id[k]}["${k}<br/>${text(ticketOf[k].title)}<br/>🤝 ${text(ticketOf[k].ally)}"]:::outside`
+      : ticketOf[k]
       ? `${id[k]}["${k}${ticketOf[k].held != null && ticketOf[k].stage !== 'done' ? ' ⚓' : ''}<br/>${text(ticketOf[k].title)}"]:::${column(ticketOf[k])}`
       : `${id[k]}["${k}<br/>${(n => n ? `convoy #${n}` : 'in no convoy')(cp.outside.find(([a]) => a === k)[2])}"]:::outside`),
     ...cp.edges.filter(([a, b]) => !implied(a, b)).map(([a, b]) => `${id[a]} --> ${id[b]}`),
@@ -207,7 +209,7 @@ const pathDiagram = cp => {
   const box = h('div', { class: 'card', style: 'margin-top:8px' }, h('p', { class: 'note' }, 'Drawing…'));
   const d = h('details', {}, h('summary', {}, `Critical path (${cp.total})`), box,
     h('p', { class: 'note' }, `The goal, ${cp.goal}, ringed in red; each ticket in its column's color, ⚓ anchored; `,
-      'a dashed blocker sails in another convoy. An edge a longer chain implies is left out.'));
+      'a dashed blocker sails in another convoy, or is an ally (🤝, a teammate\'s). An edge a longer chain implies is left out.'));
   d.addEventListener('toggle', async () => {
     if (!d.open || d.dataset.drawn) return;
     d.dataset.drawn = '1';

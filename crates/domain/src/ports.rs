@@ -32,6 +32,8 @@ pub trait TicketRepo {
     /// Moor the ticket (`true`: its MR is kept sailing but never armed) or cast it off.
     fn set_moored(&self, key: &TicketKey, moored: bool, at: &str) -> Result<()>;
     fn is_moored(&self, key: &TicketKey) -> Result<bool>;
+    fn set_peers(&self, keys: &[TicketKey], peers: &[(TicketKey, String)]) -> Result<()>;
+    fn peer(&self, key: &TicketKey) -> Result<Option<String>>;
     /// Record a move fleetd just made in the tracker, so the ledger's readers (the blocker gate,
     /// the frontier, the dashboard) see it now, not at the next sync — which still rewrites it from
     /// the tracker. Leaves `synced_at`, the last tracker read, as it is. A ticket not on the board

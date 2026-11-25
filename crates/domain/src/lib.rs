@@ -366,6 +366,7 @@ pub enum Classification {
     Stacked, // one in-flight parent (an open MR to fork from), one level deep → dispatch stacked (#8)
     Blocked, // a dependency isn't ready (non-terminal, not a single forkable parent) → wait
     Hold,    // held off the frontier (the captain's groom-gate, or the operator)
+    Ally,
 }
 
 /// A captain's convoy-scoped view — the composed read `fleetc context --convoy` serves. Each ticket
@@ -410,6 +411,8 @@ pub struct ConvoyTicketView {
     /// On the convoy's critical path: the goal, or a ticket it waits on.
     #[serde(default)]
     pub critical: bool,
+    #[serde(default)]
+    pub ally: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

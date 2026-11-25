@@ -556,6 +556,25 @@ impl TicketRepo for Ledger {
         }
     }
 
+    fn set_peers(&self, keys: &[TicketKey], peers: &[(TicketKey, String)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for key in keys {
+            match peers.iter().find(|(k, _)| k == key) {
+                Some((_, peer)) => tx.execute(
+                    "INSERT INTO peer_tickets(ticket, peer) VALUES (?1, ?2) ON CONFLICT(ticket) DO UPDATE SET peer = excluded.peer",
+                    params![key.0, peer],
+                )?,
+                None => tx.execute("DELETE FROM peer_tickets WHERE ticket = ?1", params![key.0])?,
+            };
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn peer(&self, key: &TicketKey) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT peer FROM peer_tickets WHERE ticket = ?1", params![key.0], |r| r.get(0)).optional()?)
+    }
+
     fn set_held(&self, key: &TicketKey, held: bool, reason: Option<&str>, at: &str) -> Result<()> {
         // Flip held + log TicketHeld(reason)/TicketReleased (CDC, same txn). Only a real change
         // (held != current) touches a row; a no-op (already in that state) logs nothing. A ticket

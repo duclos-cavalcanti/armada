@@ -184,9 +184,9 @@ whole fleet builds from, and you own and adjudicate them.
    epic that can't be re-parented; `remove` returns it). A ticket is in one convoy at a time,
    and only one that's yours or nobody's: `convoy add` (and `proposal accept --convoy`) assigns an
    unowned one to you, and refuses a teammate's (`NOT-OURS`: assigned to them, or their MR open on
-   it), saying who holds it. `convoy open` refuses an epic holding an open ticket of a teammate's,
-   naming each: a blocker in the convoy we don't control. Move it out of the epic, or settle it with
-   its owner, first.
+   it), saying who holds it. A teammate's ticket in the epic is an **ally**: `convoy open` names each,
+   and the fleet never dispatches it, but it still blocks what waits on it, on the critical path
+   too. Reassigned to you, or unassigned with no MR of theirs, it's the convoy's again.
    `--hand` (on any ticket, the epic's own too) — or a `product-owner` label — sends it to the operator's hand.
    True sequencing is `is blocked by` edges, so the captain's frontier reflects the order. Sign a
    delivered convoy off with `fleetc convoy close <KEY>` (or let its captain close it).

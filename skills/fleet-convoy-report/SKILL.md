@@ -38,7 +38,7 @@ over the convoy's tickets. Cancelled ones are left out.
 its outcome) and every ticket of the convoy it waits on, done or not, as fleetd derives it
 (`critical` in `fleetc context`). It gets its own grade, and its tickets sit in red at the foot of
 each column, and a diagram of it (folded): the path's tickets and their edges, the goal ringed in
-red, each blocker in another convoy dashed with its number. The page is self-contained but for that
+red, each blocker in another convoy dashed with its number, and each ally dashed with its owner. The page is self-contained but for that
 diagram: opening it loads mermaid (pinned) from jsDelivr; offline, it shows the diagram's source. A
 convoy with no goal has none.
 
@@ -53,7 +53,9 @@ cogs made, their subagents included, attributed as `/fleet-cost-report` does (on
 to Tickets. **Blocked** is an open ticket that waits on an open blocker or is Blocked on the tracker;
 it leaves its stage's column (the grade still counts its stage). **Proposed** is the open proposals
 naming the convoy: outside it until accepted, so never in Tickets or the grade. **By hand** means
-marked for a hand, dispatched to one, or worked by one.
+marked for a hand, dispatched to one, or worked by one. **🤝 Ally** is a teammate's ticket in the
+convoy (assigned to them, or their MR open on it): the fleet never dispatches it, but it still
+blocks what waits on it, and counts in Tickets and the grade.
 
 ## Hand off
 

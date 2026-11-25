@@ -26,6 +26,8 @@ def grade: if length == 0 then 0 else (map(.stage | weight) | add) * 100 / (3 * 
         held: .held,
         manual: (.hand or .live_cog == "hand" or any($manual[]; . == $k)),
         escalated: .inspect,
+        # A teammate's (assigned to them, or their MR open on it): never dispatched, still counted.
+        ally: .ally,
         # On the critical path, as fleetd derives it: the convoy's goal and every ticket it waits on.
         critical: (.critical // false)
       })) as $tickets

@@ -670,16 +670,11 @@ pub(crate) fn classify(ledger: &Ledger, ticket: &Ticket, armada: &[Ship], stacks
     if !matches!(ticket.status, Some(TicketStatus::Todo)) {
         return Ok(None); // past the dispatch frontier
     }
+    if ally(ledger, ticket, armada)?.is_some() {
+        return Ok(Some(Classification::Ally));
+    }
     if ticket.held {
         return Ok(Some(Classification::Hold));
-    }
-    // A teammate builds it unclaimed (their MR is open on it, the ticket unassigned): not ours to
-    // dispatch (the ownership rule — a dispatch would be refused `NOT-OURS`).
-    if ticket.assignee.is_none()
-        && OrderRepo::get(ledger, &ticket.key)?.is_none()
-        && armada.iter().any(|s| s.ticket.as_ref() == Some(&ticket.key) && s.ended_at.is_none())
-    {
-        return Ok(None);
     }
     // Which blockers aren't terminal yet?
     let mut pending = Vec::new();
@@ -696,6 +691,19 @@ pub(crate) fn classify(ledger: &Ledger, ticket: &Ticket, armada: &[Ship], stacks
         return Ok(Some(Classification::Stacked));
     }
     Ok(Some(Classification::Blocked))
+}
+
+pub(crate) fn ally(ledger: &Ledger, ticket: &Ticket, armada: &[Ship]) -> Result<Option<String>> {
+    if let Some(peer) = TicketRepo::peer(ledger, &ticket.key)? {
+        return Ok(Some(format!("assigned to {peer}")));
+    }
+    if ticket.assignee.is_some() || OrderRepo::get(ledger, &ticket.key)?.is_some() {
+        return Ok(None);
+    }
+    Ok(armada
+        .iter()
+        .find(|s| s.ticket.as_ref() == Some(&ticket.key) && s.ended_at.is_none())
+        .map(|mr| format!("unassigned, but !{} by {} is open on it", mr.iid, mr.pilot)))
 }
 
 /// The branch a STACKED ticket forks off (`origin/<parent's source>`), or `None` when it can't
@@ -3164,20 +3172,25 @@ mod tests {
     }
 
     #[test]
-    fn a_ticket_a_teammate_builds_unclaimed_is_off_the_frontier() {
+    fn a_ticket_a_teammate_holds_is_an_ally() {
         let db = db();
-        ticket(&db, "PROJ-1", TicketStatus::Todo, false, vec![]);
+        let key = TicketKey("PROJ-1".into());
+        ticket(&db, "PROJ-1", TicketStatus::Todo, true, vec![]);
         let class = |db: &Ledger| {
-            let t = TicketRepo::get(db, &TicketKey("PROJ-1".into())).unwrap().unwrap();
+            let t = TicketRepo::get(db, &key).unwrap().unwrap();
             classify(db, &t, &db.armada().unwrap(), true).unwrap()
         };
-        assert_eq!(class(&db), Some(Classification::Clean));
-        ship(&db, 10, "PROJ-1", ShipState::Open); // a teammate's: no order of ours
-        assert_eq!(class(&db), None, "their MR is open on it: not ours to dispatch");
-        let mut t = TicketRepo::get(&db, &TicketKey("PROJ-1".into())).unwrap().unwrap();
+        assert_eq!(class(&db), Some(Classification::Hold));
+        ship(&db, 10, "PROJ-1", ShipState::Open);
+        assert_eq!(class(&db), Some(Classification::Ally), "their MR is open on it: an ally, held or not");
+        let mut t = TicketRepo::get(&db, &key).unwrap().unwrap();
         t.assignee = Some("me".into());
         TicketRepo::upsert(&db, &t).unwrap();
-        assert_eq!(class(&db), Some(Classification::Clean), "assigned (to us; a peer's is the dispatch gate's): the tracker decides");
+        assert_eq!(class(&db), Some(Classification::Hold), "assigned to us: ours, whoever's MR is on it");
+        db.set_peers(std::slice::from_ref(&key), &[(key.clone(), "Morgan".into())]).unwrap();
+        assert_eq!(class(&db), Some(Classification::Ally), "assigned to a teammate");
+        db.set_peers(std::slice::from_ref(&key), &[]).unwrap();
+        assert_eq!(class(&db), Some(Classification::Hold), "reassigned to us");
     }
 
     #[test]

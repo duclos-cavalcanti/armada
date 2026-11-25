@@ -95,6 +95,13 @@ CREATE TABLE IF NOT EXISTS hand_tickets (
     marked_at TEXT NOT NULL
 );
 
+-- Tickets assigned to a teammate, not the operator, as the tracker said at the last sync: allies,
+-- never dispatched. A sync of the ticket rewrites its row.
+CREATE TABLE IF NOT EXISTS peer_tickets (
+    ticket TEXT PRIMARY KEY REFERENCES tickets(key),
+    peer   TEXT NOT NULL CHECK (length(trim(peer)) > 0)
+);
+
 -- Tickets the operator moors (`fleetc moor`): its MR is kept sailing (rebased, reviews answered,
 -- CI fixed) but never armed — the operator merges it.
 CREATE TABLE IF NOT EXISTS moored_tickets (

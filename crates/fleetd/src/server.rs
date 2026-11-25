@@ -347,13 +347,11 @@ fn handle_convoy(request: &str, cmds: &Sender<Command>, open: bool) -> String {
         Ok(g) => g,
         Err(e) => return http_response("400 Bad Request", "text/plain", &e.to_string()),
     };
+    if open {
+        return relay(cmds, |reply| Command::OpenConvoy { key, title: dto.title, plan: dto.plan, goal, standing: dto.standing, delegation: dto.delegation, reply });
+    }
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    let cmd = if open {
-        Command::OpenConvoy { key, title: dto.title, plan: dto.plan, goal, standing: dto.standing, delegation: dto.delegation, reply: reply_tx }
-    } else {
-        Command::CloseConvoy { key, captain: dto.captain, reply: reply_tx }
-    };
-    if cmds.send(cmd).is_err() {
+    if cmds.send(Command::CloseConvoy { key, captain: dto.captain, reply: reply_tx }).is_err() {
         return http_response("503 Service Unavailable", "text/plain", "writer unavailable");
     }
     match reply_rx.recv() {
@@ -1459,7 +1457,6 @@ mod tests {
                     Command::RecordStatus { reply, .. } => { let _ = reply.send(Ok("ok".into())); }
                     Command::Dispatch { reply, .. }
                     | Command::LaunchHand { reply, .. }
-                    | Command::OpenConvoy { reply, .. }
                     | Command::CloseConvoy { reply, .. }
                     | Command::Anchor { reply, .. }
                     | Command::Weigh { reply, .. }
@@ -1474,6 +1471,7 @@ mod tests {
                     Command::Propose { reply, .. }
                     | Command::AcceptProposal { reply, .. }
                     | Command::AddToConvoy { reply, .. }
+                    | Command::OpenConvoy { reply, .. }
                     | Command::Decommission { reply, .. }
                     | Command::Recall { reply, .. }
                     | Command::RemoveFromConvoy { reply, .. }
@@ -1517,7 +1515,6 @@ mod tests {
                     }
                     Command::RecordStatus { reply, .. } => { let _ = reply.send(Ok("ok".into())); }
                     Command::LaunchHand { reply, .. }
-                    | Command::OpenConvoy { reply, .. }
                     | Command::CloseConvoy { reply, .. }
                     | Command::Anchor { reply, .. }
                     | Command::Weigh { reply, .. }
@@ -1532,6 +1529,7 @@ mod tests {
                     Command::Propose { reply, .. }
                     | Command::AcceptProposal { reply, .. }
                     | Command::AddToConvoy { reply, .. }
+                    | Command::OpenConvoy { reply, .. }
                     | Command::Decommission { reply, .. }
                     | Command::Recall { reply, .. }
                     | Command::RemoveFromConvoy { reply, .. }

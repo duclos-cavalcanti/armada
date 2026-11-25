@@ -44,14 +44,21 @@ pub fn sync_convoy(ledger: &Ledger, tracker: &dyn Tracker, convoy: &ConvoyKey, n
 /// blockers first, then the tickets, then the tickets' edges again, so an edge between two tickets
 /// new to the ledger has both ends when it's written.
 fn sync_with_blockers(ledger: &Ledger, tracker: &dyn Tracker, tickets: &[TrackerTicket], now: &str) -> Result<()> {
-    let blockers = fetch(tracker, &missing(tickets, tickets.iter().flat_map(|t| t.blocked_by.iter().cloned())), "blocker");
-    for t in blockers.iter().chain(tickets) {
-        TicketRepo::sync(ledger, t, now)?;
-    }
+    let mut blockers = fetch(tracker, &missing(tickets, tickets.iter().flat_map(|t| t.blocked_by.iter().cloned())), "blocker");
+    blockers.extend_from_slice(tickets);
+    record(ledger, tracker, &blockers, now)?;
     for t in tickets {
         ledger.set_blocked_by(&t.key, &t.blocked_by)?;
     }
     Ok(())
+}
+
+pub fn record(ledger: &Ledger, tracker: &dyn Tracker, tickets: &[TrackerTicket], now: &str) -> Result<()> {
+    for t in tickets {
+        TicketRepo::sync(ledger, t, now)?;
+    }
+    let keys: Vec<TicketKey> = tickets.iter().map(|t| t.key.clone()).collect();
+    ledger.set_peers(&keys, &tracker.assigned_peers(&keys)?)
 }
 
 /// The keys of `wanted` not among `have`, each once, in order.

@@ -32,7 +32,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc status   --cog <kind> [--ticket <KEY-N>|--convoy <KEY>] --state <state> [--last-action <text>]\n  \
      fleetc dispatch --ticket <KEY-N> --ac <summary> [--hand] [--fork-from <ref>] [--worktree <path>] [--park-at <where>]\n  \
      fleetc hand     [--worktree <path>]   (ticketless operator-driven hand in a worktree; defaults to cwd)\n  \
-     fleetc convoy   open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] | close [<KEY>]   (the plan ties its tickets together; the goal proves its outcome, and its critical path is all it waits on; standing: fleet-wide work, never delivered; delegation: the admiral convened on each confirmed escalation rules it, referring to you only what has no way out; re-opening keeps what you leave out; an epic holding a teammate's open ticket is refused NOT-OURS)\n  \
+     fleetc convoy   open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] | close [<KEY>]   (the plan ties its tickets together; the goal proves its outcome, and its critical path is all it waits on; standing: fleet-wide work, never delivered; delegation: the admiral convened on each confirmed escalation rules it, referring to you only what has no way out; re-opening keeps what you leave out; a teammate's ticket in the epic is an ally: never dispatched, still a blocker)\n  \
      fleetc convoy   add <KEY> <KEY-N> [--hand] | remove <KEY> <KEY-N>   (a ticket joins the convoy — its only one, for a hand with --hand — or an added one leaves; only one that's yours or nobody's, assigned to you: a teammate's is refused NOT-OURS)\n  \
      fleetc convoy   list | plan [<KEY>] [--history]   (the active convoys + their open tickets | a convoy's plan; --history: each change as a diff)\n  \
      fleetc anchor   <KEY-N> [--reason <why>] [--not-ready]   (hold everything on it: off the frontier, its cogs stopped, its MR disarmed + drafted; --not-ready: a captain's Ready check failed it, and an admiral is convened to groom it)\n  \
@@ -287,7 +287,7 @@ fn convoy(args: &[String]) -> Result<()> {
                 }
             }
             let key = convoy_key(&key.ok_or_else(|| anyhow!("convoy open needs <KEY>"))?, "convoy open")?;
-            submit("/convoy-open", &wire::ConvoyCmd { key, title, plan, goal, standing, delegation, captain: false })
+            post_and_print("/convoy-open", &wire::ConvoyCmd { key, title, plan, goal, standing, delegation, captain: false })
         }
         Some("close") => {
             let key = args.get(1).cloned().or_else(|| own("FLEET_CONVOY")).ok_or_else(|| anyhow!("convoy close needs <KEY>"))?;
@@ -868,6 +868,9 @@ fn render_convoy_table(json: &str) -> Result<String> {
     };
     let waiting = |t: &serde_json::Value| -> String {
         let keys: Vec<&str> = t["waiting_on"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect();
+        if let Some(who) = t["ally"].as_str() {
+            return format!("ally, {who}");
+        }
         match (keys.is_empty(), t["held"].as_str()) {
             (_, Some(reason)) => format!("held{}", if reason.is_empty() { String::new() } else { format!(": {reason}") }),
             (false, None) => format!("blocked by {}", keys.join(", ")),
@@ -2371,10 +2374,12 @@ mod tests {
         let view = r#"{"convoy":"PROJ-100","goal":"PROJ-2","tickets":[
             {"key":"PROJ-1","status":"done","critical":true,"waiting_on":[]},
             {"key":"PROJ-2","status":"todo","critical":true,"waiting_on":["PROJ-1"]},
-            {"key":"PROJ-3","status":"todo","waiting_on":[]}]}"#;
+            {"key":"PROJ-3","status":"todo","waiting_on":[]},
+            {"key":"PROJ-4","status":"todo","classification":"ally","ally":"assigned to Morgan","waiting_on":[]}]}"#;
         let out = render_convoy_table(view).unwrap();
         assert!(out.starts_with("goal PROJ-2 · * on its critical path (2)\n"), "{out}");
         assert!(out.contains("\nPROJ-1*      done") && out.contains("\nPROJ-3       todo"), "{out}");
+        assert!(out.contains("\nPROJ-4       todo         ally") && out.trim_end().ends_with("ally, assigned to Morgan"), "{out}");
         let none = render_convoy_table(r#"{"convoy":"PROJ-100","tickets":[]}"#).unwrap();
         assert!(none.starts_with("no goal: no critical path\n"), "{none}");
         let standing = render_convoy_table(r#"{"convoy":"PROJ-100","standing":true,"tickets":[]}"#).unwrap();
