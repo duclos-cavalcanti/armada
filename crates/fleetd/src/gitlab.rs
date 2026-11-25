@@ -266,6 +266,10 @@ impl Forge for GlabForge {
         self.cancel_auto_merge(iid)
     }
 
+    fn skip_ci_push_option(&self) -> Option<&'static str> {
+        Some("ci.skip")
+    }
+
     fn me(&self) -> Result<String> {
         let me: serde_json::Value = serde_json::from_str(&self.api("user")?)?;
         Ok(me.get("username").and_then(|u| u.as_str()).context("glab api user: no username")?.to_string())

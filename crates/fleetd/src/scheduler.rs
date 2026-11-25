@@ -599,7 +599,7 @@ fn recall<H: SessionHost>(
     }
     let mut kept = Vec::new();
     for (ship, _) in ships.iter().filter(|(s, _)| !s.source.is_empty()) {
-        match crate::git::GitWorktrees::new(project).lay_up(&ship.source, ship.iid) {
+        match crate::git::GitWorktrees::new(project).lay_up(&ship.source, ship.iid, forge.skip_ci_push_option()) {
             Ok(branch) => {
                 did.push(format!("kept {} as {branch}", ship.source));
                 kept.push(branch);

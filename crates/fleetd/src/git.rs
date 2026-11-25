@@ -123,11 +123,17 @@ impl GitWorktrees {
         Ok(())
     }
 
-    pub fn lay_up(&self, branch: &str, iid: i64) -> Result<String> {
+    pub fn lay_up(&self, branch: &str, iid: i64, push_option: Option<&str>) -> Result<String> {
         let kept = format!("recalled/{iid}/{branch}");
         let tracking = format!("refs/remotes/origin/{branch}");
         self.git(&["fetch", "--quiet", "--no-tags", "origin", &format!("+refs/heads/{branch}:{tracking}")])?;
-        self.git(&["push", "--quiet", "--atomic", "origin", &format!("{tracking}:refs/heads/{kept}"), &format!(":refs/heads/{branch}")])?;
+        let (keep, drop) = (format!("{tracking}:refs/heads/{kept}"), format!(":refs/heads/{branch}"));
+        let mut push = vec!["push", "--quiet", "--atomic"];
+        if let Some(option) = push_option {
+            push.extend(["-o", option]);
+        }
+        push.extend(["origin", keep.as_str(), drop.as_str()]);
+        self.git(&push)?;
         let _ = self.git(&["update-ref", "-d", &tracking]);
         Ok(kept)
     }
@@ -206,12 +212,13 @@ mod tests {
         git(Path::new(&project), &["push", "-q", "origin", "HEAD:refs/heads/feature/PROJ-1-x"]);
         let wt = GitWorktrees::new(&project);
 
-        assert_eq!(wt.lay_up("feature/PROJ-1-x", 7).unwrap(), "recalled/7/feature/PROJ-1-x");
+        git(&dir.join("origin.git"), &["config", "receive.advertisePushOptions", "true"]);
+        assert_eq!(wt.lay_up("feature/PROJ-1-x", 7, Some("ci.skip")).unwrap(), "recalled/7/feature/PROJ-1-x");
         let heads = Command::new("git").arg("-C").arg(dir.join("origin.git")).args(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"]).output().unwrap();
         let heads = String::from_utf8_lossy(&heads.stdout);
         assert!(heads.contains(&format!("refs/heads/recalled/7/feature/PROJ-1-x {sha}")), "{heads}");
         assert!(!heads.contains("refs/heads/feature/"), "{heads}");
-        assert!(wt.lay_up("feature/PROJ-1-x", 7).is_err(), "nothing left to lay up");
+        assert!(wt.lay_up("feature/PROJ-1-x", 7, None).is_err(), "nothing left to lay up");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -293,6 +293,9 @@ pub trait Forge {
     fn me(&self) -> Result<String> {
         anyhow::bail!("this forge can't say who the fleet's user is")
     }
+    fn skip_ci_push_option(&self) -> Option<&'static str> {
+        None
+    }
     /// The paths each MR changes, every iid at once where the forge allows (one query on GitLab):
     /// what a lookout's crossing check holds a review against, with no branch fetched.
     fn changed_paths(&self, _iids: &[i64]) -> Result<Vec<(i64, Vec<String>)>> {
