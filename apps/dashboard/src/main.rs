@@ -162,6 +162,7 @@ pub struct App {
     pub yank_requested: Option<YankScope>,
     /// Zoom: the focused pane fills the body; `space` toggles it.
     pub zoomed: bool,
+    pub critical_only: bool,
     pub project: wire::Project,
     pub fleet: Fleet,
     pub last_refresh: Instant,
@@ -181,6 +182,7 @@ impl App {
             help: false,
             yank_requested: None,
             zoomed: false,
+            critical_only: false,
             fleet: Fleet::load(&project),
             project,
             last_refresh: Instant::now(),
@@ -391,6 +393,11 @@ impl App {
                 self.zoomed = !self.zoomed;
                 return;
             }
+            KeyCode::Char('c') => {
+                self.critical_only = !self.critical_only;
+                self.refresh(true);
+                return;
+            }
             KeyCode::Tab => {
                 self.tab = self.tab.step(1);
                 return;
@@ -443,6 +450,9 @@ impl App {
     fn refresh(&mut self, force: bool) {
         if force || self.last_refresh.elapsed() >= Duration::from_secs(1) {
             self.fleet = Fleet::load(&self.project);
+            if self.critical_only {
+                self.fleet.keep_critical();
+            }
             self.notify_health();
             self.last_refresh = Instant::now();
             for tab in TabId::all() {

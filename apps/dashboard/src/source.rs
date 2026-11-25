@@ -367,6 +367,19 @@ impl Fleet {
         ticket.is_some_and(|t| self.critical.contains(t))
     }
 
+    pub fn keep_critical(&mut self) {
+        let path = &self.critical;
+        let on = |t: Option<&TicketKey>| t.is_some_and(|t| path.contains(t));
+        self.dispatched.retain(|o| on(Some(&o.order.ticket)));
+        self.workers.retain(|c| on(c.session.ticket.as_ref()));
+        self.hands.retain(|c| on(c.session.ticket.as_ref()));
+        self.landing.retain(|r| on(r.ship.ticket.as_ref()));
+        self.armada.retain(|r| on(r.ship.ticket.as_ref()));
+        self.held.retain(|t| on(Some(&t.key)));
+        let ships: HashSet<_> = self.armada.iter().map(|r| &r.ship.id).collect();
+        self.crew.retain(|c| c.session.kind != CrewKind::Lookout || c.session.ship.as_ref().is_some_and(|s| ships.contains(s)));
+    }
+
     /// An open convoy's number; `None` for no convoy, or one no longer open.
     pub fn convoy_no(&self, convoy: Option<&ConvoyKey>) -> Option<i64> {
         self.convoys.iter().find(|c| Some(&c.key) == convoy).map(|c| c.no)

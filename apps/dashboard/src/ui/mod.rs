@@ -41,6 +41,7 @@ const HELP: &[(&str, &str)] = &[
     ("j / k", "row down / up"),
     ("h / l", "swap a pane for its alternate: proposals ↔ anchored, workers ↔ hands"),
     ("space", "zoom the focused pane"),
+    ("c", "show only the critical paths' work"),
     ("y / Y", "yank the pane / the page"),
     ("?", "this help"),
 ];
@@ -275,7 +276,11 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
 
 fn render_footer(f: &mut Frame, area: Rect, app: &App) {
     let dim = Style::default().fg(Color::DarkGray);
-    let zoom = if app.zoomed { "[ZOOMED]  " } else { "" };
+    let zoom = format!(
+        "{}{}",
+        if app.zoomed { "[ZOOMED]  " } else { "" },
+        if app.critical_only { "[CRITICAL PATH]  " } else { "" }
+    );
     let status = match &app.fleet.load_error {
         Some(e) => format!("ledger unreachable: {}", short(e, 48)),
         None => tick_summary(&app.fleet.tick),
