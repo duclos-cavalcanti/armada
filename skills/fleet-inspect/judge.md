@@ -20,6 +20,8 @@ captain's in the recommendation. **CONFIRM** when no option passes all three, or
 needs a change beyond both lanes (an amendment that changes behaviour or an AC's intent, a plan
 decision, an invariant, a permission, a ticket outside the convoy) or a security ruling. Those
 fail a check by definition.
+Never a way out: a sailor drafting or disarming an MR to keep it from arming over a project rule.
+The fleet arms regardless; a hold is an anchor.
 
 Gather it yourself; your dispatcher's read of it is not evidence:
 

@@ -29,7 +29,7 @@
 
 use crate::now_rfc3339;
 use crate::Cog;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use domain::ports::{
     CaseRepo, ConvoyRepo, EventLog, Forge, LookoutRepo, OrderRepo, ReportRepo, SessionHost,
     SessionRepo, ShipRepo, TicketRepo, Tracker,
@@ -1583,6 +1583,14 @@ fn launch_sailor<H: SessionHost, F: Forge + ?Sized>(
         .find(|s| s.ticket.as_ref() == Some(&tkey) && s.ended_at.is_none())
         .ok_or_else(|| anyhow!("launch_sailor {ticket}: no open ship"))?;
 
+    // A sailor's MR is ready: its handoff made it so, and a draft since is no hold (only an anchor
+    // drafts, and an anchored ticket's sailor stands by). The sweep starts from ready.
+    let held = TicketRepo::get(ledger, &tkey)?.is_some_and(|t| t.held);
+    if !held && ShipRepo::snapshot(ledger, &ship.id)?.is_some_and(|s| s.state == ShipState::Draft) {
+        forge.set_draft(ship.iid, false).with_context(|| format!("launch_sailor {ticket}: marking !{} ready", ship.iid))?;
+        tracing::info!("launch_sailor {ticket}: !{} was a draft, marked ready", ship.iid);
+    }
+
     let snap = fresh_snapshot(ledger, forge, &ship)?;
     ShipRepo::set_swept(ledger, &ship.id, Some(&ship_fingerprint(&snap, has_open_blocker(ledger, &tkey)?)))?;
     ShipRepo::count_round(ledger, &ship.id)?;
@@ -2736,6 +2744,7 @@ mod tests {
         review_requested: RefCell<Vec<String>>, // tickets request_review was called for
         blocks: RefCell<Vec<(i64, Vec<i64>)>>,  // the sync_blocks calls
         retargets: RefCell<Vec<(i64, String)>>,
+        drafted: RefCell<Vec<(i64, bool)>>, // the set_draft calls
     }
     impl FakeForge {
         fn new() -> Self {
@@ -2744,6 +2753,7 @@ mod tests {
                 review_requested: RefCell::new(vec![]),
                 blocks: RefCell::new(vec![]),
                 retargets: RefCell::new(vec![]),
+                drafted: RefCell::new(vec![]),
             }
         }
     }
@@ -2783,7 +2793,8 @@ mod tests {
         fn close_mr(&self, _: i64) -> Result<()> {
             Ok(())
         }
-        fn set_draft(&self, _: i64, _: bool) -> Result<()> {
+        fn set_draft(&self, iid: i64, draft: bool) -> Result<()> {
+            self.drafted.borrow_mut().push((iid, draft));
             Ok(())
         }
         fn open_mr(&self, _: &domain::MrDraft) -> Result<String> {
@@ -3378,6 +3389,46 @@ mod tests {
         ship(&db, 10, "PROJ-1", ShipState::Open);
         session(&db, CrewKind::Sailor, "PROJ-1", false); // a live sailor holds it
         assert!(plan(&db, &[], true, &LIVE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sailor_launches_on_a_ready_mr_never_a_draft_unless_its_ticket_is_anchored() {
+        let free = db();
+        ticket(&free, "PROJ-1", TicketStatus::InQa, false, vec![]);
+        order_wt(&free, "PROJ-1", true, Some("/wt/PROJ-1"));
+        ship(&free, 10, "PROJ-1", ShipState::Draft); // drafted since its handoff: no hold
+        let forge = FakeForge::new();
+        *forge.snapshot.borrow_mut() = Some(ForgeShip {
+            iid: 10,
+            url: "u".into(),
+            target: "master".into(),
+            source: String::new(),
+            pilot: "me".into(),
+            ticket: Some(TicketKey("PROJ-1".into())),
+            title: "T".into(),
+            state: ShipState::Open,
+            head_sha: "h".into(),
+            has_conflicts: false,
+            open_threads: 0,
+            total_threads: 0,
+            approvals: Approvals { current: 0, required: 0 },
+            armed: false,
+            on_merge_train: false,
+            blocked_by: vec![],
+            pipeline: None,
+            merge_status: None,
+        });
+        launch_sailor(&free, &forge, &FakeHost::new(), "PROJ-1", None, "").unwrap();
+        assert_eq!(*forge.drafted.borrow(), vec![(10, false)], "marked ready before the sweep");
+
+        let anchored = db();
+        ticket(&anchored, "PROJ-1", TicketStatus::InQa, true, vec![]); // anchored: its draft is the hold
+        order_wt(&anchored, "PROJ-1", true, Some("/wt/PROJ-1"));
+        ship(&anchored, 10, "PROJ-1", ShipState::Draft);
+        let held = FakeForge::new();
+        *held.snapshot.borrow_mut() = forge.snapshot.borrow().clone();
+        launch_sailor(&anchored, &held, &FakeHost::new(), "PROJ-1", None, "").unwrap();
+        assert!(held.drafted.borrow().is_empty(), "an anchor's draft stays");
     }
 
     #[test]

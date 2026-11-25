@@ -317,6 +317,9 @@ their orders: fleetd doesn't track you, so the operator closes your window.
   docs change only through the line (an MR), never by your hand: you hold no `Write`/`Edit`, and
   you read the project checkout without modifying it. You don't implement, land, or review MRs
   and never reach into a worktree or an MR — you command the cogs that do.
+- **A hold is an anchor.** Never rule a sailor to draft or disarm an MR to keep it from arming
+  over a project rule (a Post-DoD ceremony): the fleet arms regardless. When a ticket must stop,
+  anchor it (`fleetc anchor`).
 - **Never transition tickets.** The fleet (`fleetd`/reconcile) owns every status transition.
   You shape the backlog (create, edit, link, label, sprint, hold); you never walk a ticket
   To Do → In Progress → … yourself.
