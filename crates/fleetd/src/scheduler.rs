@@ -1075,16 +1075,14 @@ pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: boo
     let board = TicketRepo::board(ledger)?;
     let goal = ConvoyRepo::goal(ledger, convoy)?;
     let path = goal.as_ref().map(|g| domain::upstream(g, &board)).unwrap_or_default();
-    let active = ConvoyRepo::active(ledger)?;
-    let this = active.iter().find(|c| &c.key == convoy);
-    let path_only = this.is_some_and(|c| crate::settings::path_only(ledger).contains(&c.no));
+    let held_paths = crate::reconcile::path_held(ledger)?;
     let mut tickets = Vec::new();
     for t in board {
         if t.convoy.as_ref() != Some(convoy) {
             continue;
         }
         let classification = match crate::reconcile::classify(ledger, &t, &armada, stacks)? {
-            Some(Classification::Clean | Classification::Stacked) if path_only && !path.contains(&t.key) => Some(Classification::Hold),
+            Some(Classification::Clean | Classification::Stacked) if crate::reconcile::off_path(&held_paths, &t) => Some(Classification::Hold),
             c => c,
         };
         let dispatched = OrderRepo::get(ledger, &t.key)?.is_some();
@@ -1123,7 +1121,7 @@ pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: boo
             inspect,
         });
     }
-    let standing = this.is_some_and(|c| c.standing);
+    let standing = ConvoyRepo::active(ledger)?.iter().any(|c| &c.key == convoy && c.standing);
     Ok(ConvoyView { convoy: convoy.clone(), plan: ConvoyRepo::plan(ledger, convoy)?, goal, standing, tickets })
 }
 

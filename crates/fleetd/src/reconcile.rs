@@ -77,11 +77,15 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
     // starts early off the parent's branch (the producer cut the worktree there) instead of waiting
     // for the parent to merge; `tend_blocks` + the parent-targeted MR handle order + rebase-loop.
     let armada = ledger.armada()?;
+    let held_paths = path_held(ledger)?;
     for order in ledger.queue()? {
         let ticket = match TicketRepo::get(ledger, &order.ticket)? {
             Some(t) => t,
             None => continue,
         };
+        if order.auto_impl && off_path(&held_paths, &ticket) {
+            continue;
+        }
         // A worker is frontier work — spawn only on a READY (To Do, blockers terminal) or STACKED
         // ticket. A hand is operator intent — spawn it wherever the operator dispatched it, whatever
         // the ticket's status (it's not frontier work; the operator drives it by hand).
@@ -598,6 +602,26 @@ fn tend_targets<F: Forge + ?Sized>(ledger: &Ledger, forge: &F) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn path_held(ledger: &Ledger) -> Result<Vec<(ConvoyKey, std::collections::HashSet<TicketKey>)>> {
+    let path_only = crate::settings::path_only(ledger);
+    if path_only.is_empty() {
+        return Ok(vec![]);
+    }
+    let board = TicketRepo::board(ledger)?;
+    Ok(ConvoyRepo::active(ledger)?
+        .into_iter()
+        .filter(|c| path_only.contains(&c.no))
+        .map(|c| {
+            let path = c.goal.as_ref().map(|g| domain::upstream(g, &board)).unwrap_or_default();
+            (c.key, path)
+        })
+        .collect())
+}
+
+pub(crate) fn off_path(held: &[(ConvoyKey, std::collections::HashSet<TicketKey>)], ticket: &Ticket) -> bool {
+    held.iter().any(|(convoy, path)| ticket.convoy.as_ref() == Some(convoy) && !path.contains(&ticket.key))
 }
 
 /// Ready = To Do, not held, and every blocker is terminal (Done/Cancelled). The absorbed
@@ -2187,6 +2211,31 @@ mod tests {
         ticket(&db, "PROJ-1", TicketStatus::Todo, false, vec![]);
         order(&db, "PROJ-1", false);
         assert_eq!(plan(&db, &[], true, &LIVE).unwrap()[0], Action::Spawn { ticket: "PROJ-1".into(), kind: "hand".into() });
+    }
+
+    #[test]
+    fn a_path_only_convoy_spawns_no_worker_off_its_critical_path() {
+        let db = db();
+        let convoy = ConvoyKey("PROJ-100".into());
+        db.open(&convoy, None, false, "t").unwrap();
+        for key in ["PROJ-1", "PROJ-2", "PROJ-3"] {
+            convoy_ticket(&db, key, "PROJ-100", TicketStatus::Todo);
+        }
+        TicketRepo::set_blocked_by(&db, &TicketKey("PROJ-2".into()), &[TicketKey("PROJ-1".into())]).unwrap();
+        db.set_goal(&convoy, &TicketKey("PROJ-2".into()), "t").unwrap();
+        order(&db, "PROJ-1", true);
+        order(&db, "PROJ-3", true);
+        let spawned = |db: &Ledger| -> Vec<String> {
+            plan(db, &[], true, &LIVE).unwrap().into_iter().filter_map(|a| match a {
+                Action::Spawn { ticket, .. } => Some(ticket),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(spawned(&db), ["PROJ-1", "PROJ-3"]);
+        db.setting_set("path_only", &ConvoyRepo::active(&db).unwrap()[0].no.to_string()).unwrap();
+        assert_eq!(spawned(&db), ["PROJ-1"], "the off-path order waits");
+        order(&db, "PROJ-3", false);
+        assert_eq!(spawned(&db), ["PROJ-1", "PROJ-3"], "a hand is the operator's: it spawns");
     }
 
     #[test]
