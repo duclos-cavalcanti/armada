@@ -555,10 +555,13 @@ fn convoy_style(no: Option<i64>) -> Style {
     }
 }
 
-/// A ticket's key, `🪢` beside it when it's moored (its MR never armed), `📝` when a reviewer
-/// requested changes on its MR.
+/// A ticket's key, `🚧` beside it when its MR is a draft, `🪢` when it's moored (its MR never
+/// armed), `📝` when a reviewer requested changes on its MR.
 fn ticket_cell(ticket: Option<&domain::TicketKey>, snap: Option<&ShipSnapshot>, moored: bool) -> (String, usize, Style) {
     let mut key = ticket.map_or_else(|| "—".into(), |t| t.0.clone());
+    if snap.is_some_and(|s| s.state == domain::ShipState::Draft) {
+        key += " 🚧";
+    }
     if moored {
         key += " 🪢";
     }
@@ -912,6 +915,7 @@ mod tests {
         let width = |t: &str| cells(vec![(t.into(), 12, Style::default())]).width();
         assert_eq!(width("ARMT-1 📝"), width("ARMT-1"));
         assert_eq!(width("ARMT-1 🪢 📝"), width("ARMT-1"));
+        assert_eq!(width("ARMT-1 🚧"), width("ARMT-1"));
         assert_eq!(width("⚓ sleeping"), width("sleeping"));
     }
 }

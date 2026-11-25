@@ -35,7 +35,7 @@ Cycle with `Tab` / `S-Tab`:
     admiral's on its escalation (`analyzing`, `escalated`: the ruling is yours, `ruled`; `e` switches
     to it), pipeline, approvals, armed / on a merge train, open threads, what it's blocked on, merge status.
     Here and in Implementation, `📝` beside a ticket: a reviewer requested changes on its MR; `🪢`:
-    it's moored (`fleetc moor`), its MR never armed;
+    it's moored (`fleetc moor`), its MR never armed; `🚧`: its MR is a draft;
   - an escalation reads by who holds it: **flagged** (no captain has looked), **triage** (a
     captain is inspecting it, or sent its way out), **escalated** (confirmed: yours), **ruled**
     (your ruling went to the cog, `fleetc ruling`; it clears when the cog moves on). `v` reads
