@@ -377,6 +377,7 @@ impl Fleet {
         let moored: HashSet<TicketKey> =
             self.board.iter().filter(|t| t.convoy.as_ref().is_some_and(|c| anchored.contains(c))).map(|t| t.key.clone()).collect();
         self.convoys.retain(|c| c.anchored_at.is_none());
+        self.proposals.retain(|p| !p.proposed.convoy().is_some_and(|c| anchored.contains(c)));
         self.keep(|t| !t.is_some_and(|t| moored.contains(t)));
     }
 
@@ -568,8 +569,18 @@ mod tests {
     #[test]
     fn under_way_drops_the_anchored_convoys_and_their_tickets_only() {
         let board = vec![ticket("P-1", Some("C-1")), ticket("P-2", Some("C-2")), ticket("P-3", None)];
-        let mut f = Fleet { convoys: vec![convoy("C-1", 1, true), convoy("C-2", 2, false)], held: board.clone(), board, ..Default::default() };
+        let proposal = |id: i64, convoy: Option<&str>| Proposal {
+            id: domain::ProposalId(id),
+            from_ticket: None,
+            proposed: domain::Proposed::Existing { ticket: TicketKey("P-9".into()), why: "w".into(), convoy: convoy.map(|c| ConvoyKey(c.into())) },
+            created_at: "t".into(),
+            ended_at: None,
+            accepted_as: None,
+        };
+        let proposals = vec![proposal(1, Some("C-1")), proposal(2, Some("C-2")), proposal(3, None)];
+        let mut f = Fleet { convoys: vec![convoy("C-1", 1, true), convoy("C-2", 2, false)], held: board.clone(), board, proposals, ..Default::default() };
         f.keep_under_way();
+        assert_eq!(f.proposals.iter().map(|p| p.id.0).collect::<Vec<_>>(), [2, 3], "a proposal joining an anchored convoy is hidden");
         assert_eq!(f.convoys.iter().map(|c| c.no).collect::<Vec<_>>(), [2]);
         assert_eq!(f.held.iter().map(|t| t.key.0.as_str()).collect::<Vec<_>>(), ["P-2", "P-3"]);
     }

@@ -71,7 +71,7 @@ until the check passes. The tab strip's title is fleetd's mode as its last recon
 | `h` / `l` | swap a pane for its alternate: proposals ↔ anchored, and workers ↔ hands in Dispatch and in Implementation. The title peeks at the hidden one: `/ Hands (3)` |
 | `space` | zoom the focused pane (toggle) |
 | `c` | show only the open convoys' critical paths (toggle): Dispatch, Workers/Hands, Merge, Reviews, Anchored and Ships keep their tickets on one; the footer says `[CRITICAL PATH]` |
-| `u` | hide the anchored convoys (toggle): Convoys drops them, and Dispatch, Workers/Hands, Merge, Reviews, Anchored and Ships drop their tickets; the footer says `[UNDER WAY]` |
+| `u` | hide the anchored convoys (toggle): Convoys drops them, Proposals the ones that would join them, and Dispatch, Workers/Hands, Merge, Reviews, Anchored and Ships drop their tickets; the footer says `[UNDER WAY]` |
 | `y` / `Y` | yank the focused pane (every row, in view or not) / the page as drawn |
 | `enter` | switch to the row's tmux session (its cog) |
 | `m` | open the row's MR |
