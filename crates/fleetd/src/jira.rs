@@ -50,9 +50,10 @@ impl JiraTracker {
 
     /// The first `PAGE` issues the JQL matches, as jira-cli prints them. Only the first: jira-cli
     /// ignores `--paginate`'s offset and returns this page whatever it is told.
-    fn first_page(&self, jql: &str) -> Result<String> {
+    fn first_page(&self, jql: &str, order: &[&str]) -> Result<String> {
         let out = Command::new("jira")
             .args(["issue", "list", "-p", &self.project, "-q", jql, "--raw", "--paginate", &format!("0:{PAGE}")])
+            .args(order)
             .output_within(crate::proc::API)?;
         if !out.status.success() {
             // jira-cli fails an empty match ("No result found"): an empty page, not an error.
@@ -77,7 +78,7 @@ impl JiraTracker {
         let mut found = Vec::new();
         for chunk in keys.chunks(PAGE) {
             let jql = format!("key in ({})", chunk.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join(", "));
-            found.extend(page_issues(&self.first_page(&jql)?)?.iter().filter_map(&map));
+            found.extend(page_issues(&self.first_page(&jql, &[])?)?.iter().filter_map(&map));
         }
         for key in keys {
             if !found.iter().any(|t| key_of(t) == key) {
@@ -87,9 +88,9 @@ impl JiraTracker {
         Ok(found)
     }
 
-    /// Fetch the sprint: its first `PAGE` tickets, all jira-cli returns (today's sprints fit).
     fn all_issues(&self, jql: &str) -> Result<Vec<TrackerTicket>> {
-        parse_page(&self.first_page(jql)?)
+        let issues = by_key_pages(jql, |q| self.first_page(q, &["--order-by", "key", "--reverse"]))?;
+        Ok(issues.iter().filter_map(issue_to_ticket).collect())
     }
 
     /// Run `jira <args>` and return stdout on success (stderr on failure). The shared
@@ -345,7 +346,7 @@ impl Tracker for JiraTracker {
     }
 
     fn search(&self, jql: &str) -> Result<Vec<TicketDetail>> {
-        Ok(whole_page(&self.first_page(jql)?, jql)?.iter().filter_map(|i| self.detail(i)).collect())
+        Ok(whole_page(&self.first_page(jql, &[])?, jql)?.iter().filter_map(|i| self.detail(i)).collect())
     }
 
     fn search_terms(&self, terms: &[String]) -> Result<Vec<TicketDetail>> {
@@ -602,15 +603,27 @@ fn terms_jql(terms: &[String]) -> String {
     std::iter::once("statusCategory != Done".to_string()).chain(clauses).collect::<Vec<_>>().join(" AND ")
 }
 
+fn by_key_pages(jql: &str, mut page: impl FnMut(&str) -> Result<String>) -> Result<Vec<serde_json::Value>> {
+    let (mut all, mut after) = (Vec::new(), None::<String>);
+    loop {
+        let query = after.as_ref().map_or_else(|| jql.to_string(), |k| format!("({jql}) AND key > {k}"));
+        let issues = page_issues(&page(&query)?)?;
+        let full = issues.len() >= PAGE;
+        let last = issues.last().and_then(|i| i["key"].as_str()).map(str::to_owned);
+        all.extend(issues);
+        if !full {
+            return Ok(all);
+        }
+        let last = last.with_context(|| format!("a page of {jql:?} ends on an issue with no key"))?;
+        ensure!(after.as_deref() != Some(last.as_str()), "jira returned {jql:?} up to {last} again: it didn't page past it");
+        after = Some(last);
+    }
+}
+
 fn whole_page(json: &str, jql: &str) -> Result<Vec<serde_json::Value>> {
     let issues = page_issues(json)?;
     ensure!(issues.len() < PAGE, "{PAGE} or more tickets match {jql:?}, and jira-cli reads only the first {PAGE}: narrow the query");
     Ok(issues)
-}
-
-/// Parse one page → its tickets; unknown-status issues are dropped.
-fn parse_page(json: &str) -> Result<Vec<TrackerTicket>> {
-    Ok(page_issues(json)?.iter().filter_map(issue_to_ticket).collect())
 }
 
 fn issue_to_ticket(i: &serde_json::Value) -> Option<TrackerTicket> {
@@ -752,6 +765,49 @@ fn jira_status_name(s: TicketStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_page(json: &str) -> Result<Vec<TrackerTicket>> {
+        Ok(page_issues(json)?.iter().filter_map(issue_to_ticket).collect())
+    }
+
+    fn epic<'a>(children: &'a [(u32, &'a str)]) -> impl FnMut(&str) -> Result<String> + 'a {
+        move |jql: &str| {
+            let after = jql.rsplit_once("AND key > PROJ-").map_or(0, |(_, n)| n.parse::<u32>().unwrap());
+            let page: Vec<_> = children
+                .iter()
+                .filter(|(n, _)| *n > after)
+                .take(PAGE)
+                .map(|(n, who)| serde_json::json!({ "key": format!("PROJ-{n}"), "fields": { "summary": "c", "status": { "name": "To Do" }, "assignee": { "displayName": who } } }))
+                .collect();
+            Ok(serde_json::Value::Array(page).to_string())
+        }
+    }
+
+    #[test]
+    fn a_query_past_one_page_is_read_whole_by_key() {
+        let mut children: Vec<(u32, &str)> = (1..=250).map(|n| (n, "me")).collect();
+        let read = |children: &[(u32, &str)]| -> Vec<TrackerTicket> {
+            by_key_pages("parent = PROJ-1000", epic(children)).unwrap().iter().filter_map(issue_to_ticket).collect()
+        };
+        let all = read(&children);
+        assert_eq!(all.len(), 250, "every child, past the first {PAGE}");
+        assert_eq!((all[0].key.0.as_str(), all[249].key.0.as_str()), ("PROJ-1", "PROJ-250"));
+
+        children[199].1 = "Morgan";
+        let again = read(&children);
+        assert_eq!(again.iter().find(|t| t.key.0 == "PROJ-200").unwrap().assignee.as_deref(), Some("Morgan"), "a re-read sees child 200 reassigned");
+
+        let exactly: Vec<(u32, &str)> = (1..=200).map(|n| (n, "me")).collect();
+        assert_eq!(read(&exactly).len(), 200, "a last full page ends on an empty one");
+    }
+
+    #[test]
+    fn a_jira_that_wont_page_past_a_key_fails_instead_of_looping() {
+        let children: Vec<(u32, &str)> = (1..=150).map(|n| (n, "me")).collect();
+        let mut first = epic(&children);
+        let err = by_key_pages("parent = PROJ-1000", |_| first("parent = PROJ-1000")).unwrap_err().to_string();
+        assert!(err.contains("didn't page past it"), "{err}");
+    }
 
     #[test]
     fn terms_become_one_phrase_clause_each_on_open_tickets() {
