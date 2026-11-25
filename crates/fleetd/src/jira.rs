@@ -90,7 +90,7 @@ impl JiraTracker {
 
     fn all_issues(&self, jql: &str) -> Result<Vec<TrackerTicket>> {
         let issues = by_key_pages(jql, |q| self.first_page(q, &["--order-by", "key", "--reverse"]))?;
-        Ok(issues.iter().filter_map(issue_to_ticket).collect())
+        Ok(listed_tickets(&issues, |k| self.get(k)))
     }
 
     /// Run `jira <args>` and return stdout on success (stderr on failure). The shared
@@ -626,6 +626,13 @@ fn whole_page(json: &str, jql: &str) -> Result<Vec<serde_json::Value>> {
     Ok(issues)
 }
 
+fn listed_tickets(issues: &[serde_json::Value], one: impl Fn(&TicketKey) -> Result<TrackerTicket>) -> Vec<TrackerTicket> {
+    issues
+        .iter()
+        .filter_map(|i| issue_to_ticket(i).or_else(|| one(&TicketKey::parse(i.get("key")?.as_str()?).ok()?).ok()))
+        .collect()
+}
+
 fn issue_to_ticket(i: &serde_json::Value) -> Option<TrackerTicket> {
     let key = TicketKey::parse(i.get("key")?.as_str()?).ok()?;
     let f = i.get("fields")?;
@@ -799,6 +806,23 @@ mod tests {
 
         let exactly: Vec<(u32, &str)> = (1..=200).map(|n| (n, "me")).collect();
         assert_eq!(read(&exactly).len(), 200, "a last full page ends on an empty one");
+    }
+
+    #[test]
+    fn a_listed_issue_in_a_status_of_the_projects_own_is_read_alone_for_its_category() {
+        let listed: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"key":"PROJ-1","fields":{"summary":"a","status":{"name":"To Do"}}},
+                {"key":"PROJ-2","fields":{"summary":"b","status":{"name":"Roll-out"}}},
+                {"key":"PROJ-3","fields":{"summary":"c","status":{"name":"Limbo"}}}]"#,
+        )
+        .unwrap();
+        let viewed = r#"{"key":"PROJ-2","fields":{"summary":"b","status":{"name":"Roll-out","statusCategory":{"key":"indeterminate"}}}}"#;
+        let one = |k: &TicketKey| match k.0.as_str() {
+            "PROJ-2" => issue_to_ticket(&serde_json::from_str(viewed).unwrap()).context("unmapped"),
+            _ => anyhow::bail!("{} reads no category either", k.0),
+        };
+        let ts = listed_tickets(&listed, one);
+        assert_eq!(ts.iter().map(|t| (t.key.0.as_str(), t.status)).collect::<Vec<_>>(), [("PROJ-1", TicketStatus::Todo), ("PROJ-2", TicketStatus::InProgress)]);
     }
 
     #[test]
