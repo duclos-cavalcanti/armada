@@ -111,7 +111,7 @@ pub trait ConvoyRepo {
     /// Set the convoy's goal: the ticket whose Done proves its outcome. Errs unless the goal is a
     /// ticket of the convoy, not Cancelled. Appends `ConvoyGoalSet`; no-op (no event) if unchanged.
     fn set_goal(&self, key: &ConvoyKey, goal: &TicketKey, at: &str) -> Result<()>;
-    /// Delegate the convoy's rulings to its admirals, or take them back. Appends `ConvoyDelegated`;
+    /// Delegate the convoy's rulings to its captain, or take them back. Appends `ConvoyDelegated`;
     /// no-op (no event) if unchanged.
     fn set_delegation(&self, key: &ConvoyKey, on: bool, at: &str) -> Result<()>;
     fn goal(&self, key: &ConvoyKey) -> Result<Option<TicketKey>>;
@@ -181,6 +181,7 @@ pub trait CaseRepo {
     /// Record the operator's ruling on a confirmed case, once, with an `EscalationRuled` event. It
     /// settles when its cog moves on, as any case does.
     fn rule(&self, id: &CaseId, ruling: &Ruling) -> Result<()>;
+    fn recommend(&self, id: &CaseId, recommendation: &Recommendation) -> Result<()>;
     /// Record a ruling with no escalation behind it, on `ticket`: a new case, settled at once.
     fn rule_alone(&self, ticket: &TicketKey, ruling: &Ruling) -> Result<CaseId>;
     /// The rulings the operator made on `ticket` since it was last weighed: how often it needed them.

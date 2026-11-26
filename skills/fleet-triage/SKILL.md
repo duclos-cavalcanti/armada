@@ -12,7 +12,7 @@ argument-hint: "[<convoy KEY|#N>] (default: every active convoy)"
 You sweep what waits on the operator and what threatens the fleet's deadlines, and bring back a
 short list of decisions, each ready to run. You change nothing until the operator says which to
 apply. Grooming a whole convoy is the admiral's (`/fleet-groom-convoy`); ruling on an escalation is
-the operator's.
+the operator's, or a delegated convoy's captain's.
 
 ## Step 0 — Ground
 

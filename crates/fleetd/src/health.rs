@@ -7,7 +7,7 @@
 //! - **Git**: the checkout is a git repository; the kit's ref guard is linked into its hooks and no
 //!   `core.hooksPath` skips it; its git settings carry no `core.worktree`, `user.name` or
 //!   `user.email` (what a test that borrowed its `.git` leaves behind); and it follows origin, on its
-//!   default branch, fast-forwarded. The check advances it: captains and admirals run there.
+//!   default branch, fast-forwarded. The check advances it: captains, boatswains and admirals run there.
 //! - **Project Skills**: the skills fleet.toml names exist.
 //! - **Project Worktrees**: no stale worktree entry blocks cutting one again.
 
@@ -39,7 +39,7 @@ pub fn checks(cfg: &Config) -> Vec<HealthCheck> {
     out.extend(git(checkout));
     out.extend([
         skill(checkout, "review-skill", "the review skill fleet.toml names exists", cfg.review_skill.as_deref(), HealthStatus::Fail, "the kit's /fleet-review runs"),
-        skill(checkout, "grooming-skill", "the grooming skill fleet.toml names exists", cfg.groom_skill.as_deref(), HealthStatus::Warn, "an admiral grooms by /fleet-ready-done"),
+        skill(checkout, "grooming-skill", "the grooming skill fleet.toml names exists", cfg.groom_skill.as_deref(), HealthStatus::Warn, "a boatswain grooms by /fleet-ready-done"),
         skill(checkout, "dor-skill", "the readiness check fleet.toml names exists", cfg.assess_skill.as_deref(), HealthStatus::Warn, "Ready is judged by /fleet-ready-done"),
         worktrees(checkout),
     ]);

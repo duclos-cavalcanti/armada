@@ -13,8 +13,8 @@
 # last line on stderr, in red.
 #
 # The keys are fixed, never "smart": enter switches to the row's tmux session (or fails),
-# m opens the MR, t opens the ticket, e switches to the ticket's admiral, a convenes one: to
-# investigate a ticket, or to take a look at a convoy.
+# m opens the MR, t opens the ticket, a convenes an admiral on the row: to rule with you on its
+# cog's escalation (the cog escalated), else to investigate the ticket, or to take a look at a convoy.
 #
 # Row-field contract per coordinate (coord + key are stripped, so $1 is the first
 # field — these positions match the dashboard's `focused_action()`):
@@ -42,16 +42,9 @@ launch_tmux() {
     tmux switch-client -t "=$1"
 }
 
-# Switch to the admiral fleetd convened on a ticket's confirmed escalation.
-launch_admiral() {
-    tmux has-session -t "=admiral-$1" 2>/dev/null || fail "no admiral on $1 (yet): fleetd convenes one on a confirmed escalation"
-    tmux switch-client -t "=admiral-$1"
-}
-
 # Convene an admiral, told <prompt>, in a window of the operator's own session named <key>: in the
 # checkout, like fleetd's, with <dir> as `--add-dir` when there is one. fleetd only convenes
-# `admiral-<KEY>` sessions, so this window never blocks an escalation's admiral. One already open on
-# <key> is switched to instead.
+# One already open on <key> is switched to instead.
 convene() {
     local key="$1" prompt="$2" dir="${3:-}" checkout env cmd
     if tmux select-window -t ":=$key" 2>/dev/null; then
@@ -66,14 +59,14 @@ convene() {
     echo "convened an admiral on $key (window $key)"
 }
 
-# Investigate a ticket that has no escalation (one that has sits with its own admiral), its worktree
-# beside the checkout.
-investigate() {
+# An admiral on a ticket, its worktree beside the checkout: to rule with the operator on its cog's
+# confirmed escalation (<state> escalated or recommended), else to investigate it.
+admiral() {
     [ -n "$1" ] || fail "no ticket on this row"
-    ! tmux has-session -t "=admiral-$1" 2>/dev/null || fail "an admiral already sits on $1 (its escalation): e switches to it"
-    local wt
+    local wt order="Investigate $1."
+    case "${2:-}" in escalated | recommended) order="Rule with the operator on the escalation of $1." ;; esac
     wt="$(fleet packet "$1" 2>/dev/null | jq -r '.order.worktree_path // empty')" || wt=
-    convene "$1" "Investigate $1." "$wt"
+    convene "$1" "$order" "$wt"
 }
 
 launch_browser() { open "$1"; }
@@ -104,8 +97,10 @@ main() {
         fleet/convoys/a) [ -n "${1:-}" ] || fail "no convoy on this row"; convene "$1" "Let's take a look at convoy $1." ;;
 
         # ---- Fleet · proposals ↔ anchored (an h/l pair; $1 tells them apart) --------
-        # enter reads a proposal; a/d settle it; t opens an anchored ticket, w weighs it.
-        fleet/proposals/enter) [ "${1:-}" = proposal ] || fail "an anchored ticket: t opens it, w weighs it"; popup proposal "${2:-}" ;;
+        # enter reads a proposal, or switches to an anchored ticket's boatswain; a/d settle a
+        # proposal; t opens an anchored ticket, w weighs it.
+        fleet/proposals/enter)
+            if [ "${1:-}" = proposal ]; then popup proposal "${2:-}"; else launch_tmux "boatswain-${2:-}" "no boatswain on ${2:-}"; fi ;;
         fleet/proposals/t) [ "${1:-}" = anchored ] || fail "a proposal isn't a ticket yet: enter reads it"; launch_ticket "${2:-}" ;;
         fleet/proposals/a) [ "${1:-}" = proposal ] || fail "only a proposal is accepted"; settle_proposal accept "${2:-}" ;;
         fleet/proposals/d) [ "${1:-}" = proposal ] || fail "only a proposal is dropped"; settle_proposal drop "${2:-}" ;;
@@ -117,14 +112,12 @@ main() {
         fleet/impl/t) launch_ticket "${1:-}" ;;
         fleet/impl/m) [ -n "${5:-}" ] || fail "${1:-} has no MR yet"; launch_mr "${5}" ;;
         fleet/impl/v) popup inspection "${1:-}" ;;
-        fleet/impl/e) launch_admiral "${1:-}" ;;
-        fleet/impl/a) investigate "${1:-}" ;;
+        fleet/impl/a) admiral "${1:-}" "${4:-}" ;;
         fleet/merge/enter) launch_tmux "${4:-}" "${1:-} has no sailor" ;;
         fleet/merge/t) launch_ticket "${1:-}" ;;
         fleet/merge/m) launch_browser "${3:-}" ;;
         fleet/merge/v) popup inspection "${1:-}" ;;
-        fleet/merge/e) launch_admiral "${1:-}" ;;
-        fleet/merge/a) investigate "${1:-}" ;;
+        fleet/merge/a) admiral "${1:-}" "${5:-}" ;;
         fleet/reviews/enter) launch_tmux "${3:-}" "no lookout on !${1:-}" ;;
         fleet/reviews/m) launch_browser "${2:-}" ;;
 

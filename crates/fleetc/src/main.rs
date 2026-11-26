@@ -32,10 +32,10 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc status   --cog <kind> [--ticket <KEY-N>|--convoy <KEY>] --state <state> [--last-action <text>]\n  \
      fleetc dispatch --ticket <KEY-N> --ac <summary> [--hand] [--fork-from <ref>] [--worktree <path>] [--park-at <where>]\n  \
      fleetc hand     [--worktree <path>]   (ticketless operator-driven hand in a worktree; defaults to cwd)\n  \
-     fleetc convoy   open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] | close [<KEY>]   (the plan ties its tickets together; the goal proves its outcome, and its critical path is all it waits on; standing: fleet-wide work, never delivered; delegation: the admiral convened on each confirmed escalation rules it, referring to you only what has no way out; re-opening keeps what you leave out; a teammate's ticket in the epic is an ally: never dispatched, still a blocker)\n  \
+     fleetc convoy   open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] | close [<KEY>]   (the plan ties its tickets together; the goal proves its outcome, and its critical path is all it waits on; standing: fleet-wide work, never delivered; delegation: its captain rules each confirmed escalation, referring to you only what has no way out; re-opening keeps what you leave out; a teammate's ticket in the epic is an ally: never dispatched, still a blocker)\n  \
      fleetc convoy   add <KEY> <KEY-N> [--hand] | remove <KEY> <KEY-N>   (a ticket joins the convoy — its only one, for a hand with --hand — or an added one leaves; only one that's yours or nobody's, assigned to you: a teammate's is refused NOT-OURS)\n  \
      fleetc convoy   list | plan [<KEY>] [--history]   (the active convoys + their open tickets | a convoy's plan; --history: each change as a diff)\n  \
-     fleetc anchor   <KEY-N> [--reason <why>] [--not-ready]   (hold everything on it: off the frontier, its cogs stopped, its MR disarmed + drafted; --not-ready: a captain's Ready check failed it, and an admiral is convened to groom it)\n  \
+     fleetc anchor   <KEY-N> [--reason <why>] [--not-ready]   (hold everything on it: off the frontier, its cogs stopped, its MR disarmed + drafted; --not-ready: a captain's Ready check failed it, and a boatswain is convened to groom it)\n  \
      fleetc anchor   --convoy <KEY> | --cog lookout   (a convoy: its captain, so nothing new is dispatched, and every open ticket in it, as above; lookout: every one)\n  \
      fleetc weigh    <KEY-N> | --convoy <KEY> | --cog lookout   (release what anchor held; a convoy: its captain and the tickets its anchor held)\n  \
      fleetc moor     <KEY-N>   (keep its MR sailing — rebased, reviews answered, CI fixed — but never armed: you merge it)\n  \
@@ -45,8 +45,9 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc rework   <KEY-N> [--hand]   (its ACs changed: back to a worker — or a hand — in its worktree, on its MR)\n  \
      fleetc rounds   <KEY-N>   (its open MR's review rounds: the sailor sweeps on it so far)\n  \
      fleetc inspection <KEY-N> [--verdict confirm|refute --body <text|->]   (the latest verdict on its cog's escalation; with --verdict, record one — /fleet-inspect)\n  \
-     fleetc escalations [--key <KEY-N>] [--case <N>]   (the project's standing rulings, then the cases of KEY's convoy, newest first: escalation → verdict → ruling; a cog reads only its own convoy's, before it escalates)\n  \
-     fleetc ruling   <KEY-N> --question <text> --answer <text|->   (the operator's ruling: on the ticket's confirmed escalation, or on its own; recorded, then sent to the worker or sailor on it; refused while the escalation awaits its inspection)\n  \
+     fleetc escalations [--key <KEY-N>] [--case <N>]   (the project's standing rulings, then the cases of KEY's convoy, newest first: escalation → verdict → recommendation → ruling; a cog reads only its own convoy's, before it escalates)\n  \
+     fleetc ruling   <KEY-N> --question <text> --answer <text|->   (the operator's ruling, or a delegated convoy's captain's: on the ticket's confirmed escalation, or on its own; recorded, then sent to the worker or sailor on it; refused while the escalation awaits its inspection)\n  \
+     fleetc recommend <KEY-N> --body <text|->   (a captain's recommendation on its convoy's confirmed escalation it doesn't rule: kept on the case for the operator; the latest stands)\n  \
      fleetc memory   [refused | rulings] | set --file <path|-> | drop <id>   (the project's memory, as TOML: what no MR may build, and the standing rulings; set adds or updates entries by id, drop retires one — the operator's)\n  \
      fleetc decommission <KEY-N> --reason <why> [--yes]   (withdraw it for good: close its MR, cancel it with the reason, reap its cogs + worktree)\n  \
      fleetc recall   <KEY-N> --reason <why> [--weigh] [--yes]   (forget the fleet's work on it, refused unless it's dispatched, claimed by you and its MRs yours: close its MR, keep its branch as recalled/<iid>/<branch>, end its cogs, discard its worktree; back to the backlog, anchored, or with --weigh dispatched again once its blockers clear)\n  \
@@ -121,6 +122,7 @@ fn run() -> Result<()> {
         Some("inspection") => inspection(&args[1..]),
         Some("escalations") => escalations(&args[1..]),
         Some("ruling") => ruling(&args[1..]),
+        Some("recommend") => recommend(&args[1..]),
         Some("memory") => memory(&args[1..]),
         Some("rework") => rework(&args[1..]),
         Some("rounds") => rounds(&args[1..]),
@@ -259,7 +261,7 @@ fn hand(args: &[String]) -> Result<()> {
 
 /// `fleetc convoy open <KEY> [--title <t>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off]` —
 /// the operator opens a convoy (→ a captain gets staffed); `--standing`: one for fleet-wide work, never
-/// delivered; `--delegation`: its admirals rule its confirmed escalations, or the operator again.
+/// delivered; `--delegation`: its captain rules its confirmed escalations, or the operator again.
 /// `fleetc convoy close <KEY>` — the captain's "all delivered" sign-off (→ reconcile reaps the captain
 /// next tick), or the operator retiring a standing one. `fleetc convoy add|remove <KEY> <KEY-N>` — a ticket joins the
 /// convoy beyond its epic's children (one convoy per ticket), or an added one leaves; `add --hand`
@@ -466,9 +468,10 @@ fn sink(args: &[String]) -> Result<()> {
 
 /// `fleetc rework <KEY-N> [--hand]` — send a ticket whose ACs changed back down the line: fleetd
 /// sinks its cogs, drafts its MR, and launches a worker in its worktree once its blockers are Done
-/// (moving it back to To Do), or a hand at once. The operator's call — a cog can't.
+/// (moving it back to To Do), or a hand at once. The operator's call, or a delegated convoy's
+/// captain's on its own tickets — never another cog's.
 fn rework(args: &[String]) -> Result<()> {
-    if in_cog() {
+    if below_captain() {
         bail!("a cog doesn't rework tickets — escalate, and the operator decides");
     }
     let (key, hand) = match args {
@@ -476,7 +479,7 @@ fn rework(args: &[String]) -> Result<()> {
         [key, flag] if flag == "--hand" => (key, true),
         _ => bail!("usage: fleetc rework <KEY-N> [--hand]"),
     };
-    submit("/rework", &wire::TicketRework { ticket: ticket_key(key, "rework")?, hand })
+    submit("/rework", &wire::TicketRework { ticket: ticket_key(key, "rework")?, hand, captain: captain_convoy() })
 }
 
 /// `fleetc rounds <KEY-N>` — the review rounds (sailor sweeps) on the ticket's open MR.
@@ -622,8 +625,11 @@ fn render_case(c: &domain::Case, verdict: Option<&domain::Inspection>, full: boo
         if let Some(v) = verdict {
             out.push_str(&format!("\nverdict ({}, {}):\n{}\n", v.verdict.as_str().to_uppercase(), v.inspected_at, v.body.trim_end()));
         }
+        if let Some(r) = &c.recommendation {
+            out.push_str(&format!("\nrecommendation ({}, the captain's):\n{}\n", r.recommended_at, r.body.trim_end()));
+        }
         if let Some(r) = &c.ruling {
-            let by = if r.by == domain::Ruler::Admiral { ", the admiral's" } else { "" };
+            let by = ruler_of(r.by).map(|who| format!(", the {who}'s")).unwrap_or_default();
             out.push_str(&format!("\nruling ({}{by}):\nQ: {}\nA: {}\n", r.ruled_at, r.question.trim_end(), r.answer.trim_end()));
         }
         return out;
@@ -640,21 +646,28 @@ fn render_case(c: &domain::Case, verdict: Option<&domain::Inspection>, full: boo
             out.push_str(&format!("  prepared: {}\n", flat(&prepared)));
         }
     }
+    if let Some(r) = &c.recommendation {
+        out.push_str(&format!("  recommends: {}\n", flat(&r.body)));
+    }
     if let Some(r) = &c.ruling {
-        let by = if r.by == domain::Ruler::Admiral { " (admiral's)" } else { "" };
+        let by = ruler_of(r.by).map(|who| format!(" ({who}'s)")).unwrap_or_default();
         out.push_str(&format!("  ruling{by}:  {} → {}\n", flat(&r.question), flat(&r.answer)));
     }
     out
+}
+
+fn ruler_of(by: domain::Ruler) -> Option<&'static str> {
+    (by != domain::Ruler::Operator).then(|| by.as_str())
 }
 
 /// `fleetc ruling <KEY-N> --question <text> --answer <text|->` — the operator's ruling on a ticket:
 /// fleetd records it on the ticket's confirmed escalation, or on its own with none, then sends it to
 /// the worker or sailor on the ticket, so no ruling reaches a cog unrecorded. Refused while the
 /// escalation awaits its inspection. `--question` is the question in general terms, so a later case
-/// can cite it. The operator's call (the admiral carries it out); never a cog's. Run by the admiral
-/// of a delegated convoy (`FLEET_DELEGATION`), it's the admiral's own.
+/// can cite it. The operator's call, or a delegated convoy's captain's on its own tickets (then the
+/// captain's own); never another cog's.
 fn ruling(args: &[String]) -> Result<()> {
-    if in_cog() {
+    if below_captain() {
         bail!("a cog doesn't rule — it escalates, and the operator rules");
     }
     let usage = "usage: fleetc ruling <KEY-N> --question <text> --answer <text|->";
@@ -670,7 +683,17 @@ fn ruling(args: &[String]) -> Result<()> {
         }
     }
     let (Some(question), Some(answer)) = (question, answer) else { bail!("{usage}") };
-    post_and_print("/ruling", &wire::RulingCmd { ticket, question, answer, delegated: own("FLEET_DELEGATION").is_some() })
+    post_and_print("/ruling", &wire::RulingCmd { ticket, question, answer, captain: captain_convoy() })
+}
+
+fn recommend(args: &[String]) -> Result<()> {
+    let usage = "usage: fleetc recommend <KEY-N> --body <text|->";
+    let Some(captain) = captain_convoy() else { bail!("only a captain recommends: the operator rules (fleetc ruling)") };
+    let [key, flag, body] = args else { bail!("{usage}") };
+    if flag != "--body" {
+        bail!("{usage}");
+    }
+    post_and_print("/recommend", &wire::RecommendCmd { ticket: ticket_key(key, "recommend")?, body: body_text(body.clone())?, captain: Some(captain) })
 }
 
 /// `fleetc memory [refused | rulings] | set --file <path|-> | drop <id>` — the project's memory: the
@@ -887,6 +910,9 @@ fn render_convoy_table(json: &str) -> Result<String> {
     if v["standing"] == true {
         out.insert_str(0, "standing: fleet-wide work, never delivered — never close it\n");
     }
+    if v["delegation"] == true {
+        out.insert_str(0, "delegated: its captain rules its confirmed escalations\n");
+    }
     out += &format!("{:<12} {:<12} {:<8} {:<10} {:<8} {:<8} {}\n", "TICKET", "STATUS", "CLASS", "DISPATCH", "COG", "SHIP", "WAITING");
     for t in tickets {
         out += &format!(
@@ -927,6 +953,10 @@ fn own(var: &str) -> Option<String> {
 /// shipwright) carry none. A guard against slips, not a wall: a cog could unset it.
 fn in_cog() -> bool {
     ["FLEET_TICKET", "FLEET_CONVOY", "FLEET_SHIP"].iter().any(|v| own(v).is_some())
+}
+
+fn below_captain() -> bool {
+    in_cog() && captain_convoy().is_none()
 }
 
 /// A ticket verb's `<KEY-N>`: the first arg, else the cog's own ticket.
@@ -1020,7 +1050,7 @@ fn validate_cog_target(t: &wire::CogTarget, verb: &str) -> Result<()> {
         bail!("{verb} --cog {cog}: --iid targets a lookout");
     }
     match cog {
-        "worker" | "sailor" | "hand" | "admiral" => {
+        "worker" | "sailor" | "hand" | "boatswain" => {
             let t = ticket.ok_or_else(|| anyhow!("{verb} --cog {cog} needs --ticket <KEY-N>"))?;
             ticket_key(t, verb)?;
             if convoy.is_some() {
@@ -1172,12 +1202,12 @@ fn transcript(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Does this live session match the cog target's key? Ticket for worker/sailor/hand/admiral, convoy
+/// Does this live session match the cog target's key? Ticket for worker/sailor/hand/boatswain, convoy
 /// for a captain, its MR (`ship`, resolved from `--iid`) for a lookout — any lookout when none is
 /// named (kind already matched by the caller).
 fn matches_target(s: &domain::Session, t: &wire::CogTarget, ship: Option<&domain::ShipId>) -> bool {
     match s.kind {
-        CrewKind::Worker | CrewKind::Sailor | CrewKind::Hand | CrewKind::Admiral => {
+        CrewKind::Worker | CrewKind::Sailor | CrewKind::Hand | CrewKind::Admiral | CrewKind::Boatswain => {
             s.ticket.as_ref().map(|k| &k.0) == t.ticket.as_ref()
         }
         CrewKind::Captain => s.convoy.as_ref().map(|k| &k.0) == t.convoy.as_ref(),
@@ -1676,11 +1706,10 @@ fn render_ticket(d: &serde_json::Value) -> String {
 /// `fleetc ticket new --title <t> --type <type> [--convoy <KEY>] [--blocked-by <KEY-N>]… [--body <text>|-]`
 /// — create a ticket in To Do; `--body -` reads the description from stdin. Prints the new key.
 fn ticket_new(args: &[String]) -> Result<()> {
-    // A cog never files: the operator decides what reaches the tracker.
-    if in_cog() {
+    if below_captain() {
         bail!("a cog doesn't file tickets — propose it for the operator: fleetc propose … (/fleet-propose)");
     }
-    post_and_print("/ticket-new", &draft_flags(args, "ticket new")?)
+    post_and_print("/ticket-new", &wire::TicketNewCmd { captain: captain_convoy(), ..draft_flags(args, "ticket new")? })
 }
 
 /// The ticket-draft flags `ticket new` and `propose` share: `--title`, `--type`, `--convoy`,
@@ -1717,6 +1746,7 @@ fn draft_flags(args: &[String], verb: &str) -> Result<wire::TicketNewCmd> {
         description: body_text(body)?,
         convoy,
         blocked_by,
+        captain: None,
     })
 }
 
@@ -1757,8 +1787,12 @@ fn propose(args: &[String]) -> Result<()> {
 
 /// `fleetc proposal` — the open proposals; `<id>`: one in full; `accept <id> [--convoy <KEY>]`:
 /// accept it (a new ticket is filed — prints the ticket either way); `drop <id>`: discard it.
-/// Reads are off the ledger.
+/// Reads are off the ledger. Settled by the operator, or a delegated convoy's captain for its own
+/// cogs' proposals; never another cog.
 fn proposal(args: &[String]) -> Result<()> {
+    if below_captain() && args.first().is_some_and(|a| a == "accept" || a == "drop") {
+        bail!("a cog doesn't settle proposals — the operator does");
+    }
     let id = |s: Option<&String>| -> Result<i64> {
         let s = s.ok_or_else(|| anyhow!("needs a proposal <id>"))?;
         s.parse().map_err(|_| anyhow!("a proposal id is a number, got {s:?}"))
@@ -1771,9 +1805,9 @@ fn proposal(args: &[String]) -> Result<()> {
                 [flag, c] if flag == "--convoy" => Some(convoy_key(c, "proposal accept")?),
                 _ => bail!("usage: fleetc proposal accept <id> [--convoy <KEY>]"),
             };
-            post_and_print("/proposal-accept", &wire::ProposalCmd { id: id(args.get(1))?, convoy })?;
+            post_and_print("/proposal-accept", &wire::ProposalCmd { id: id(args.get(1))?, convoy, captain: captain_convoy() })?;
         }
-        Some("drop") => post_and_print("/proposal-drop", &wire::ProposalCmd { id: id(args.get(1))?, convoy: None })?,
+        Some("drop") => post_and_print("/proposal-drop", &wire::ProposalCmd { id: id(args.get(1))?, convoy: None, captain: captain_convoy() })?,
         Some(_) => {
             let want = id(args.first())?;
             let p = pending_proposals()?.into_iter().find(|p| p.id.0 == want).ok_or_else(|| anyhow!("no open proposal {want}"))?;
@@ -2252,6 +2286,7 @@ mod tests {
             raised_at: "t1".into(),
             reports: 3,
             ruling: None,
+            recommendation: None,
             settled_at: None,
         };
         let verdict = |v| Inspection {
@@ -2273,11 +2308,19 @@ mod tests {
         assert!(line.contains(" · ruled · ") && line.ends_with("  ruling:  Which auth? → Rev 4's.\n") && !line.contains("way out"), "{line}");
         let full = render_case(&ruled, Some(&verdict(Verdict::Confirm)), true);
         assert!(full.contains("\nverdict (CONFIRM, t2):\n**Verdict:**") && full.ends_with("\nruling (t3):\nQ: Which auth?\nA: Rev 4's.\n"), "{full}");
-        let admirals = Case { ruling: Some(Ruling { by: domain::Ruler::Admiral, ..ruling }), ..case };
-        let line = render_case(&admirals, Some(&verdict(Verdict::Confirm)), false);
-        assert!(line.ends_with("  ruling (admiral's):  Which auth? → Rev 4's.\n"), "{line}");
-        let full = render_case(&admirals, Some(&verdict(Verdict::Confirm)), true);
-        assert!(full.ends_with("\nruling (t3, the admiral's):\nQ: Which auth?\nA: Rev 4's.\n"), "{full}");
+        let recommended = Case {
+            recommendation: Some(domain::Recommendation { body: "Narrow AC3\n  to the admin route.".into(), recommended_at: "t2".into() }),
+            ..case.clone()
+        };
+        let line = render_case(&recommended, Some(&verdict(Verdict::Confirm)), false);
+        assert!(line.ends_with("  recommends: Narrow AC3 to the admin route.\n"), "{line}");
+        let full = render_case(&recommended, Some(&verdict(Verdict::Confirm)), true);
+        assert!(full.ends_with("\nrecommendation (t2, the captain's):\nNarrow AC3\n  to the admin route.\n"), "{full}");
+        let captains = Case { ruling: Some(Ruling { by: domain::Ruler::Captain, ..ruling }), ..case };
+        let line = render_case(&captains, Some(&verdict(Verdict::Confirm)), false);
+        assert!(line.ends_with("  ruling (captain's):  Which auth? → Rev 4's.\n"), "{line}");
+        let full = render_case(&captains, Some(&verdict(Verdict::Confirm)), true);
+        assert!(full.ends_with("\nruling (t3, the captain's):\nQ: Which auth?\nA: Rev 4's.\n"), "{full}");
     }
 
     #[test]
@@ -2495,7 +2538,7 @@ mod tests {
         assert_eq!(a(&["--cog", "lookout", "look again"]).unwrap().message, "look again");
         assert_eq!(a(&["--cog", "lookout", "--iid", "7", "look again"]).unwrap().target.iid, Some(7));
         assert!(a(&["--cog", "worker", "--ticket", "PROJ-1", "--iid", "7", "hi"]).is_err(), "--iid is a lookout's");
-        assert!(a(&["--cog", "admiral", "--ticket", "PROJ-1", "rule"]).is_ok(), "an admiral by its ticket");
+        assert!(a(&["--cog", "boatswain", "--ticket", "PROJ-1", "rule"]).is_ok(), "a boatswain by its ticket");
         // errors: missing message, bad target shape, and an unquoted (second) positional.
         assert!(a(&["--cog", "lookout"]).is_err(), "needs a message");
         assert!(a(&["--cog", "worker", "hi"]).is_err(), "worker needs --ticket");

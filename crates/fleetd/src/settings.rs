@@ -63,8 +63,8 @@ pub fn captain_sleep_secs(cfg: &Config, l: &Ledger) -> u64 {
 pub fn review_settle_secs(cfg: &Config, l: &Ledger) -> u64 {
     resolve_u64(l, None, "review_settle_secs", cfg.review_settle_secs)
 }
-pub fn admirals(cfg: &Config, l: &Ledger) -> i64 {
-    resolve_i64(l, None, "admirals", cfg.admirals)
+pub fn boatswains(cfg: &Config, l: &Ledger) -> i64 {
+    resolve_i64(l, None, "boatswains", cfg.boatswains)
 }
 pub fn lookouts(cfg: &Config, l: &Ledger) -> i64 {
     resolve_i64(l, None, "lookouts", cfg.lookouts)
@@ -165,7 +165,7 @@ const LEVERS: &[Lever] = &[
     Lever { key: "sync_secs", env: Some("FLEET_SYNC_SECS"), ty: Ty::U64 },
     Lever { key: "reconcile_secs", env: Some("FLEET_RECONCILE_SECS"), ty: Ty::U64 },
     Lever { key: "captain_sleep_secs", env: Some("FLEET_CAPTAIN_SLEEP_SECS"), ty: Ty::U64 },
-    Lever { key: "admirals", env: None, ty: Ty::I64 },
+    Lever { key: "boatswains", env: None, ty: Ty::I64 },
     Lever { key: "lookouts", env: None, ty: Ty::I64 },
     Lever { key: "self_lookouts", env: None, ty: Ty::I64 },
     Lever { key: "workers", env: None, ty: Ty::I64 },
@@ -242,7 +242,7 @@ fn value_of(cfg: &Config, l: &Ledger, key: &str) -> String {
         "sync_secs" => sync_secs(cfg, l).to_string(),
         "reconcile_secs" => reconcile_secs(cfg, l).to_string(),
         "captain_sleep_secs" => captain_sleep_secs(cfg, l).to_string(),
-        "admirals" => admirals(cfg, l).to_string(),
+        "boatswains" => boatswains(cfg, l).to_string(),
         "lookouts" => lookouts(cfg, l).to_string(),
         "self_lookouts" => self_lookouts(cfg, l).to_string(),
         "workers" => workers(cfg, l).to_string(),

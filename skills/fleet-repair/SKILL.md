@@ -72,8 +72,8 @@ fleet-wide fixes):
    classify it again from the table.
 3. **Fleet-wide, no fix yet:** propose the fix (`/fleet-propose`), titled `<job>: <identifier> —
    <the fix>`; block your ticket on it (`fleetc ticket block <your ticket> --by <KEY>`); then
-   exit non-zero, naming the job and the proposed key: the caller escalates, and an admiral
-   accepts it into the tender, marks it a duplicate, or sends it back.
+   exit non-zero, naming the job and the proposed key: the caller escalates, and its captain
+   (or the operator) accepts it into the tender, drops it for a fix already filed, or sends it back.
 
 ## Failure handling
 

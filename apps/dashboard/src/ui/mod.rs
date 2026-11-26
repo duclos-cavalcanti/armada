@@ -51,10 +51,10 @@ const HELP: &[(&str, &str)] = &[
 const PANE_KEYS: &[(&str, &str)] = &[
     ("Convoys", "enter its captain · t its epic · a admiral"),
     ("Proposals", "enter read it · a accept · d drop"),
-    ("Anchored", "t its ticket · w weigh it"),
+    ("Anchored", "enter its boatswain · t its ticket · w weigh it"),
     ("Dispatch", "t its ticket"),
-    ("Workers/Hands", "enter its cog · t ticket · m MR · v verdict · e admiral · a investigate"),
-    ("Merge", "enter its sailor · t ticket · m MR · v verdict · e admiral · a investigate"),
+    ("Workers/Hands", "enter its cog · t ticket · m MR · v verdict · a admiral"),
+    ("Merge", "enter its sailor · t ticket · m MR · v verdict · a admiral"),
     ("Reviews", "enter its lookout · m MR"),
     ("Ships", "m MR · t ticket · l its lookout"),
     ("Board", "t its ticket"),
@@ -65,7 +65,7 @@ fn render_help(f: &mut Frame) {
     let lines: Vec<Line> = HELP
         .iter()
         .map(|(k, what)| row(k, what))
-        .chain([Line::from(""), Line::from(Span::styled(" per pane  (e: switch to the admiral on its escalation · a: convene one on it)", Style::default().add_modifier(Modifier::BOLD)))])
+        .chain([Line::from(""), Line::from(Span::styled(" per pane  (a: an admiral on it — to rule on its escalation, else to investigate)", Style::default().add_modifier(Modifier::BOLD)))])
         .chain(PANE_KEYS.iter().map(|(pane, keys)| row(pane, keys)))
         .collect();
     let area = f.area();
@@ -192,7 +192,6 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
                 ("Convoy", 7),
                 ("Crew", 7),
                 ("State", 13),
-                ("Admiral", 11),
                 ("Live", 7),
                 ("MR", 7),
                 ("Pipeline", 9),
@@ -203,8 +202,7 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
                 .map(|c| {
                     let t = c.session.ticket.as_ref();
                     let moored = t.is_some_and(|t| f.moored.contains(&t.0));
-                    let admiral = t.and_then(|t| f.admirals.get(t)).map(String::as_str);
-                    builder_row(c, f.is_up(c), f.ship_of(t), ticket_convoy_cell(f.convoy_of(t), f.on_path(t)), admiral, moored)
+                    builder_row(c, f.is_up(c), f.ship_of(t), ticket_convoy_cell(f.convoy_of(t), f.on_path(t)), moored)
                 })
                 .collect(),
         ),
@@ -214,7 +212,6 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
                 ("Ticket", 12),
                 ("Convoy", 7),
                 ("Sailor", 15),
-                ("Admiral", 11),
                 ("Live", 7),
                 ("MR", 7),
                 ("Pipeline", 9),
@@ -228,11 +225,10 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
             f.landing
                 .iter()
                 .map(|r| {
-                    let admiral = r.ship.ticket.as_ref().and_then(|t| f.admirals.get(t)).map(String::as_str);
                     let t = r.ship.ticket.as_ref();
                     let held = t.is_some_and(|t| f.held_reasons.contains_key(&t.0));
                     let moored = t.is_some_and(|t| f.moored.contains(&t.0));
-                    landing_row(r, r.sailor.as_ref().is_some_and(|s| f.is_up(s)), ticket_convoy_cell(f.convoy_of(t), f.on_path(t)), admiral, held, moored)
+                    landing_row(r, r.sailor.as_ref().is_some_and(|s| f.is_up(s)), ticket_convoy_cell(f.convoy_of(t), f.on_path(t)), held, moored)
                 })
                 .collect(),
         ),
@@ -259,8 +255,8 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
         ),
         Pane::Anchored => (
             format!(" Anchored · {} tickets {}", app.count(pane), peek(app, pane)),
-            Some(header(&[("Ticket", 12), ("Convoy", 16), ("Why", 0)])),
-            f.held.iter().map(|t| held_row(t, &f.held_reasons, f.convoy_no(t.convoy.as_ref()))).collect(),
+            Some(header(&[("Ticket", 12), ("Convoy", 16), ("Boatswain", 11), ("Why", 0)])),
+            f.held.iter().map(|t| held_row(t, &f.held_reasons, f.convoy_no(t.convoy.as_ref()), f.boatswains.get(&t.key))).collect(),
         ),
         Pane::Health => (health_title(f), None, health_rows(f)),
         Pane::Log => (
@@ -331,7 +327,7 @@ fn order_row(o: &OrderRow, convoy: (String, usize, Style)) -> Line<'static> {
     ])
 }
 
-fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, usize, Style), admiral: Option<&str>, moored: bool) -> Line<'static> {
+fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, usize, Style), moored: bool) -> Line<'static> {
     let s = &c.session;
     let state = c.state.clone().unwrap_or_else(|| "·".into());
     // An anchored builder shows ⚓ before its state, as an anchored ship does.
@@ -348,7 +344,6 @@ fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, us
         convoy,
         (s.kind.as_str().into(), 7, Style::default()),
         (state, 13, state_style),
-        admiral_cell(admiral),
         live_cell(c.liveness.as_deref(), up),
         (mr, 7, Style::default()),
         (pipe.0, 9, pipe.1),
@@ -356,7 +351,7 @@ fn builder_row(c: &CogRow, up: bool, ship: Option<&ShipRow>, convoy: (String, us
     ])
 }
 
-fn landing_row(r: &LandingRow, up: bool, convoy: (String, usize, Style), admiral: Option<&str>, held: bool, moored: bool) -> Line<'static> {
+fn landing_row(r: &LandingRow, up: bool, convoy: (String, usize, Style), held: bool, moored: bool) -> Line<'static> {
     let snap = r.snapshot.as_ref();
     // An ended sailor's last word stays visible, dimmed: the ship is at rest. An anchored ticket
     // shows ⚓ before it, whatever its sailor last said: no sailor sweeps it until it's weighed.
@@ -393,7 +388,6 @@ fn landing_row(r: &LandingRow, up: bool, convoy: (String, usize, Style), admiral
         ticket_cell(r.ship.ticket.as_ref(), snap, moored),
         convoy,
         (sailor, 15, sailor_style),
-        admiral_cell(admiral),
         live,
         (format!("!{}", r.ship.iid), 7, Style::default()),
         (pipe.0, 9, pipe.1),
@@ -605,12 +599,13 @@ fn proposal_row(p: &Proposal, convoy_no: Option<i64>) -> Line<'static> {
     ])
 }
 
-/// Proposals · a convoy ticket a captain anchored (not Ready): fix it, then weigh it.
-fn held_row(t: &Ticket, reasons: &HashMap<String, String>, convoy_no: Option<i64>) -> Line<'static> {
+/// Proposals · a convoy ticket a captain anchored (not Ready): its boatswain grooms it and weighs it.
+fn held_row(t: &Ticket, reasons: &HashMap<String, String>, convoy_no: Option<i64>, boatswain: Option<&String>) -> Line<'static> {
     let reason = reasons.get(&t.key.0).map(String::as_str).filter(|r| !r.is_empty()).unwrap_or("(no reason given)");
     cells(vec![
         (t.key.0.clone(), 12, Style::default()),
         convoy_cell(convoy_no, t.convoy.as_ref().map(|c| c.0.as_str()), 16),
+        state_cell(boatswain.map(String::as_str)),
         (format!("⚓ {reason}"), 0, yellow()),
     ])
 }
@@ -801,9 +796,8 @@ fn cells(cols: Vec<(String, usize, Style)>) -> Line<'static> {
     Line::from(spans)
 }
 
-/// An admiral convened on the cog's confirmed escalation, by its state: `e` switches to it.
-fn admiral_cell(admiral: Option<&str>) -> (String, usize, Style) {
-    match admiral {
+fn state_cell(state: Option<&str>) -> (String, usize, Style) {
+    match state {
         Some(a) => (a.to_string(), 11, state_style(a)),
         None => ("—".into(), 11, dim()),
     }
@@ -847,11 +841,11 @@ fn pipeline(snap: Option<&ShipSnapshot>) -> (String, Style) {
 fn state_style(state: &str) -> Style {
     match state {
         "escalated" => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        "flagged" => yellow().add_modifier(Modifier::BOLD),
+        "flagged" | "recommended" => yellow().add_modifier(Modifier::BOLD),
         "triage" | "ruled" => Style::default().fg(Color::Cyan),
         "trials" | "review" => Style::default().fg(Color::Blue),
         "anchored" => Style::default().fg(Color::Magenta),
-        "started" | "implementing" | "sailing" | "analyzing" | "concluded" | "merged" => green(),
+        "started" | "implementing" | "sailing" | "grooming" | "concluded" | "merged" => green(),
         "sleeping" | "waiting" | "awaiting" | "unmanned" | "done" | "·" => dim(),
         _ => Style::default(),
     }

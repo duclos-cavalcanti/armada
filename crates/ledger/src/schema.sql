@@ -26,8 +26,8 @@ CREATE TABLE IF NOT EXISTS ticket_blocks (
 -- Running crew members. ended_at NULL = live (the only lifecycle fact).
 CREATE TABLE IF NOT EXISTS sessions (
     id                 INTEGER PRIMARY KEY,
-    kind               TEXT NOT NULL CHECK (kind IN ('worker','sailor','hand','captain','lookout','admiral')),
-    ticket             TEXT REFERENCES tickets(key),    -- nullable; worker/sailor/admiral require one (CHECK below)
+    kind               TEXT NOT NULL CHECK (kind IN ('worker','sailor','hand','captain','lookout','admiral','boatswain')),
+    ticket             TEXT REFERENCES tickets(key),    -- nullable; worker/sailor/admiral/boatswain require one (CHECK below)
     convoy             TEXT,                             -- nullable; a captain commands one (CHECK below)
     worktree_path      TEXT NOT NULL,
     tmux_session       TEXT NOT NULL,
@@ -36,8 +36,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     ended_at           TEXT,
     anchored_at        TEXT,                            -- operator anchor (stop & hold); NULL = under way
     ship               INTEGER REFERENCES ships(id),     -- the MR a lookout reviews
-    -- a worker/sailor/admiral is bound to a ticket; a captain/hand/lookout may be ticketless.
-    CHECK (ticket IS NOT NULL OR kind NOT IN ('worker','sailor','admiral')),
+    -- a worker/sailor/admiral/boatswain is bound to a ticket; a captain/hand/lookout may be ticketless.
+    CHECK (ticket IS NOT NULL OR kind NOT IN ('worker','sailor','admiral','boatswain')),
     -- a captain commands a convoy.
     CHECK (kind <> 'captain' OR convoy IS NOT NULL)
 );
@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS convoys (
     no          INTEGER,                              -- its short number (#N): in opening order, never reused
     goal        TEXT REFERENCES tickets(key),         -- the ticket whose Done proves its outcome; NULL = no critical path
     standing    INTEGER NOT NULL DEFAULT 0 CHECK (standing IN (0, 1)),  -- 1 = fleet-wide work, never delivered
-    delegation  INTEGER NOT NULL DEFAULT 0 CHECK (delegation IN (0, 1))  -- 1 = its admirals rule its escalations
+    delegation  INTEGER NOT NULL DEFAULT 0 CHECK (delegation IN (0, 1))  -- 1 = its captain rules its escalations
 );
 CREATE UNIQUE INDEX IF NOT EXISTS convoy_no ON convoys(no);
 
@@ -179,7 +179,8 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 
 -- Cases — an escalation start to finish: raised by a worker's or sailor's escalated report,
--- inspected by the lookout's verdict (`inspections.case_id`), ruled by the operator. Until it's
+-- inspected by the lookout's verdict (`inspections.case_id`), ruled by the operator (or, in a delegated
+-- convoy, its captain; a CONFIRM the captain doesn't rule carries its recommendation). Until it's
 -- answered (a REFUTE, or a ruling), another escalation from its cog joins it, whatever its wording
 -- (`reports` counts them), so it isn't judged twice; once answered, another escalation is a new
 -- case. Any other report, or the session ending, settles it. A ruling with no escalation behind it has no
@@ -196,8 +197,10 @@ CREATE TABLE IF NOT EXISTS cases (
     ruling_question TEXT,
     ruling          TEXT CHECK (ruling IS NULL OR length(trim(ruling)) > 0),
     ruled_at        TEXT,
-    ruled_by        TEXT NOT NULL DEFAULT 'operator' CHECK (ruled_by IN ('operator', 'admiral')),  -- who ruled, once ruled
+    ruled_by        TEXT NOT NULL DEFAULT 'operator' CHECK (ruled_by IN ('operator', 'admiral', 'captain')),  -- who ruled, once ruled
     settled_at      TEXT,
+    recommendation  TEXT CHECK (recommendation IS NULL OR length(trim(recommendation)) > 0),  -- the captain's, on a CONFIRM it doesn't rule
+    recommended_at  TEXT CHECK ((recommended_at IS NULL) = (recommendation IS NULL)),
     CHECK ((ruling IS NULL) = (ruled_at IS NULL) AND (ruling IS NULL) = (ruling_question IS NULL)),
     CHECK (session_id IS NOT NULL OR ruling IS NOT NULL)
 );

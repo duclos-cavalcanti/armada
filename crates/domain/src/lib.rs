@@ -82,11 +82,12 @@ id_newtype!(/// Monotonic event cursor (`GET /events?since=`).
 // ── enums ─────────────────────────────────────────────────────────────────────
 
 /// The crew roles that run in a session (inspector retired; human→hand; captain
-/// commands a convoy of sailors). An admiral session is one fleetd convenes on a ticket's
-/// confirmed escalation, for the operator to rule with; it reports no states.
+/// commands a convoy of sailors). A boatswain session is one fleetd convenes on a ticket its
+/// captain held as not Ready, to groom it; an admiral session is one it convened before rulings
+/// moved to the captain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CrewKind { Worker, Sailor, Hand, Captain, Lookout, Admiral }
+pub enum CrewKind { Worker, Sailor, Hand, Captain, Lookout, Admiral, Boatswain }
 
 /// One named check of the fleet's health check, as `health_checked` records it (`payload.checks`):
 /// its group and name, what it checks, and how it stands. A `Fail` holds the lookouts; a `Warn`
@@ -145,11 +146,15 @@ pub enum LookoutState { Reviewed, Escalated }
 #[serde(rename_all = "snake_case")]
 pub enum CaptainState { Done, Escalated }
 
-/// An admiral convened on a confirmed escalation: `escalated` once it hands the ruling to the
-/// operator (always, in a convoy that isn't delegated; a referral, in one that is).
+/// An admiral fleetd convened on a confirmed escalation, before rulings moved to the captain: kept to
+/// read the ledger's past reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmiralState { Escalated }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoatswainState { Escalated }
 
 /// A crew member's self-reported state, typed per cog. The `reports` table stores the
 /// string (`as_str`); readers widen it back with the session's `kind` via `parse`.
@@ -161,6 +166,7 @@ pub enum CogState {
     Captain(CaptainState),
     Lookout(LookoutState),
     Admiral(AdmiralState),
+    Boatswain(BoatswainState),
 }
 
 /// A ticket's workflow status — a cached mirror of the tracker (re-synced,
@@ -198,10 +204,10 @@ pub enum EventKind {
     Dispatched,
     TicketCreated, TicketSynced, TicketBlocked, TicketUnblocked,
     TicketHeld, TicketReleased, TicketDecommissioned, TicketRecalled, TicketAmended,
-    TicketNotReady, // a captain's Ready check failed the ticket it holds: an admiral grooms it
+    TicketNotReady, // a captain's Ready check failed the ticket it holds: a boatswain grooms it
     ShipOpened, ShipSynced, ShipMerged, ShipClosed,
     ShipRoundsReset, // retired with the sailor's round cap: kept to read the ledger's past events
-    EscalationInspected, EscalationRuled,
+    EscalationInspected, EscalationRuled, EscalationRecommended,
     ConvoyOpened, ConvoyClosed, ConvoyPlanned, ConvoyGoalSet, ConvoyDelegated,
     SessionAnchored, SessionWeighed,
     ConvoyAnchored, ConvoyWeighed,
@@ -308,7 +314,7 @@ pub struct Convoy {
     #[serde(default)]
     pub standing: bool,
     /// Delegated (`convoy open --delegation on`): the operator delegated the rulings on its confirmed
-    /// escalations to the admiral fleetd convenes on each.
+    /// escalations to its captain.
     #[serde(default)]
     pub delegation: bool,
 }
@@ -385,6 +391,8 @@ pub struct ConvoyView {
     /// Never delivered: the captain doesn't close it (`Convoy::standing`).
     #[serde(default)]
     pub standing: bool,
+    #[serde(default)]
+    pub delegation: bool,
     pub tickets: Vec<ConvoyTicketView>,
 }
 
@@ -408,6 +416,8 @@ pub struct ConvoyTicketView {
     /// Its worker or sailor escalated, and no verdict judges that escalation yet: /fleet-inspect it.
     #[serde(default)]
     pub inspect: bool,
+    #[serde(default)]
+    pub confirmed: bool,
     /// On the convoy's critical path: the goal, or a ticket it waits on.
     #[serde(default)]
     pub critical: bool,
@@ -881,7 +891,14 @@ pub struct Case {
     /// The reports that raised it: one sent while it awaited its answer counts here.
     pub reports: i64,
     pub ruling: Option<Ruling>,
+    pub recommendation: Option<Recommendation>,
     pub settled_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recommendation {
+    pub body: String,
+    pub recommended_at: Timestamp,
 }
 
 /// The answer to a case: the question in general terms, so a later case can cite it, the answer,
@@ -895,13 +912,14 @@ pub struct Ruling {
     pub by: Ruler,
 }
 
-/// Who ruled: the operator, or the admiral of a delegated convoy, on its own judgment.
+/// Who ruled: the operator, or a delegated convoy's captain on its own judgment (its admiral, before).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ruler {
     #[default]
     Operator,
     Admiral,
+    Captain,
 }
 
 /// The project's memory: the operator's standing decisions, kept in the ledger. Written only through
@@ -1024,12 +1042,14 @@ impl Ruler {
         match self {
             Ruler::Operator => "operator",
             Ruler::Admiral => "admiral",
+            Ruler::Captain => "captain",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "operator" => Some(Self::Operator),
             "admiral" => Some(Self::Admiral),
+            "captain" => Some(Self::Captain),
             _ => None,
         }
     }
@@ -1052,8 +1072,15 @@ impl Verdict {
 }
 
 impl CrewKind {
-    pub const ALL: [CrewKind; 6] =
-        [CrewKind::Worker, CrewKind::Sailor, CrewKind::Hand, CrewKind::Captain, CrewKind::Lookout, CrewKind::Admiral];
+    pub const ALL: [CrewKind; 7] = [
+        CrewKind::Worker,
+        CrewKind::Sailor,
+        CrewKind::Hand,
+        CrewKind::Captain,
+        CrewKind::Lookout,
+        CrewKind::Admiral,
+        CrewKind::Boatswain,
+    ];
     pub fn as_str(&self) -> &'static str {
         match self {
             CrewKind::Worker => "worker",
@@ -1062,6 +1089,7 @@ impl CrewKind {
             CrewKind::Captain => "captain",
             CrewKind::Lookout => "lookout",
             CrewKind::Admiral => "admiral",
+            CrewKind::Boatswain => "boatswain",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1072,6 +1100,7 @@ impl CrewKind {
             "captain" => Some(Self::Captain),
             "lookout" => Some(Self::Lookout),
             "admiral" => Some(Self::Admiral),
+            "boatswain" => Some(Self::Boatswain),
             _ => None,
         }
     }
@@ -1191,6 +1220,20 @@ impl AdmiralState {
     }
 }
 
+impl BoatswainState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BoatswainState::Escalated => "escalated",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "escalated" => Some(Self::Escalated),
+            _ => None,
+        }
+    }
+}
+
 impl CogState {
     /// Which cog this state belongs to (the enum variant carries it).
     pub fn cog(&self) -> CrewKind {
@@ -1201,6 +1244,7 @@ impl CogState {
             CogState::Captain(_) => CrewKind::Captain,
             CogState::Lookout(_) => CrewKind::Lookout,
             CogState::Admiral(_) => CrewKind::Admiral,
+            CogState::Boatswain(_) => CrewKind::Boatswain,
         }
     }
     pub fn as_str(&self) -> &'static str {
@@ -1211,6 +1255,7 @@ impl CogState {
             CogState::Captain(s) => s.as_str(),
             CogState::Lookout(s) => s.as_str(),
             CogState::Admiral(s) => s.as_str(),
+            CogState::Boatswain(s) => s.as_str(),
         }
     }
     /// Widen a stored string back to a typed state, given the session's cog. The cog
@@ -1223,6 +1268,7 @@ impl CogState {
             CrewKind::Captain => CaptainState::parse(s).map(CogState::Captain),
             CrewKind::Lookout => LookoutState::parse(s).map(CogState::Lookout),
             CrewKind::Admiral => AdmiralState::parse(s).map(CogState::Admiral),
+            CrewKind::Boatswain => BoatswainState::parse(s).map(CogState::Boatswain),
         }
     }
     /// A builder's happy terminal — MR open + reviewed, ready to hand to a sailor.
@@ -1250,6 +1296,7 @@ impl CogState {
                 | CogState::Captain(CaptainState::Escalated)
                 | CogState::Lookout(LookoutState::Escalated)
                 | CogState::Admiral(AdmiralState::Escalated)
+                | CogState::Boatswain(BoatswainState::Escalated)
         )
     }
     /// A DELIBERATE non-terminal hold (a wait on blockers, a pipeline or a review, an anchor).
@@ -1432,6 +1479,7 @@ impl EventKind {
             EventKind::ShipRoundsReset => "ship_rounds_reset",
             EventKind::EscalationInspected => "escalation_inspected",
             EventKind::EscalationRuled => "escalation_ruled",
+            EventKind::EscalationRecommended => "escalation_recommended",
             EventKind::ConvoyOpened => "convoy_opened",
             EventKind::ConvoyClosed => "convoy_closed",
             EventKind::ConvoyPlanned => "convoy_planned",
@@ -1471,6 +1519,7 @@ impl EventKind {
             "ship_rounds_reset" => Some(Self::ShipRoundsReset),
             "escalation_inspected" => Some(Self::EscalationInspected),
             "escalation_ruled" => Some(Self::EscalationRuled),
+            "escalation_recommended" => Some(Self::EscalationRecommended),
             "convoy_opened" => Some(Self::ConvoyOpened),
             "convoy_closed" => Some(Self::ConvoyClosed),
             "convoy_planned" => Some(Self::ConvoyPlanned),

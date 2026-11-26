@@ -124,8 +124,7 @@ pub struct Fleet {
     pub landing: Vec<LandingRow>,
     /// The ticketless cogs: captains (by convoy) + the lookouts (by ship).
     pub crew: Vec<CogRow>,
-    /// Each live admiral's state, by the ticket it sits on (convened on a confirmed escalation).
-    pub admirals: HashMap<TicketKey, String>,
+    pub boatswains: HashMap<TicketKey, String>,
     pub board: Vec<Ticket>,
     /// Why each held ticket is held (its key → the hold's reason, `""` when none was given).
     pub held_reasons: HashMap<String, String>,
@@ -201,18 +200,16 @@ impl Fleet {
         };
 
         let (mut workers, mut hands, mut crew) = (Vec::new(), Vec::new(), Vec::new());
-        let mut admirals = HashMap::new();
+        let mut boatswains = HashMap::new();
         for session in live {
             match session.kind {
                 CrewKind::Worker => workers.push(cog(session)?),
                 CrewKind::Hand => hands.push(cog(session)?),
                 CrewKind::Captain | CrewKind::Lookout => crew.push(cog(session)?),
-                CrewKind::Sailor => {}  // a sailor shows with its ship, in `landing`
-                CrewKind::Admiral => {
-                    // Shown on its cog's row; `e` reaches it.
+                CrewKind::Sailor | CrewKind::Admiral => {}
+                CrewKind::Boatswain => {
                     if let Some(t) = session.ticket.clone() {
-                        let label = admiral_label(&db, &t, cog(session)?.state)?;
-                        admirals.insert(t, label);
+                        boatswains.insert(t, cog(session)?.state.unwrap_or_else(|| "grooming".into()));
                     }
                 }
             }
@@ -325,7 +322,7 @@ impl Fleet {
             hands,
             landing,
             crew,
-            admirals,
+            boatswains,
             board,
             held_reasons,
             moored,
@@ -448,6 +445,7 @@ fn shown_state(db: &Ledger, session: &Session, r: &Report, captained: &HashSet<C
     };
     let label = match verdict {
         _ if case.as_ref().is_some_and(|c| c.ruling.is_some()) => "ruled",
+        Some(Verdict::Confirm) if case.as_ref().is_some_and(|c| c.recommendation.is_some()) => "recommended",
         Some(Verdict::Confirm) => "escalated",
         Some(Verdict::Refute) => "triage",
         None => {
@@ -461,17 +459,6 @@ fn shown_state(db: &Ledger, session: &Session, r: &Report, captained: &HashSet<C
     Ok(label.to_string())
 }
 
-/// A live admiral's state: `ruled` once the escalation it sits on has its ruling, else what it
-/// reported (`escalated`: the ruling is the operator's), else `analyzing`.
-fn admiral_label(db: &Ledger, ticket: &TicketKey, reported: Option<String>) -> anyhow::Result<String> {
-    for s in SessionRepo::for_ticket(db, ticket)? {
-        let escalated_cog = s.ended_at.is_none() && matches!(s.kind, CrewKind::Worker | CrewKind::Sailor);
-        if escalated_cog && db.open_case(&s.id)?.is_some_and(|c| c.ruling.is_some()) {
-            return Ok("ruled".into());
-        }
-    }
-    Ok(reported.unwrap_or_else(|| "analyzing".into()))
-}
 
 /// A ticket's NEWEST sailor session — live or ended — or `None` if no sailor has sailed it yet.
 fn last_sailor(db: &Ledger, ticket: &TicketKey) -> anyhow::Result<Option<Session>> {

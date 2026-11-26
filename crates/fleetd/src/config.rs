@@ -25,9 +25,9 @@ pub struct Config {
     pub reconcile_secs: u64,
     /// How long a convoy rests between captain passes, counted from the last captain's finish.
     pub captain_sleep_secs: u64,
-    /// How many admirals may sit at once, each convened on a confirmed escalation: -1 = no cap,
-    /// 0 = none convened.
-    pub admirals: i64,
+    /// How many boatswains may sit at once, each grooming a ticket its captain held as not Ready:
+    /// -1 = no cap, 0 = none convened.
+    pub boatswains: i64,
     /// How many lookouts may review allied MRs at once, one MR each: -1 = no cap, 0 = none.
     pub lookouts: i64,
     /// How many lookouts may review our own MRs at once (a worker's `review`), apart from the
@@ -61,7 +61,7 @@ pub struct Config {
     /// project's `.claude/skills/`), which every lookout runs. Unset = the kit's `/fleet-review`.
     pub review_skill: Option<String>,
     /// The project's own grooming skill (its name, e.g. `groom-ticket`, in the checkout's
-    /// `.claude/skills/`), which an admiral runs on each ticket it grooms. Unset = the kit's
+    /// `.claude/skills/`), which a boatswain runs on each ticket it grooms. Unset = the kit's
     /// `/fleet-ready-done` alone.
     pub groom_skill: Option<String>,
     /// The project's own readiness check (its name, e.g. `assess-ticket`): read-only, run on a ticket
@@ -177,7 +177,7 @@ impl Default for Config {
             sync_secs: 300,
             reconcile_secs: 60,
             captain_sleep_secs: 900,
-            admirals: 3,
+            boatswains: 3,
             lookouts: 3,
             self_lookouts: -1,
             workers: -1,

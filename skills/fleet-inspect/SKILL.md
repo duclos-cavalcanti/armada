@@ -1,5 +1,5 @@
 ---
-description: Inspect a cog's escalation before it reaches the operator. Dispatches the lookout to weigh the escalated worker / hand / sailor's reason against its transcript, its worktree, its ticket and its convoy's plan, and to return a verdict in this skill's template — REFUTE (an option keeps the ticket's intent, fits the convoy's plan and clears the blocker: it's sent to the cog to unblock itself) or CONFIRM (no option passes all three: the operator rules). For the admiral and captains.
+description: Inspect a cog's escalation before it reaches the operator. Dispatches the lookout to weigh the escalated worker / hand / sailor's reason against its transcript, its worktree, its ticket and its convoy's plan, and to return a verdict in this skill's template — REFUTE (an option keeps the ticket's intent, fits the convoy's plan and clears the blocker: it's sent to the cog to unblock itself) or CONFIRM (no option passes all three: its captain rules it, when delegated, or recommends a ruling to the operator). For captains and the admiral.
 argument-hint: <KEY-N> (a ticket whose cog is escalated)
 ---
 
@@ -49,8 +49,8 @@ In a chat with the operator (the admiral), show them the verdict too. Then:
   ```bash
   fleetc send --cog <kind> --ticket <KEY> "Case #<N> was inspected: REFUTE. Read the verdict with fleetc inspection <KEY>, take its recommendation, and carry on."
   ```
-- **CONFIRM** → send nothing; the escalation stands with the operator, and fleetd convenes an
-  admiral on it (`admiral-<KEY>`) for them to rule with. Their ruling goes on the case
-  (`fleetc ruling <KEY>`), which sends it to the cog and keeps it for the convoy's next one. A
-  CONFIRM's recommendation is beyond your lane by definition (an amendment that changes behaviour,
-  the plan, a ticket outside your convoy): propose it to the operator rather than taking it.
+- **CONFIRM** → send nothing yet. A captain settles it next (its *Settle the confirmed
+  escalations*): it rules, in a delegated convoy, or records its recommendation for the operator
+  (`fleetc recommend <KEY>`). A ruling goes on the case (`fleetc ruling <KEY>`), which sends it to
+  the cog and keeps it for the convoy's next one. An admiral the operator convened shows them the
+  verdict and rules with them.

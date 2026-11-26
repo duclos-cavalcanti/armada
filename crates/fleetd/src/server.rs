@@ -163,6 +163,7 @@ fn loop_route(method: Option<&str>, path: Option<&str>, request: &str, cmds: &Se
         (Some("POST"), Some("/rework")) => handle_rework(request, cmds),
         (Some("POST"), Some("/inspection")) => handle_inspection(request, cmds),
         (Some("POST"), Some("/ruling")) => handle_ruling(request, cmds),
+        (Some("POST"), Some("/recommend")) => handle_recommend(request, cmds),
         (Some("POST"), Some("/memory")) => handle_memory(request, cmds),
         (Some("POST"), Some("/launch")) => handle_launch(request, cmds, deployment),
         (Some("POST"), Some("/arm")) => handle_arm(request, cmds),
@@ -626,10 +627,20 @@ fn handle_ticket_view(reader: &Reader, path: &str) -> String {
 
 /// `POST /ticket-new` — create a ticket; reply with its key.
 fn handle_ticket_new(request: &str, reader: &Reader) -> String {
-    let draft = match parse_body(request).and_then(parse_draft) {
-        Ok(d) => d,
+    let parsed = parse_body::<wire::TicketNewCmd>(request).and_then(|dto| Ok((parse_captain(dto.captain.clone())?, parse_draft(dto)?)));
+    let (captain, mut draft) = match parsed {
+        Ok(p) => p,
         Err(r) => return r,
     };
+    if let Some(c) = captain {
+        if let Err(e) = reader.ledger().and_then(|l| crate::scheduler::delegated(&l, &c)) {
+            return http_response("409 Conflict", "text/plain", &format!("{e:#}"));
+        }
+        if draft.convoy.as_ref().is_some_and(|d| d != &c) {
+            return http_response("409 Conflict", "text/plain", &format!("a captain files only into its own convoy {}", c.0));
+        }
+        draft.convoy = Some(c);
+    }
     said(reader.tracker.create(&draft).map(|k| k.0))
 }
 
@@ -683,13 +694,35 @@ fn handle_proposal(request: &str, cmds: &Sender<Command>, accept: bool) -> Strin
         Err(r) => return r,
     };
     let id = domain::ProposalId(dto.id);
+    let captain = match parse_captain(dto.captain) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     if !accept {
-        return relay(cmds, |reply| Command::DropProposal { id, reply });
+        return relay(cmds, |reply| Command::DropProposal { id, captain, reply });
     }
     match dto.convoy.as_deref().map(ConvoyKey::parse).transpose() {
-        Ok(convoy) => relay(cmds, |reply| Command::AcceptProposal { id, convoy, reply }),
+        Ok(convoy) => relay(cmds, |reply| Command::AcceptProposal { id, convoy, captain, reply }),
         Err(e) => http_response("400 Bad Request", "text/plain", &e.to_string()),
     }
+}
+
+fn handle_recommend(request: &str, cmds: &Sender<Command>) -> String {
+    let parsed = parse_body::<wire::RecommendCmd>(request).and_then(|dto| {
+        if dto.body.trim().is_empty() {
+            return Err(http_response("400 Bad Request", "text/plain", "a recommendation says what to do"));
+        }
+        let captain = parse_captain(dto.captain)?.ok_or_else(|| http_response("400 Bad Request", "text/plain", "only a captain recommends"))?;
+        Ok((parse_ticket(&dto.ticket)?, dto.body, captain))
+    });
+    match parsed {
+        Ok((ticket, body, captain)) => relay(cmds, |reply| Command::Recommend { ticket, body, captain, reply }),
+        Err(r) => r,
+    }
+}
+
+fn parse_captain(captain: Option<String>) -> Result<Option<ConvoyKey>, String> {
+    captain.as_deref().map(ConvoyKey::parse).transpose().map_err(|e| http_response("400 Bad Request", "text/plain", &e.to_string()))
 }
 
 /// A request's JSON body as `T`; `Err` is the 400 response.
@@ -1085,9 +1118,13 @@ fn handle_ruling(request: &str, cmds: &Sender<Command>) -> String {
         Ok(t) => t,
         Err(r) => return r,
     };
+    let captain = match parse_captain(dto.captain) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    let by = if dto.delegated { Ruler::Admiral } else { Ruler::Operator };
-    let cmd = Command::Rule { ticket, question: dto.question, answer: dto.answer, by, reply: reply_tx };
+    let by = if captain.is_some() { Ruler::Captain } else { Ruler::Operator };
+    let cmd = Command::Rule { ticket, question: dto.question, answer: dto.answer, by, captain, reply: reply_tx };
     if cmds.send(cmd).is_err() {
         return http_response("503 Service Unavailable", "text/plain", "writer unavailable");
     }
@@ -1141,8 +1178,12 @@ fn handle_rework(request: &str, cmds: &Sender<Command>) -> String {
         Ok(t) => t,
         Err(r) => return r,
     };
+    let captain = match parse_captain(dto.captain) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    if cmds.send(Command::Rework { ticket, hand: dto.hand, reply: reply_tx }).is_err() {
+    if cmds.send(Command::Rework { ticket, hand: dto.hand, captain, reply: reply_tx }).is_err() {
         return http_response("503 Service Unavailable", "text/plain", "writer unavailable");
     }
     match reply_rx.recv() {
@@ -1476,6 +1517,7 @@ mod tests {
                     | Command::Recall { reply, .. }
                     | Command::RemoveFromConvoy { reply, .. }
                     | Command::Rule { reply, .. }
+                    | Command::Recommend { reply, .. }
                     | Command::Remember { reply, .. }
                     | Command::Forget { reply, .. }
                     | Command::DropProposal { reply, .. } => { let _ = reply.send(Err("n/a".into())); }
@@ -1534,6 +1576,7 @@ mod tests {
                     | Command::Recall { reply, .. }
                     | Command::RemoveFromConvoy { reply, .. }
                     | Command::Rule { reply, .. }
+                    | Command::Recommend { reply, .. }
                     | Command::Remember { reply, .. }
                     | Command::Forget { reply, .. }
                     | Command::DropProposal { reply, .. } => { let _ = reply.send(Err("n/a".into())); }

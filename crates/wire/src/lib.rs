@@ -94,7 +94,7 @@ pub struct TicketAnchor {
     pub ticket: String,
     #[serde(default)]
     pub reason: Option<String>,
-    /// A captain's Ready check failed it (`--not-ready`): fleetd convenes an admiral to groom it.
+    /// A captain's Ready check failed it (`--not-ready`): fleetd convenes a boatswain to groom it.
     #[serde(default)]
     pub not_ready: bool,
 }
@@ -106,6 +106,8 @@ pub struct TicketRework {
     pub ticket: String,
     #[serde(default)]
     pub hand: bool,
+    #[serde(default)]
+    pub captain: Option<String>,
 }
 
 /// A verdict on the escalation of a ticket's cog (`POST /inspection`, `fleetc inspection <KEY>`):
@@ -125,10 +127,15 @@ pub struct RulingCmd {
     pub ticket: String,
     pub question: String,
     pub answer: String,
-    /// Sent by the admiral of a delegated convoy (`FLEET_DELEGATION`): its own ruling, not the
-    /// operator's.
     #[serde(default)]
-    pub delegated: bool,
+    pub captain: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecommendCmd {
+    pub ticket: String,
+    pub body: String,
+    pub captain: Option<String>,
 }
 
 /// An edit to the project's memory (`POST /memory`): entries to add or update by id, as the TOML the
@@ -223,6 +230,8 @@ pub struct TicketNewCmd {
     pub priority: Option<String>,
     #[serde(default)]
     pub fix_versions: Vec<String>,
+    #[serde(default)]
+    pub captain: Option<String>,
 }
 
 /// Set a ticket's fields (`POST /ticket-fields`, `fleetc ticket edit --title|--component|--label|--points`):
@@ -292,6 +301,8 @@ pub struct ProposalCmd {
     pub id: i64,
     #[serde(default)]
     pub convoy: Option<String>,
+    #[serde(default)]
+    pub captain: Option<String>,
 }
 
 /// Withdraw a ticket from the fleet for good (`POST /decommission`, `fleetc decommission`): close

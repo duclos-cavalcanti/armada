@@ -54,7 +54,7 @@ as you go.
    `id`, `when`, `then`, `why`, `ruling`), so it isn't escalated again; they grow from your
    rulings. `fleetc memory` prints it all, in the format it's set in.
 7. **Grooming** — does it have its own grooming skill there too (e.g. `groom-ticket`)? If so,
-   `groom_skill = "<name>"`: an admiral runs it on each ticket it grooms. And a
+   `groom_skill = "<name>"`: a boatswain or an admiral runs it on each ticket it grooms. And a
    read-only readiness check (e.g. `assess-ticket`)? If so, `assess_skill = "<name>"`: captains run
    it on every ticket before dispatch, and grooming holds tickets to it. Leave out what it lacks:
    `/fleet-ready-done` stands in.
@@ -89,7 +89,7 @@ poll_secs          = 5
 sync_secs          = 300
 reconcile_secs     = 60
 captain_sleep_secs = 900
-admirals           = 3
+boatswains         = 3
 lookouts           = 3
 self_lookouts      = -1                # lookouts on our own MRs, apart from the allies': -1 = no cap
 workers            = -1                # workers at once (critical paths seated first): -1 = no cap

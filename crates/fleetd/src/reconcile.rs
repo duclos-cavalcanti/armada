@@ -55,21 +55,21 @@ pub enum Action {
     Wake { ticket: String },                   // a waiting worker's blockers all merged → resume it
     TrialsWake { ticket: String },             // a worker on trials: its MR's pipeline ended → green: up for review; red: resume it to repair
     ReviewWake { ticket: String },             // a worker in review: a lookout reviewed its head → resume it with the review
-    StandDown { ticket: String, kind: String }, // dead COLD session (sailor) → end it; re-spawn on change. An admiral too
+    StandDown { ticket: String, kind: String }, // dead COLD session (sailor) → end it; re-spawn on change. A boatswain too
     LaunchCaptain { convoy: String },          // active convoy with a pass of work + no live captain → launch
     StandDownCaptain { convoy: String },       // captain finished its pass / convoy gone → end its session
     LaunchSailor { ticket: String },           // open ship changed since last sweep → launch a sailor
     Capped { ticket: String, rulings: u64 },   // a sailor due, but the ticket needed max_rulings rulings → anchor + escalate it
     LaunchLookout { iid: i64 },                // an ally's ship changed, or a worker asked review of ours → launch a lookout on it
     StandDownLookout { session: i64 },         // a lookout finished its review (or its ship sank) → end its session
-    LaunchAdmiral { ticket: String },          // a confirmed escalation with no admiral since its verdict → convene one
+    LaunchBoatswain { ticket: String },
 }
 
 /// Compute the reconcile plan from ledger state + the live cogs (session + derived
 /// liveness). Pure (reads only). `cogs` carry liveness for the heal/terminal checks; `stacks` is
 /// the forge's capability (`Forge::stacks`) — without it, no STACKED spawn and no BLOCK.
 pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Result<Vec<Action>> {
-    let &Levers { captain_sleep_secs, admirals, lookouts, self_lookouts, review_settle_secs, max_rulings, .. } = levers;
+    let &Levers { captain_sleep_secs, boatswains, lookouts, self_lookouts, review_settle_secs, max_rulings, .. } = levers;
     let mut actions = Vec::new();
 
     // DISPATCH — iterate the order queue (intent). Spawn a CLEAN (all blockers terminal) ticket OR
@@ -184,8 +184,8 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
         // Ticketless cogs (captains, standing singletons) aren't part of the per-ticket
         // handoff/reap plan — skip them here.
         let Some(tkey) = &cog.session.ticket else { continue };
-        if cog.session.kind == CrewKind::Admiral {
-            continue; // the admiralty, below
+        if cog.session.kind == CrewKind::Boatswain {
+            continue;
         }
         let status = TicketRepo::get(ledger, tkey)?.and_then(|t| t.status);
         if matches!(status, Some(TicketStatus::Done) | Some(TicketStatus::Cancelled)) {
@@ -382,53 +382,29 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
         actions.extend(due_ours.into_iter().take(room(self_lookouts, seated_ours)).map(|(_, iid)| Action::LaunchLookout { iid }));
     }
 
-    // ADMIRALTY — an admiral convenes on a ticket's CONFIRMED escalation, for the operator to rule
-    // with, or on a captain's NOT-READY hold, to groom the ticket and weigh it back on its own. It
-    // reports nothing: the cog's own reports, or the weigh, end it. STAND DOWN an admiral that died,
-    // or whose escalation or hold no longer stands since it convened (the cog was unblocked or ended,
-    // a newer verdict replaced it, the ticket was weighed). Then CONVENE on each confirmed escalation
-    // with no admiral since its verdict (one the operator closed isn't reconvened), and on each
-    // not-Ready hold with none since it, for `GROOM_ROUNDS` holds a ticket at most; oldest first,
-    // up to `admirals` seated (-1 = no cap, 0 = none).
     let mut seated = 0;
     for cog in cogs {
-        if cog.session.kind != CrewKind::Admiral || cog.session.ended_at.is_some() {
+        if cog.session.kind != CrewKind::Boatswain || cog.session.ended_at.is_some() {
             continue;
         }
         let Some(tkey) = &cog.session.ticket else { continue };
-        let ruling = confirmed(ledger, tkey)?.is_some_and(|v| after(&cog.session.created_at, &v.inspected_at));
         let grooming = ledger.not_ready(tkey)?.is_some_and(|(at, _)| after(&cog.session.created_at, &at));
-        let standing = ruling || grooming;
-        if cog.liveness == Liveness::Dead || !standing {
-            actions.push(Action::StandDown { ticket: tkey.0.clone(), kind: CrewKind::Admiral.as_str().into() });
+        if cog.liveness == Liveness::Dead || !grooming {
+            actions.push(Action::StandDown { ticket: tkey.0.clone(), kind: CrewKind::Boatswain.as_str().into() });
         } else {
             seated += 1;
         }
     }
     let mut due = Vec::new();
-    for cog in cogs {
-        let Some(tkey) = &cog.session.ticket else { continue };
-        if !matches!(cog.session.kind, CrewKind::Worker | CrewKind::Sailor) || cog.session.ended_at.is_some() {
-            continue;
-        }
-        let Some(verdict) = confirmed(ledger, tkey)? else { continue };
-        let convened = SessionRepo::for_ticket(ledger, tkey)?
-            .iter()
-            .any(|s| s.kind == CrewKind::Admiral && after(&s.created_at, &verdict.inspected_at));
-        if !convened {
-            due.push((instant(&verdict.inspected_at), tkey.0.clone()));
-        }
-    }
     for t in TicketRepo::board(ledger)?.into_iter().filter(|t| t.held) {
         let Some((at, holds)) = ledger.not_ready(&t.key)? else { continue };
-        let convened = SessionRepo::for_ticket(ledger, &t.key)?.iter().any(|s| s.kind == CrewKind::Admiral && after(&s.created_at, &at));
+        let convened = SessionRepo::for_ticket(ledger, &t.key)?.iter().any(|s| s.kind == CrewKind::Boatswain && after(&s.created_at, &at));
         if !convened && holds <= GROOM_ROUNDS {
             due.push((instant(&at), t.key.0.clone()));
         }
     }
     due.sort();
-    due.dedup(); // a worker and a sailor on one ticket name the same escalation
-    actions.extend(due.into_iter().take(room(admirals, seated)).map(|(_, ticket)| Action::LaunchAdmiral { ticket }));
+    actions.extend(due.into_iter().take(room(boatswains, seated)).map(|(_, ticket)| Action::LaunchBoatswain { ticket }));
 
     // De-dup identical actions (e.g. a merged ship + terminal ticket both → one Reap).
     let mut seen: Vec<Action> = Vec::new();
@@ -738,17 +714,7 @@ pub(crate) fn escalation(ledger: &Ledger, ticket: &TicketKey) -> Result<Option<(
     Ok(None)
 }
 
-/// The CONFIRM standing on the ticket's escalation: the latest verdict on its escalated cog's open
-/// case, if it confirms it. `None` = no escalation, or not confirmed.
-/// How many of a captain's not-Ready holds on one ticket get an admiral: past that, the captain and
-/// its admirals disagree on Ready, and the hold waits for the operator.
 const GROOM_ROUNDS: u64 = 2;
-
-fn confirmed(ledger: &Ledger, ticket: &TicketKey) -> Result<Option<Inspection>> {
-    let Some((session, _)) = escalation(ledger, ticket)? else { return Ok(None) };
-    let Some(case) = ledger.open_case(&session.id)? else { return Ok(None) };
-    Ok(ledger.verdict(&case.id)?.filter(|v| v.verdict == Verdict::Confirm))
-}
 
 /// The ship is still open: not merged or closed.
 fn afloat(ledger: &Ledger, armada: &[Ship], id: &ShipId) -> Result<bool> {
@@ -838,7 +804,7 @@ pub struct Levers {
     /// The last health check passed. A miss holds the lookouts: none launches until it passes again.
     pub healthy: bool,
     pub captain_sleep_secs: u64,
-    pub admirals: i64,
+    pub boatswains: i64,
     pub lookouts: i64,
     pub self_lookouts: i64,
     /// How many workers / sailors may run at once (-1 = no cap): see `meter`.
@@ -855,9 +821,9 @@ pub struct Levers {
     /// The operator's rulings a ticket may need, since it was last weighed, before its sailors stop.
     pub max_rulings: u64,
     pub review_skill: Option<String>,
-    /// The project's grooming skill, handed to each admiral in `FLEET_GROOM_SKILL`.
+    /// The project's grooming skill, handed to each boatswain in `FLEET_GROOM_SKILL`.
     pub groom_skill: Option<String>,
-    /// The project's readiness check, handed to each captain and admiral in `FLEET_ASSESS_SKILL`.
+    /// The project's readiness check, handed to each captain and boatswain in `FLEET_ASSESS_SKILL`.
     pub assess_skill: Option<String>,
     /// `cfg.provider` — the fleet-wide default provider name.
     pub provider: String,
@@ -947,13 +913,13 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
         Action::Capped { ticket, rulings } => capped(ledger, forge, host, ticket, *rulings, &levers.provider_env("sailor")),
         Action::LaunchLookout { iid } => launch_lookout(ledger, forge, host, project, *iid, levers.review_skill.as_deref(), &levers.provider_env("lookout")),
         Action::StandDownLookout { session } => stand_down_lookout(ledger, host, project, &SessionId(*session)),
-        Action::LaunchAdmiral { ticket } => launch_admiral(
+        Action::LaunchBoatswain { ticket } => launch_boatswain(
             ledger,
             host,
             project,
             ticket,
             &[("FLEET_GROOM_SKILL", levers.groom_skill.as_deref()), ("FLEET_ASSESS_SKILL", levers.assess_skill.as_deref())],
-            &levers.provider_env("admiral"),
+            &levers.provider_env("boatswain"),
         ),
     }
 }
@@ -1376,8 +1342,8 @@ pub(crate) const CAP_VERDICT: &str =
 
 /// Capped — a sailor came due on a ticket that needed `rulings` of the operator's rulings since it
 /// was last weighed. It's anchored (⚓) and escalated instead of swept: a sailor launches standing by,
-/// fleetd records its escalation (opening the case) and CONFIRMs it, so it reaches the operator and
-/// an admiral at once. The operator's ruling weighs the ticket and goes to that sailor. Its MR is
+/// fleetd records its escalation (opening the case) and CONFIRMs it, so it reaches its captain at
+/// once, to rule (delegated) or recommend. The ruling weighs the ticket and goes to that sailor. Its MR is
 /// left as it stands, never disarmed or drafted (unlike `fleetc anchor`): the operator looks into
 /// the churn, then weighs it or rethinks its design.
 fn capped<H: SessionHost, F: Forge + ?Sized>(ledger: &Ledger, forge: &F, host: &H, ticket: &str, rulings: u64, provider_env: &str) -> Result<()> {
@@ -1756,15 +1722,8 @@ fn stand_down_lookout<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, 
     Ok(())
 }
 
-/// LaunchAdmiral — convene an admiral on a ticket's confirmed escalation, in the project folder, for
-/// the operator to rule with (`admiral-<KEY>`; the dashboard's `e` switches to it). Its first order
-/// names the ticket. In a delegated convoy the order delegates the ruling to it, and
-/// `FLEET_DELEGATION` marks its rulings its own. No `FLEET_TICKET`: it isn't a cog, and keeps the operator's verbs fleetc refuses
-/// a cog. The ticket's worktree rides in as `--add-dir`: the admiral reads the cog's files while its
-/// cwd stays the checkout, whose CLAUDE.md and settings are the merged canon's, not the branch's.
-/// A tmux session of that name already up is one the operator opened: a benign skip.
-fn launch_admiral<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, ticket: &str, skills: &[(&str, Option<&str>)], provider_env: &str) -> Result<()> {
-    let tmux_session = format!("admiral-{ticket}");
+fn launch_boatswain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, ticket: &str, skills: &[(&str, Option<&str>)], provider_env: &str) -> Result<()> {
+    let tmux_session = format!("boatswain-{ticket}");
     if host.alive(&tmux_session)? {
         return Ok(());
     }
@@ -1773,7 +1732,7 @@ fn launch_admiral<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, tick
         ledger,
         &Session {
             id: SessionId(0),
-            kind: CrewKind::Admiral,
+            kind: CrewKind::Boatswain,
             ticket: Some(TicketKey(ticket.to_string())),
             convoy: None,
             worktree_path: project.to_string(),
@@ -1786,35 +1745,19 @@ fn launch_admiral<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, tick
         },
     )? {
         Some(id) => id,
-        None => return Ok(()), // the per-ticket lock holds → an admiral already sits. Benign skip.
+        None => return Ok(()),
     };
-    let key = TicketKey(ticket.to_string());
-    let add_dir = OrderRepo::get(ledger, &key)?
-        .and_then(|o| o.worktree_path)
-        .map(|wt| format!(" --add-dir '{}'", wt.replace('\'', r"'\''")))
-        .unwrap_or_default();
-    let convoy = TicketRepo::get(ledger, &key)?.and_then(|t| t.convoy);
-    let delegated = ConvoyRepo::active(ledger)?.iter().any(|c| Some(&c.key) == convoy.as_ref() && c.delegation);
-    // The key is `<PREFIX>-<n>`-validated, so the quoted order is shell-safe. `--` ends the options:
-    // `--add-dir` takes a list, and would swallow the order as a second directory.
-    let grooming = confirmed(ledger, &key)?.is_none() && ledger.not_ready(&key)?.is_some();
-    let (env, order) = match (grooming, delegated) {
-        (true, _) => {
-            let why = ledger.held_reason(&key)?.unwrap_or_default();
-            (skill_env(skills), format!("Groom {ticket} to Ready, on your own: its captain held it as not Ready ({why}). Fix it, judge it by the captain's bar, then weigh it back."))
-        }
-        (false, true) => (format!("FLEET_DELEGATION=1 {}", skill_env(skills)), format!("Rule on the confirmed escalation of {ticket}: the operator delegated it to you.")),
-        (false, false) => (skill_env(skills), format!("Rule on the confirmed escalation of {ticket}.")),
-    };
-    let order = order.replace('\'', r"'\''"); // a hold's reason is free text, inside the quoted order
-    let cmd = format!("{provider_env}{env}{}{add_dir} -- '{order}'", launch_cmd("admiral", Launch::Fresh(&hid)));
+    let why = ledger.held_reason(&TicketKey(ticket.to_string()))?.unwrap_or_default();
+    let order = format!("Groom {ticket} to Ready: its captain held it as not Ready ({why}). Fix it, judge it by the captain's bar, then weigh it back.");
+    let order = order.replace('\'', r"'\''");
+    let cmd = format!("{provider_env}{}{} -- '{order}'", skill_env(skills), launch_cmd("boatswain", Launch::Fresh(&hid)));
     host.spawn(&tmux_session, Path::new(project), &cmd)?;
     ledger.append(
         &now_rfc3339(),
         EventKind::SessionStarted,
         EntityKind::Session,
         &session_id.0.to_string(),
-        &serde_json::json!({ "ticket": ticket, "kind": "admiral" }),
+        &serde_json::json!({ "ticket": ticket, "kind": "boatswain" }),
     )?;
     Ok(())
 }
@@ -1884,7 +1827,7 @@ mod tests {
         dry_run: false,
         healthy: true,
         captain_sleep_secs: 0,
-        admirals: 0,
+        boatswains: 0,
         lookouts: 1,
         self_lookouts: -1,
         workers: -1,
@@ -1908,7 +1851,7 @@ mod tests {
         dry_run: true,
         healthy: true,
         captain_sleep_secs: 0,
-        admirals: 0,
+        boatswains: 0,
         lookouts: 1,
         self_lookouts: -1,
         workers: -1,
@@ -3214,7 +3157,7 @@ mod tests {
         ship(&db, 10, "PROJ-1", ShipState::Open);
         let key = TicketKey("PROJ-1".into());
         let rule = || db.rule_alone(&key, &Ruling { question: "q".into(), answer: "a".into(), ruled_at: now_rfc3339(), by: domain::Ruler::Operator }).unwrap();
-        let cap_2 = Levers { max_rulings: 2, admirals: 1, ..LIVE };
+        let cap_2 = Levers { max_rulings: 2, boatswains: 1, ..LIVE };
 
         rule();
         assert_eq!(plan(&db, &[], true, &cap_2).unwrap(), vec![Action::LaunchSailor { ticket: "PROJ-1".into() }], "1 of 2: sail on");
@@ -3253,7 +3196,7 @@ mod tests {
         let verdict = db.verdict(&case.id).unwrap().unwrap();
         assert_eq!((verdict.verdict, verdict.body.as_str()), (Verdict::Confirm, CAP_VERDICT), "CONFIRMed by fleetd: no inspection");
         let cogs = [Cog { session: sailor, liveness: Liveness::Idle }];
-        assert_eq!(plan(&db, &cogs, true, &cap_2).unwrap(), vec![Action::LaunchAdmiral { ticket: "PROJ-1".into() }], "the operator's, with an admiral; no sweep");
+        assert!(plan(&db, &cogs, true, &cap_2).unwrap().is_empty(), "its captain's or the operator's to rule; no sweep");
     }
 
     #[test]
@@ -4477,9 +4420,8 @@ mod tests {
         assert!(plan(&db, &[cog], true, &LIVE).unwrap().is_empty());
     }
 
-    // ── admiralty ───────────────────────────────────────────────────────────────────
+    // ── boatswain ───────────────────────────────────────────────────────────────────
 
-    /// An escalated worker on `key`, its escalation judged `verdict` at `at`.
     fn judged(db: &Ledger, key: &str, verdict: Verdict, at: &str) -> Cog {
         ticket(db, key, TicketStatus::InProgress, false, vec![]);
         let w = live_cog(db, CrewKind::Worker, key, Liveness::Active);
@@ -4494,15 +4436,14 @@ mod tests {
         w
     }
 
-    /// An admiral convened on `key` at `at`.
-    fn admiral(db: &Ledger, key: &str, at: &str, liveness: Liveness) -> Cog {
+    fn boatswain(db: &Ledger, key: &str, at: &str, liveness: Liveness) -> Cog {
         let session = Session {
             id: SessionId(0),
-            kind: CrewKind::Admiral,
+            kind: CrewKind::Boatswain,
             ticket: Some(TicketKey(key.into())),
             convoy: None,
             worktree_path: "/project".into(),
-            tmux_session: format!("admiral-{key}"),
+            tmux_session: format!("boatswain-{key}"),
             harness_session_id: None,
             created_at: at.into(),
             ended_at: None,
@@ -4514,10 +4455,9 @@ mod tests {
     }
 
     fn convened(actions: Vec<Action>) -> Vec<String> {
-        actions.into_iter().filter_map(|a| if let Action::LaunchAdmiral { ticket } = a { Some(ticket) } else { None }).collect()
+        actions.into_iter().filter_map(|a| if let Action::LaunchBoatswain { ticket } = a { Some(ticket) } else { None }).collect()
     }
 
-    /// A captain's not-Ready hold on `key`, given at `at`.
     fn not_ready(db: &Ledger, key: &str, at: &str) {
         let k = TicketKey(key.into());
         TicketRepo::set_held(db, &k, true, Some("AC-GAP: AC2 doesn't say what 'done' is"), at).unwrap();
@@ -4525,10 +4465,10 @@ mod tests {
     }
 
     #[test]
-    fn a_captains_not_ready_hold_convenes_an_admiral_to_groom_it_until_it_is_weighed() {
+    fn a_captains_not_ready_hold_convenes_a_boatswain_to_groom_it_until_it_is_weighed() {
         let db = db();
         ticket(&db, "PROJ-1", TicketStatus::Todo, false, vec![]);
-        let levers = Levers { admirals: 3, ..LIVE };
+        let levers = Levers { boatswains: 3, ..LIVE };
         assert!(convened(plan(&db, &[], true, &levers).unwrap()).is_empty(), "not held");
         TicketRepo::set_held(&db, &TicketKey("PROJ-1".into()), true, Some("the operator's"), "2026-01-01T00:00:00Z").unwrap();
         assert!(convened(plan(&db, &[], true, &levers).unwrap()).is_empty(), "a hold that isn't a not-Ready verdict");
@@ -4536,25 +4476,18 @@ mod tests {
 
         not_ready(&db, "PROJ-1", "2026-01-01T00:01:00Z");
         assert_eq!(convened(plan(&db, &[], true, &levers).unwrap()), ["PROJ-1"]);
-        let host = FakeHost::new();
-        launch_admiral(&db, &host, "/project", "PROJ-1", &[], "").unwrap();
-        let cmd = host.spawned.borrow()[0].2.clone();
-        assert!(cmd.contains("-- 'Groom PROJ-1 to Ready, on your own: its captain held it as not Ready (AC-GAP: AC2 doesn'\\''t say"), "{cmd}");
-        let launched = SessionRepo::live(&db).unwrap().into_iter().find(|s| s.kind == CrewKind::Admiral).unwrap();
-        SessionRepo::end(&db, &launched.id, &now_rfc3339()).unwrap();
-
-        let a = admiral(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Active);
-        let cogs = [a.clone()];
+        let b = boatswain(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Active);
+        let cogs = [b.clone()];
         let actions = plan(&db, &cogs, true, &levers).unwrap();
         assert!(convened(actions.clone()).is_empty() && !actions.iter().any(|x| matches!(x, Action::StandDown { .. })), "it sits until the weigh");
         TicketRepo::set_held(&db, &TicketKey("PROJ-1".into()), false, None, "2026-01-01T00:03:00Z").unwrap();
         assert_eq!(
             plan(&db, &cogs, true, &levers).unwrap(),
-            [Action::StandDown { ticket: "PROJ-1".into(), kind: "admiral".into() }],
+            [Action::StandDown { ticket: "PROJ-1".into(), kind: "boatswain".into() }],
             "weighed: its work is done"
         );
 
-        SessionRepo::end(&db, &a.session.id, "2026-01-01T00:04:00Z").unwrap();
+        SessionRepo::end(&db, &b.session.id, "2026-01-01T00:04:00Z").unwrap();
         not_ready(&db, "PROJ-1", "2999-01-01T00:05:00Z");
         assert_eq!(convened(plan(&db, &[], true, &levers).unwrap()), ["PROJ-1"], "the second hold: a second round");
         TicketRepo::set_held(&db, &TicketKey("PROJ-1".into()), false, None, "2999-01-01T00:06:00Z").unwrap();
@@ -4563,125 +4496,53 @@ mod tests {
     }
 
     #[test]
-    fn an_admiral_convenes_on_a_confirmed_escalation_once_per_verdict() {
+    fn a_dead_boatswain_stands_down() {
         let db = db();
-        let w = judged(&db, "PROJ-1", Verdict::Confirm, "2026-01-01T00:01:00Z");
-        let r = judged(&db, "PROJ-2", Verdict::Refute, "2026-01-01T00:01:00Z");
-        let cogs = [w, r];
-        assert_eq!(convened(plan(&db, &cogs, true, &Levers { admirals: 3, ..LIVE }).unwrap()), ["PROJ-1"], "a refute went back to its cog");
-
-        let a = admiral(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Active);
-        SessionRepo::end(&db, &a.session.id, "2026-01-01T00:03:00Z").unwrap(); // the operator closed it
-        assert!(convened(plan(&db, &cogs, true, &Levers { admirals: 3, ..LIVE }).unwrap()).is_empty(), "one admiral per verdict");
-    }
-
-    #[test]
-    fn the_admirals_lever_seats_the_oldest_verdicts_first() {
-        let db = db();
-        let cogs = [
-            judged(&db, "PROJ-1", Verdict::Confirm, "2026-01-01T00:03:00Z"),
-            judged(&db, "PROJ-2", Verdict::Confirm, "2026-01-01T00:01:00Z"),
-            judged(&db, "PROJ-3", Verdict::Confirm, "2026-01-01T00:02:00Z"),
-        ];
-        assert_eq!(convened(plan(&db, &cogs, true, &Levers { admirals: 2, ..LIVE }).unwrap()), ["PROJ-2", "PROJ-3"]);
-        assert_eq!(convened(plan(&db, &cogs, true, &Levers { admirals: -1, ..LIVE }).unwrap()).len(), 3, "-1: no cap");
-        assert!(convened(plan(&db, &cogs, true, &LIVE).unwrap()).is_empty(), "0: none");
-
-        let seated = admiral(&db, "PROJ-2", "2026-01-01T00:04:00Z", Liveness::Active);
-        let cogs = [&cogs[..], &[seated]].concat();
-        assert_eq!(convened(plan(&db, &cogs, true, &Levers { admirals: 2, ..LIVE }).unwrap()), ["PROJ-3"], "a seated admiral takes a seat");
-    }
-
-    #[test]
-    fn an_admiral_stands_down_once_its_escalation_no_longer_stands_confirmed() {
-        let stand_down = Action::StandDown { ticket: "PROJ-1".into(), kind: "admiral".into() };
-        let seated = |liveness| {
-            let db = db();
-            let w = judged(&db, "PROJ-1", Verdict::Confirm, "2026-01-01T00:01:00Z");
-            let a = admiral(&db, "PROJ-1", "2026-01-01T00:02:00Z", liveness);
-            (db, w, a)
-        };
-
-        let (db, w, a) = seated(Liveness::Active);
-        assert!(plan(&db, &[w.clone(), a.clone()], true, &Levers { admirals: 3, ..LIVE }).unwrap().is_empty(), "the escalation stands");
-        report(&db, &w, CogState::Worker(WorkerState::Implementing)); // the ruling unblocked it
-        assert_eq!(plan(&db, &[w, a], true, &Levers { admirals: 3, ..LIVE }).unwrap(), std::slice::from_ref(&stand_down));
-
-        let (db, w, a) = seated(Liveness::Dead);
-        assert_eq!(plan(&db, &[w, a], true, &Levers { admirals: 3, ..LIVE }).unwrap(), std::slice::from_ref(&stand_down), "it died");
-
-        let (db, w, a) = seated(Liveness::Active);
-        let r = Report {
-            session: w.session.id.clone(),
-            state: CogState::Worker(WorkerState::Escalated),
-            last_action: None,
-            reported_at: "2026-01-01T00:03:00Z".into(),
-        };
-        ReportRepo::record(&db, &r).unwrap();
-        let body = "anew".into();
-        let case = db.open_case(&w.session.id).unwrap().map(|c| c.id);
-        let verdict = Inspection { session: w.session.id.clone(), case, reported_at: r.reported_at, verdict: Verdict::Confirm, body, inspected_at: "2026-01-01T00:04:00Z".into() };
-        InspectionRepo::inspect(&db, &verdict).unwrap();
+        ticket(&db, "PROJ-1", TicketStatus::Todo, false, vec![]);
+        not_ready(&db, "PROJ-1", "2026-01-01T00:01:00Z");
+        let b = boatswain(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Dead);
         assert_eq!(
-            plan(&db, &[w, a], true, &Levers { admirals: 3, ..LIVE }).unwrap(),
-            [stand_down, Action::LaunchAdmiral { ticket: "PROJ-1".into() }],
-            "escalated anew: a fresh admiral"
+            plan(&db, &[b], true, &Levers { boatswains: 3, ..LIVE }).unwrap(),
+            [Action::StandDown { ticket: "PROJ-1".into(), kind: "boatswain".into() }]
         );
     }
 
     #[test]
-    fn launch_admiral_convenes_it_in_the_project_with_its_order_and_no_cog_env() {
+    fn a_confirmed_escalation_convenes_no_one() {
         let db = db();
-        ticket(&db, "PROJ-1", TicketStatus::InProgress, false, vec![]);
+        let cogs = [judged(&db, "PROJ-1", Verdict::Confirm, "2026-01-01T00:01:00Z")];
+        assert!(convened(plan(&db, &cogs, true, &Levers { boatswains: 3, ..LIVE }).unwrap()).is_empty(), "its captain rules it, or the operator");
+    }
+
+    #[test]
+    fn the_boatswains_lever_seats_the_oldest_holds_first() {
+        let db = db();
+        for (key, at) in [("PROJ-1", "2026-01-01T00:03:00Z"), ("PROJ-2", "2026-01-01T00:01:00Z"), ("PROJ-3", "2026-01-01T00:02:00Z")] {
+            ticket(&db, key, TicketStatus::Todo, false, vec![]);
+            not_ready(&db, key, at);
+        }
+        assert_eq!(convened(plan(&db, &[], true, &Levers { boatswains: 2, ..LIVE }).unwrap()), ["PROJ-2", "PROJ-3"]);
+        assert_eq!(convened(plan(&db, &[], true, &Levers { boatswains: -1, ..LIVE }).unwrap()).len(), 3, "-1: no cap");
+        assert!(convened(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "0: none");
+        let seated = [boatswain(&db, "PROJ-2", "2026-01-01T00:04:00Z", Liveness::Active)];
+        assert_eq!(convened(plan(&db, &seated, true, &Levers { boatswains: 2, ..LIVE }).unwrap()), ["PROJ-3"], "a seated boatswain takes a seat");
+    }
+
+    #[test]
+    fn launch_boatswain_convenes_it_in_the_project_with_its_order_the_projects_skills_and_no_cog_env() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::Todo, false, vec![]);
+        not_ready(&db, "PROJ-1", "2026-01-01T00:01:00Z");
         let host = FakeHost::new();
-        launch_admiral(&db, &host, "/project", "PROJ-1", &[], "").unwrap();
+        let skills = [("FLEET_GROOM_SKILL", Some("groom-ticket")), ("FLEET_ASSESS_SKILL", Some("assess-ticket"))];
+        launch_boatswain(&db, &host, "/project", "PROJ-1", &skills, "").unwrap();
         let (name, cwd, cmd) = host.spawned.borrow()[0].clone();
-        assert_eq!((name.as_str(), cwd.as_str()), ("admiral-PROJ-1", "/project"));
-        assert!(cmd.contains("--agent admiral -- 'Rule on the confirmed escalation of PROJ-1.'"), "{cmd}");
-        assert!(!cmd.contains("FLEET_TICKET"), "an admiral isn't a cog: {cmd}");
-        assert!(!cmd.contains("FLEET_GROOM_SKILL"), "no grooming skill named: {cmd}");
-
-        ticket(&db, "PROJ-2", TicketStatus::InProgress, false, vec![]);
-        let host = FakeHost::new();
-        launch_admiral(&db, &host, "/project", "PROJ-2", &[("FLEET_GROOM_SKILL", Some("groom-ticket")), ("FLEET_ASSESS_SKILL", Some("assess-ticket"))], "").unwrap();
-        let cmd = host.spawned.borrow()[0].2.clone();
+        assert_eq!((name.as_str(), cwd.as_str()), ("boatswain-PROJ-1", "/project"));
         assert!(cmd.starts_with("FLEET_GROOM_SKILL=groom-ticket FLEET_ASSESS_SKILL=assess-ticket claude "), "the project's skills ride in: {cmd}");
+        assert!(cmd.contains("--agent boatswain -- 'Groom PROJ-1 to Ready: its captain held it as not Ready (AC-GAP: AC2 doesn'\\''t say"), "{cmd}");
+        assert!(!cmd.contains("FLEET_TICKET"), "a boatswain keeps the operator's verbs: {cmd}");
         let live = SessionRepo::live(&db).unwrap();
-        assert!(live.iter().any(|s| s.kind == CrewKind::Admiral && s.ticket == Some(TicketKey("PROJ-1".into()))));
-    }
-
-    #[test]
-    fn launch_admiral_in_a_delegated_convoy_delegates_the_ruling_to_it() {
-        let db = db();
-        let convoy = ConvoyKey("PROJ-100".into());
-        db.open(&convoy, None, false, "t1").unwrap();
-        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::InProgress);
-        let order = |db: &Ledger| {
-            let host = FakeHost::new();
-            launch_admiral(db, &host, "/project", "PROJ-1", &[], "").unwrap();
-            for s in SessionRepo::live(db).unwrap() {
-                SessionRepo::end(db, &s.id, "t2").unwrap(); // its seat freed for the next
-            }
-            host.spawned.take().remove(0).2
-        };
-        let plain = order(&db);
-        assert!(plain.ends_with("-- 'Rule on the confirmed escalation of PROJ-1.'") && !plain.contains("FLEET_DELEGATION"), "{plain}");
-        db.set_delegation(&convoy, true, "t3").unwrap();
-        let delegated = order(&db);
-        assert!(delegated.starts_with("FLEET_DELEGATION=1 claude "), "its rulings are marked its own: {delegated}");
-        assert!(delegated.ends_with("-- 'Rule on the confirmed escalation of PROJ-1: the operator delegated it to you.'"), "{delegated}");
-    }
-
-    #[test]
-    fn launch_admiral_adds_the_tickets_worktree() {
-        let db = db();
-        ticket(&db, "PROJ-1", TicketStatus::InProgress, false, vec![]);
-        order_wt(&db, "PROJ-1", true, Some("/wt/chore-PROJ-1-it's"));
-        let host = FakeHost::new();
-        launch_admiral(&db, &host, "/project", "PROJ-1", &[], "").unwrap();
-        let (_, cwd, cmd) = host.spawned.borrow()[0].clone();
-        assert_eq!(cwd, "/project", "its cwd stays the checkout");
-        assert!(cmd.contains(r"--add-dir '/wt/chore-PROJ-1-it'\''s' -- 'Rule on"), "the order follows `--`, not taken as a directory: {cmd}");
+        assert!(live.iter().any(|s| s.kind == CrewKind::Boatswain && s.ticket == Some(TicketKey("PROJ-1".into()))));
     }
 
     #[test]

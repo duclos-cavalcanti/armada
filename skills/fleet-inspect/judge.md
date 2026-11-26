@@ -19,7 +19,7 @@ its spirit (tightened, split, pointed at the blocker that owns it). Name that st
 captain's in the recommendation. **CONFIRM** when no option passes all three, or the one that does
 needs a change beyond both lanes (an amendment that changes behaviour or an AC's intent, a plan
 decision, an invariant, a permission, a ticket outside the convoy) or a security ruling. Those
-fail a check by definition.
+fail a check by definition: the captain weighs them next, against the convoy's goal.
 Never a way out: a sailor drafting or disarming an MR to keep it from arming over a project rule.
 The fleet arms regardless; a hold is an anchor.
 
@@ -37,15 +37,22 @@ fleetc review --iid <N>                  # the MR's review threads, when the esc
 ```
 
 **A CONFIRM carries its in-lane part, prepared, never refuted alone.** When part of an escalation
-is in reach (some threads mechanical, one question of three answerable) and the rest needs the
-operator, CONFIRM the whole and put the in-lane part under **Prepared**, as steps ready to run. A
+is in reach (some threads mechanical, one question of three answerable) and the rest needs a
+ruling, CONFIRM the whole and put the in-lane part under **Prepared**, as steps ready to run. A
 partial fix shipped now moves the head and can redefine the open questions, and the ruling may
-change how that part is done, so both go to the cog at once, when the operator rules.
+change how that part is done, so both go to the cog at once, with the ruling.
+
+**A fleet-wide red: search for its fix.** When the cog escalated a red it proposed a fleet-wide fix
+for (`/fleet-repair`), look for that fix already filed or proposed, with the failing job and the
+identifier from your diagnosis as terms: the standing convoy (`fleetc ticket search --terms <job>
+<identifier> --convoy <the standing convoy>`), the team's whole backlog (`fleetc ticket search
+--terms <job> <identifier>`), and the open proposals (`fleetc proposal`). List every match under
+**Duplicates**; the cog's own proposal isn't one.
 
 **Precedent first.** The standing rulings, then the convoy's past cases, are its precedent. A
 ruling or a REFUTE's way out that answers this escalation is a REFUTE: cite it (`case #N`), and the cog's way out is to apply
 it. Never refute against a ruling: it outranks your reading. An open CONFIRM on the same question
-(another cog's) makes this a CONFIRM that names it, so the operator rules once for both.
+(another cog's) makes this a CONFIRM that names it, so it's ruled once for both.
 
 **Read the transcript back to the cause.** The escalation is the cog's conclusion; the
 transcript is how it got there. Read past the tail until you reach what it tried and why that

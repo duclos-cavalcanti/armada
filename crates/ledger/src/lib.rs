@@ -342,6 +342,47 @@ const MIGRATIONS: &[&str] = &[
     UPDATE ship_snapshots SET approved_at = synced_at WHERE approvals_current > 0 AND approvals_current >= approvals_required;",
     // v16: a ship's trial rounds (red pipelines its worker was woken on), so the worker escalates at the cap.
     "ALTER TABLE ships ADD COLUMN trials INTEGER NOT NULL DEFAULT 0 CHECK (trials >= 0);",
+    "CREATE TABLE sessions_v17 (
+        id                 INTEGER PRIMARY KEY,
+        kind               TEXT NOT NULL CHECK (kind IN ('worker','sailor','hand','captain','lookout','admiral','boatswain')),
+        ticket             TEXT REFERENCES tickets(key),
+        convoy             TEXT,
+        worktree_path      TEXT NOT NULL,
+        tmux_session       TEXT NOT NULL,
+        harness_session_id TEXT,
+        created_at         TEXT NOT NULL,
+        ended_at           TEXT,
+        anchored_at        TEXT,
+        ship               INTEGER REFERENCES ships(id),
+        CHECK (ticket IS NOT NULL OR kind NOT IN ('worker','sailor','admiral','boatswain')),
+        CHECK (kind <> 'captain' OR convoy IS NOT NULL)
+    );
+    INSERT INTO sessions_v17 (id, kind, ticket, convoy, worktree_path, tmux_session, harness_session_id, created_at, ended_at, anchored_at, ship)
+        SELECT id, kind, ticket, convoy, worktree_path, tmux_session, harness_session_id, created_at, ended_at, anchored_at, ship FROM sessions;
+    DROP TABLE sessions;
+    ALTER TABLE sessions_v17 RENAME TO sessions;
+    CREATE TABLE cases_v17 (
+        id              INTEGER PRIMARY KEY,
+        ticket          TEXT NOT NULL REFERENCES tickets(key),
+        convoy          TEXT,
+        session_id      INTEGER REFERENCES sessions(id),
+        question        TEXT NOT NULL,
+        raised_at       TEXT NOT NULL,
+        reports         INTEGER NOT NULL DEFAULT 1,
+        ruling_question TEXT,
+        ruling          TEXT CHECK (ruling IS NULL OR length(trim(ruling)) > 0),
+        ruled_at        TEXT,
+        ruled_by        TEXT NOT NULL DEFAULT 'operator' CHECK (ruled_by IN ('operator', 'admiral', 'captain')),
+        settled_at      TEXT,
+        recommendation  TEXT CHECK (recommendation IS NULL OR length(trim(recommendation)) > 0),
+        recommended_at  TEXT CHECK ((recommended_at IS NULL) = (recommendation IS NULL)),
+        CHECK ((ruling IS NULL) = (ruled_at IS NULL) AND (ruling IS NULL) = (ruling_question IS NULL)),
+        CHECK (session_id IS NOT NULL OR ruling IS NOT NULL)
+    );
+    INSERT INTO cases_v17 (id, ticket, convoy, session_id, question, raised_at, reports, ruling_question, ruling, ruled_at, ruled_by, settled_at)
+        SELECT id, ticket, convoy, session_id, question, raised_at, reports, ruling_question, ruling, ruled_at, ruled_by, settled_at FROM cases;
+    DROP TABLE cases;
+    ALTER TABLE cases_v17 RENAME TO cases;",
 ];
 
 /// The ledger's schema version (SQLite `user_version`): one past its last migration.
@@ -2153,6 +2194,13 @@ fn row_to_case(r: &rusqlite::Row) -> rusqlite::Result<Case> {
         raised_at: r.get("raised_at")?,
         reports: r.get("reports")?,
         ruling,
+        recommendation: match r.as_ref().column_index("recommendation") {
+            Ok(i) => r
+                .get::<_, Option<String>>(i)?
+                .map(|body| Ok::<_, rusqlite::Error>(Recommendation { body, recommended_at: r.get("recommended_at")? }))
+                .transpose()?,
+            Err(_) => None,
+        },
         settled_at: r.get("settled_at")?,
     })
 }
@@ -2200,6 +2248,29 @@ impl CaseRepo for Ledger {
             params![id.0, ruling.question, ruling.answer, ruling.ruled_at, ruling.by.as_str()],
         )?;
         ruled(&tx, id, ruling)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn recommend(&self, id: &CaseId, recommendation: &Recommendation) -> Result<()> {
+        let case = self.case(id)?.ok_or_else(|| anyhow::anyhow!("no case #{}", id.0))?;
+        anyhow::ensure!(case.ruling.is_none(), "case #{} is already ruled", id.0);
+        let confirmed = self.verdict(id)?.is_some_and(|v| v.verdict == Verdict::Confirm);
+        anyhow::ensure!(confirmed, "case #{} isn't confirmed: only a CONFIRM carries a recommendation", id.0);
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE cases SET recommendation = ?2, recommended_at = ?3 WHERE id = ?1",
+            params![id.0, recommendation.body, recommendation.recommended_at],
+        )?;
+        tx.execute(
+            "INSERT INTO events(created_at, kind, entity_kind, entity_ref, payload_json) VALUES (?1, ?2, ?3, ?4, '{}')",
+            params![
+                recommendation.recommended_at,
+                EventKind::EscalationRecommended.as_str(),
+                EntityKind::Escalation.as_str(),
+                id.0.to_string(),
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -2688,7 +2759,7 @@ mod repo_tests {
         let key = TicketKey("PROJ-1".into());
         let pending = |db: &Ledger| db.pending_case(&key).unwrap().map(|c| c.id);
         assert_eq!(pending(&db), Some(case.id.clone()), "awaiting its answer");
-        let ruling = Ruling { question: "Which auth does an admin route take?".into(), answer: "Rev 4's".into(), ruled_at: "t5".into(), by: Ruler::Admiral };
+        let ruling = Ruling { question: "Which auth does an admin route take?".into(), answer: "Rev 4's".into(), ruled_at: "t5".into(), by: Ruler::Captain };
         assert!(db.rule(&case.id, &ruling).is_err(), "not inspected yet");
         verdict_on(&db, &case, Verdict::Refute);
         assert_eq!(pending(&db), None, "a REFUTE answers it");
@@ -2704,11 +2775,76 @@ mod repo_tests {
 
         let alone = db.rule_alone(&TicketKey("PROJ-1".into()), &Ruling { by: Ruler::Operator, ..ruling.clone() }).unwrap();
         let alone = db.case(&alone).unwrap().unwrap();
-        assert_eq!((ruled.ruling.unwrap().by, alone.ruling.unwrap().by), (Ruler::Admiral, Ruler::Operator), "who ruled is kept");
+        assert_eq!((ruled.ruling.unwrap().by, alone.ruling.unwrap().by), (Ruler::Captain, Ruler::Operator), "who ruled is kept");
         assert_eq!((alone.session, alone.settled_at.as_deref(), alone.question.as_str()), (None, Some("t5"), ruling.question.as_str()));
         assert!(db.rule_alone(&TicketKey("PROJ-404".into()), &ruling).is_err(), "not on the board");
         assert_eq!(pending(&db), None, "a ruling alone awaits nothing");
         assert_eq!(db.events_of(EventKind::EscalationRuled).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_confirmed_case_carries_its_captains_latest_recommendation_until_ruled() {
+        let db = db_with("PROJ-1");
+        let id = db.start(&worker_on("PROJ-1")).unwrap().unwrap();
+        escalate(&db, &id, "which auth?", "t1");
+        let case = db.open_case(&id).unwrap().unwrap();
+        let said = |body: &str, at: &str| Recommendation { body: body.into(), recommended_at: at.into() };
+        assert!(db.recommend(&case.id, &said("Narrow AC3.", "t2")).is_err(), "not inspected yet");
+        verdict_on(&db, &case, Verdict::Refute);
+        assert!(db.recommend(&case.id, &said("Narrow AC3.", "t2")).is_err(), "a REFUTE is its own way out");
+        verdict_on(&db, &case, Verdict::Confirm);
+        db.recommend(&case.id, &said("Narrow AC3.", "t2")).unwrap();
+        db.recommend(&case.id, &said("Move AC3 to a follow-up.", "t3")).unwrap();
+        assert_eq!(db.case(&case.id).unwrap().unwrap().recommendation, Some(said("Move AC3 to a follow-up.", "t3")), "the latest stands");
+        assert!(db.recommend(&case.id, &said(" ", "t4")).is_err(), "never blank");
+        let ruling = Ruling { question: "q".into(), answer: "a".into(), ruled_at: "t5".into(), by: Ruler::Operator };
+        db.rule(&case.id, &ruling).unwrap();
+        assert!(db.recommend(&case.id, &said("Late.", "t6")).is_err(), "ruled: nothing left to recommend");
+        assert_eq!(db.events_of(EventKind::EscalationRecommended).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_boatswain_sits_on_a_ticket() {
+        let db = db_with("PROJ-1");
+        let boatswain = Session { kind: CrewKind::Boatswain, tmux_session: "boatswain-PROJ-1".into(), ..worker_on("PROJ-1") };
+        assert!(db.start(&boatswain).unwrap().is_some());
+        assert!(db.start(&Session { ticket: None, tmux_session: "boatswain-x".into(), ..boatswain }).is_err(), "never ticketless");
+    }
+
+    #[test]
+    fn a_v16_ledger_rebuilds_sessions_and_cases_for_the_boatswain_and_the_captain_and_keeps_its_rows() {
+        let dir = std::env::temp_dir().join(format!("ledger-migrate-v17-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ledger.db").to_string_lossy().into_owned();
+        let db = Ledger::open(&path).unwrap();
+        TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
+        let worker = db.start(&worker_on("PROJ-1")).unwrap().expect("a session");
+        escalate(&db, &worker, "which auth?", "t1");
+        let case = db.open_case(&worker).unwrap().unwrap();
+        verdict_on(&db, &case, Verdict::Confirm);
+        let ruling = Ruling { question: "q".into(), answer: "a".into(), ruled_at: "t2".into(), by: Ruler::Admiral };
+        db.rule(&case.id, &ruling).unwrap();
+        drop(db);
+        let v16 = MIGRATIONS[15]
+            .replace(",'boatswain'", "")
+            .replace(", 'captain'", "")
+            .lines()
+            .filter(|l| !l.contains("recommend"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {v16} PRAGMA user_version = 16;")).unwrap();
+        drop(conn);
+
+        let db = Ledger::open(&path).unwrap();
+        assert_eq!(schema_version(&path).unwrap(), SCHEMA_VERSION, "stamped current");
+        assert_eq!(db.case(&case.id).unwrap().unwrap().ruling, Some(ruling.clone()), "rows kept");
+        let boatswain = Session { kind: CrewKind::Boatswain, tmux_session: "boatswain-PROJ-1".into(), ..worker_on("PROJ-1") };
+        assert!(db.start(&boatswain).unwrap().is_some(), "a boatswain is a kind now");
+        let alone = Ruling { by: Ruler::Captain, ruled_at: "t3".into(), ..ruling.clone() };
+        assert!(db.rule_alone(&TicketKey("PROJ-1".into()), &alone).is_ok(), "a captain rules now");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -59,9 +59,10 @@ pub enum Command {
     Sink { target: ControlTarget, reply: Reply },
     Send { target: ControlTarget, message: String, reply: Reply }, // push an operator message to the cog's pane
     AnchorTicket { ticket: TicketKey, anchor: bool, reason: Option<String>, not_ready: bool, reply: Reply }, // hold everything on it, or release it
-    Rework { ticket: TicketKey, hand: bool, reply: Reply }, // send it back down the line to a builder
+    Rework { ticket: TicketKey, hand: bool, captain: Option<ConvoyKey>, reply: Reply }, // send it back down the line to a builder
     Inspect { ticket: TicketKey, verdict: Verdict, body: String, reply: Reply }, // a verdict on its cog's escalation
-    Rule { ticket: TicketKey, question: String, answer: String, by: Ruler, reply: UrlReply }, // a ruling → what it did
+    Rule { ticket: TicketKey, question: String, answer: String, by: Ruler, captain: Option<ConvoyKey>, reply: UrlReply }, // a ruling → what it did
+    Recommend { ticket: TicketKey, body: String, captain: ConvoyKey, reply: UrlReply },
     Remember { memory: domain::Memory, reply: UrlReply }, // set entries of the project's memory → what it holds
     Forget { id: String, reply: UrlReply },               // drop one → what it holds
     Launch { launch: Launch, reply: UrlReply }, // an action: open a ticket's MR (forge)
@@ -71,8 +72,8 @@ pub enum Command {
     EditTicket { ticket: TicketKey, description: String, amend: Option<Amend>, reply: Reply }, // an action: replace its description (tracker)
     SetEpic { ticket: TicketKey, epic: ConvoyKey, reply: Reply }, // an action: move it under an epic (tracker, + ledger)
     Propose { from: Option<TicketKey>, proposed: Proposed, reply: UrlReply }, // hold a cog's proposal → its id
-    AcceptProposal { id: ProposalId, convoy: Option<ConvoyKey>, reply: UrlReply }, // an action: accept it → its key (a new one is filed)
-    DropProposal { id: ProposalId, reply: UrlReply },
+    AcceptProposal { id: ProposalId, convoy: Option<ConvoyKey>, captain: Option<ConvoyKey>, reply: UrlReply }, // an action: accept it → its key (a new one is filed)
+    DropProposal { id: ProposalId, captain: Option<ConvoyKey>, reply: UrlReply },
     AddToConvoy { convoy: ConvoyKey, ticket: TicketKey, hand: bool, reply: UrlReply }, // → what it says (and what it left)
     RemoveFromConvoy { convoy: ConvoyKey, ticket: TicketKey, reply: UrlReply },
     Decommission { ticket: TicketKey, reason: String, reply: UrlReply }, // an action: close MR, cancel, reap → what it did
@@ -161,7 +162,7 @@ pub fn run(
                 dry_run,
                 healthy: health.as_ref().is_none_or(|c| crate::health::problems(c).is_empty()),
                 captain_sleep_secs: settings::captain_sleep_secs(&cfg, &ledger),
-                admirals: settings::admirals(&cfg, &ledger),
+                boatswains: settings::boatswains(&cfg, &ledger),
                 lookouts: settings::lookouts(&cfg, &ledger),
                 self_lookouts: settings::self_lookouts(&cfg, &ledger),
                 workers: settings::workers(&cfg, &ledger),
@@ -318,23 +319,31 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
             let res = ensure_ticket(ledger, tracker, &ticket)
                 .and_then(|()| anchor_ticket(ledger, forge, host, &ticket, anchor, reason.as_deref()))
                 .and_then(|()| match not_ready {
-                    // A captain's Ready check failed it: the event an admiral is convened on.
+                    // A captain's Ready check failed it: the event a boatswain is convened on.
                     true => ledger.append(&now_rfc3339(), EventKind::TicketNotReady, EntityKind::Ticket, &ticket.0, &serde_json::json!({ "reason": reason })).map(drop),
                     false => Ok(()),
                 })
                 .map_err(|e| format!("{e:#}"));
             let _ = reply.send(res);
         }
-        Command::Rework { ticket, hand, reply } => {
-            let res = rework(ledger, tracker, forge, host, &ticket, hand).map_err(|e| format!("{e:#}"));
+        Command::Rework { ticket, hand, captain, reply } => {
+            let res = delegated_on(ledger, captain.as_ref(), &ticket)
+                .and_then(|()| rework(ledger, tracker, forge, host, &ticket, hand))
+                .map_err(|e| format!("{e:#}"));
             let _ = reply.send(res);
         }
         Command::Inspect { ticket, verdict, body, reply } => {
             let res = inspect(ledger, &ticket, verdict, body).map_err(|e| format!("{e:#}"));
             let _ = reply.send(res);
         }
-        Command::Rule { ticket, question, answer, by, reply } => {
-            let res = rule(ledger, host, ticket, question, answer, by).map_err(|e| format!("{e:#}"));
+        Command::Rule { ticket, question, answer, by, captain, reply } => {
+            let res = delegated_on(ledger, captain.as_ref(), &ticket)
+                .and_then(|()| rule(ledger, host, ticket, question, answer, by))
+                .map_err(|e| format!("{e:#}"));
+            let _ = reply.send(res);
+        }
+        Command::Recommend { ticket, body, captain, reply } => {
+            let res = recommend(ledger, &captain, &ticket, body).map_err(|e| format!("{e:#}"));
             let _ = reply.send(res);
         }
         Command::Remember { memory, reply } => {
@@ -358,7 +367,10 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
         }
         Command::LinkTicket { ticket, other, link, on, captain, reply } => {
             let res = match &captain {
-                Some(c) => in_convoy(ledger, c, &ticket).and_then(|()| in_convoy(ledger, c, &other)),
+                Some(c) => in_convoy(ledger, c, &ticket).and_then(|()| match link {
+                    domain::TicketLink::BlockedBy if on && standing_holds(ledger, &other)? => delegated(ledger, c),
+                    _ => in_convoy(ledger, c, &other),
+                }),
                 None => Ok(()),
             };
             let res = res.and_then(|()| link_ticket(ledger, tracker, &ticket, &other, link, on));
@@ -379,8 +391,12 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
                 .map(|(id, key)| format!("proposal {}: {} — held for the operator (fleetc proposal {})", id.0, key.0, id.0));
             let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
-        Command::AcceptProposal { id, convoy, reply } => {
-            let _ = reply.send(accept_proposal(ledger, tracker, &id, convoy).map(|k| k.0).map_err(|e| format!("{e:#}")));
+        Command::AcceptProposal { id, convoy, captain, reply } => {
+            let res = settles(ledger, captain.as_ref(), &id, convoy.as_ref())
+                .and_then(|()| accept_proposal(ledger, tracker, &id, convoy))
+                .map(|k| k.0)
+                .map_err(|e| format!("{e:#}"));
+            let _ = reply.send(res);
         }
         Command::AddToConvoy { convoy, ticket, hand, reply } => {
             let res = add_to_convoy(ledger, tracker, &convoy, &ticket).and_then(|said| {
@@ -401,8 +417,9 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
             let res = recall(ledger, forge, tracker, host, &cfg.project.path, &ticket, &reason, weigh);
             let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
-        Command::DropProposal { id, reply } => {
-            let _ = reply.send(drop_proposal(ledger, tracker, &id).map_err(|e| format!("{e:#}")));
+        Command::DropProposal { id, captain, reply } => {
+            let res = settles(ledger, captain.as_ref(), &id, None).and_then(|()| drop_proposal(ledger, tracker, &id));
+            let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
         Command::SetSetting { key, value, reply } => {
             // Shape check (known lever + parseable type) here, authoritative, before the write.
@@ -799,6 +816,43 @@ pub struct Amend {
     pub case: Option<CaseId>,
 }
 
+pub(crate) fn delegated(ledger: &Ledger, convoy: &ConvoyKey) -> Result<()> {
+    let on = ConvoyRepo::active(ledger)?.iter().any(|c| &c.key == convoy && c.delegation);
+    anyhow::ensure!(on, "convoy {} isn't delegated: that call is the operator's", convoy.0);
+    Ok(())
+}
+
+fn delegated_on(ledger: &Ledger, captain: Option<&ConvoyKey>, ticket: &TicketKey) -> Result<()> {
+    match captain {
+        Some(c) => delegated(ledger, c).and_then(|()| in_convoy(ledger, c, ticket)),
+        None => Ok(()),
+    }
+}
+
+fn standing_holds(ledger: &Ledger, ticket: &TicketKey) -> Result<bool> {
+    let theirs = TicketRepo::get(ledger, ticket)?.and_then(|t| t.convoy);
+    Ok(ConvoyRepo::active(ledger)?.iter().any(|c| c.standing && Some(&c.key) == theirs.as_ref()))
+}
+
+fn settles(ledger: &Ledger, captain: Option<&ConvoyKey>, id: &ProposalId, into: Option<&ConvoyKey>) -> Result<()> {
+    let Some(c) = captain else { return Ok(()) };
+    delegated(ledger, c)?;
+    let p = open_proposal(ledger, id)?;
+    let from = p.from_ticket.as_ref().ok_or_else(|| anyhow!("proposal {} came from no ticket: the operator settles it", id.0))?;
+    in_convoy(ledger, c, from)?;
+    let Some(target) = into.or(p.proposed.convoy()) else { return Ok(()) };
+    let standing = ConvoyRepo::active(ledger)?.iter().any(|s| s.standing && &s.key == target);
+    anyhow::ensure!(target == c || standing, "a captain accepts into its own convoy {} or a standing one, not {}", c.0, target.0);
+    Ok(())
+}
+
+fn recommend(ledger: &Ledger, captain: &ConvoyKey, ticket: &TicketKey, body: String) -> Result<String> {
+    in_convoy(ledger, captain, ticket)?;
+    let case = ledger.pending_case(ticket)?.ok_or_else(|| anyhow!("{} has no escalation awaiting its answer", ticket.0))?;
+    ledger.recommend(&case.id, &domain::Recommendation { body: body.trim().into(), recommended_at: now_rfc3339() })?;
+    Ok(format!("case #{}: recommended, for the operator to rule (fleetc escalations --case {})", case.id.0, case.id.0))
+}
+
 /// A captain changes only its own convoy's tickets: `ticket` must be in `convoy`.
 pub(crate) fn in_convoy(ledger: &Ledger, convoy: &ConvoyKey, ticket: &TicketKey) -> Result<()> {
     let theirs = TicketRepo::get(ledger, ticket)?.and_then(|t| t.convoy);
@@ -1036,9 +1090,9 @@ fn anchor_ticket<H: SessionHost>(
     reason: Option<&str>,
 ) -> Result<()> {
     TicketRepo::set_held(ledger, ticket, anchor, reason, &now_rfc3339())?;
-    // The ticket's working cogs — not its admiral, the operator's own seat.
+    // The ticket's working cogs — not its boatswain, which grooms it while it's held.
     let working = || -> Result<Vec<Session>> {
-        Ok(live_cogs_on(ledger, ticket)?.into_iter().filter(|s| s.kind != CrewKind::Admiral).collect())
+        Ok(live_cogs_on(ledger, ticket)?.into_iter().filter(|s| s.kind != CrewKind::Boatswain).collect())
     };
     if anchor {
         tracing::warn!("anchor {}: {}", ticket.0, reason.unwrap_or("(no reason given)"));
@@ -1093,12 +1147,15 @@ pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: boo
         let waiting_on = waiting_on(ledger, &t.blocked_by)?;
         let held = if t.held { Some(ledger.held_reason(&t.key)?.unwrap_or_default()) } else { None };
         let hand = TicketRepo::is_hand(ledger, &t.key)?;
-        let inspect = match crate::reconcile::escalation(ledger, &t.key)? {
+        let (inspect, confirmed) = match crate::reconcile::escalation(ledger, &t.key)? {
             Some((s, _)) => match ledger.open_case(&s.id)? {
-                Some(case) => ledger.verdict(&case.id)?.is_none(),
-                None => true,
+                Some(case) => match ledger.verdict(&case.id)? {
+                    None => (true, false),
+                    Some(v) => (false, v.verdict == Verdict::Confirm && case.ruling.is_none() && case.recommendation.is_none()),
+                },
+                None => (true, false),
             },
-            None => false,
+            None => (false, false),
         };
         let ally = crate::reconcile::ally(ledger, &t, &armada)?;
         tickets.push(ConvoyTicketView {
@@ -1115,10 +1172,11 @@ pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: boo
             held,
             hand,
             inspect,
+            confirmed,
         });
     }
-    let standing = ConvoyRepo::active(ledger)?.iter().any(|c| &c.key == convoy && c.standing);
-    Ok(ConvoyView { convoy: convoy.clone(), plan: ConvoyRepo::plan(ledger, convoy)?, goal, standing, tickets })
+    let (standing, delegation) = ConvoyRepo::active(ledger)?.iter().find(|c| &c.key == convoy).map_or((false, false), |c| (c.standing, c.delegation));
+    Ok(ConvoyView { convoy: convoy.clone(), plan: ConvoyRepo::plan(ledger, convoy)?, goal, standing, delegation, tickets })
 }
 
 /// Compose a cog's work-packet from the ledger: its dispatch order, its open ship + the ship's
@@ -1155,7 +1213,7 @@ pub enum Verb {
 }
 
 /// The resolved target of a control verb (anchor/weigh/sink). The uniform `--cog <kind>` addressing
-/// (§A): worker/sailor/hand/admiral are addressed by `ticket` (+ kind), a captain by its `convoy`, a
+/// (§A): worker/sailor/hand/boatswain are addressed by `ticket` (+ kind), a captain by its `convoy`, a
 /// lookout by its MR's `iid` (none: every lookout). Parsed + validated from the wire `CogTarget`.
 pub enum ControlTarget {
     Cog { cog: CrewKind, ticket: TicketKey }, // the homogeneous ticketed surface
@@ -1172,7 +1230,8 @@ impl ControlTarget {
             return Err(format!("--iid targets a lookout, not a {}", cog.as_str()));
         }
         match cog {
-            CrewKind::Worker | CrewKind::Sailor | CrewKind::Hand | CrewKind::Admiral => {
+            CrewKind::Admiral => Err("an admiral is the operator's, in its own window: fleetd doesn't seat it".into()),
+            CrewKind::Worker | CrewKind::Sailor | CrewKind::Hand | CrewKind::Boatswain => {
                 let ticket = t.ticket.ok_or_else(|| format!("--cog {} needs --ticket", cog.as_str()))?;
                 let ticket = TicketKey::parse(&ticket).map_err(|e| e.to_string())?;
                 Ok(ControlTarget::Cog { cog, ticket })
@@ -1556,7 +1615,7 @@ mod tests {
         dry_run: false,
         healthy: true,
         captain_sleep_secs: 0,
-        admirals: 0,
+        boatswains: 0,
         lookouts: 1,
         self_lookouts: -1,
         workers: -1,
@@ -1915,6 +1974,56 @@ mod tests {
         assert_eq!(db.events_of(EventKind::TicketAmended).unwrap().len(), 1);
         assert!(amend_ticket(&db, &tracker, &three, "x", &amend).is_err(), "outside its convoy: refused");
         assert_eq!(tracker.comments.borrow().len(), 1, "…before anything is written");
+    }
+
+    #[test]
+    fn a_delegated_captain_rules_settles_and_recommends_only_within_its_convoy() {
+        let db = Ledger::in_memory().unwrap();
+        let (c9, tender) = (ConvoyKey("PROJ-9".into()), ConvoyKey("PROJ-50".into()));
+        db.open(&c9, None, false, "t1").unwrap();
+        db.open(&tender, None, true, "t1").unwrap();
+        let in_ = |key: &str, convoy: &ConvoyKey| TrackerTicket { convoy: Some(convoy.clone()), ..tt(key, TicketStatus::InProgress) };
+        let tracker = FakeTracker::new(vec![in_("PROJ-1", &c9), tt("PROJ-3", TicketStatus::InProgress), in_("PROJ-5", &tender)]);
+        sync::sync_board(&db, &tracker, "now").unwrap();
+        let (one, three, five) = (TicketKey("PROJ-1".into()), TicketKey("PROJ-3".into()), TicketKey("PROJ-5".into()));
+
+        assert!(delegated_on(&db, Some(&c9), &one).is_err(), "not delegated: the operator's call");
+        assert!(delegated_on(&db, None, &three).is_ok(), "the operator's, anywhere");
+        db.set_delegation(&c9, true, "t2").unwrap();
+        assert!(delegated_on(&db, Some(&c9), &one).is_ok());
+        assert!(delegated_on(&db, Some(&c9), &three).is_err(), "outside its convoy");
+        assert!(standing_holds(&db, &five).unwrap() && !standing_holds(&db, &three).unwrap());
+
+        let draft = TicketDraft { title: "Fix CI".into(), kind: "bug".into(), description: "…".into(), convoy: None, blocked_by: vec![], labels: vec![], components: vec![], points: None, priority: None, fix_versions: vec![] };
+        let ours = propose(&db, &tracker, Some(one.clone()), Proposed::New(draft.clone())).unwrap().0;
+        assert!(settles(&db, Some(&c9), &ours, None).is_ok(), "into its own convoy");
+        assert!(settles(&db, Some(&c9), &ours, Some(&tender)).is_ok(), "into a standing one");
+        assert!(settles(&db, Some(&c9), &ours, Some(&ConvoyKey("PROJ-77".into()))).is_err(), "never another convoy");
+        let theirs = propose(&db, &tracker, Some(three.clone()), Proposed::New(draft)).unwrap().0;
+        assert!(settles(&db, Some(&c9), &theirs, None).is_err(), "another convoy's cog's");
+
+        let worker = Session {
+            id: SessionId(0),
+            kind: CrewKind::Worker,
+            ticket: Some(one.clone()),
+            convoy: None,
+            worktree_path: "/wt".into(),
+            tmux_session: "worker-PROJ-1".into(),
+            harness_session_id: None,
+            created_at: "t".into(),
+            ended_at: None,
+            anchored_at: None,
+            ship: None,
+        };
+        let w = SessionRepo::start(&db, &worker).unwrap().unwrap();
+        let state = CogState::Worker(WorkerState::Escalated);
+        ReportRepo::record(&db, &Report { session: w.clone(), state, last_action: Some("which auth?".into()), reported_at: "t3".into() }).unwrap();
+        let case = db.open_case(&w).unwrap().unwrap();
+        let verdict = Inspection { session: w, case: Some(case.id.clone()), reported_at: "t3".into(), verdict: Verdict::Confirm, body: "CONFIRM".into(), inspected_at: "t4".into() };
+        InspectionRepo::inspect(&db, &verdict).unwrap();
+        assert!(recommend(&db, &c9, &three, "x".into()).is_err(), "outside its convoy");
+        assert!(recommend(&db, &c9, &one, "Narrow AC3.".into()).unwrap().contains(&format!("case #{}", case.id.0)));
+        assert_eq!(db.case(&case.id).unwrap().unwrap().recommendation.map(|r| r.body).as_deref(), Some("Narrow AC3."));
     }
 
     #[test]
@@ -2745,8 +2854,8 @@ mod tests {
             ship: None,
         };
         sailor.id = SessionRepo::start(&db, &sailor).unwrap().expect("session start");
-        let admiral = Session { kind: CrewKind::Admiral, tmux_session: "admiral-PROJ-1".into(), ..sailor.clone() };
-        let admiral = SessionRepo::start(&db, &admiral).unwrap().expect("session start");
+        let boatswain = Session { kind: CrewKind::Boatswain, tmux_session: "boatswain-PROJ-1".into(), ..sailor.clone() };
+        let boatswain = SessionRepo::start(&db, &boatswain).unwrap().expect("session start");
         let (host, anchored) = (FakeHost::new(), |db: &Ledger| SessionRepo::get(db, &sailor.id).unwrap().unwrap().anchored_at.is_some());
 
         anchor_ticket(&db, &forge, &host, &key, true, Some("late dependency")).unwrap();
@@ -2754,7 +2863,7 @@ mod tests {
         assert_eq!(db.get_by_iid(7).unwrap().unwrap().swept, None, "swept cleared → re-sweep on weigh");
         assert!(TicketRepo::get(&db, &key).unwrap().unwrap().held);
         assert!(anchored(&db), "its sailor is anchored");
-        assert!(SessionRepo::get(&db, &admiral).unwrap().unwrap().anchored_at.is_none(), "its admiral is the operator's seat");
+        assert!(SessionRepo::get(&db, &boatswain).unwrap().unwrap().anchored_at.is_none(), "its boatswain grooms on");
 
         anchor_ticket(&db, &forge, &host, &key, false, None).unwrap();
         assert_eq!(forge.disarmed.borrow().len(), 1, "weigh doesn't disarm");
@@ -3067,10 +3176,10 @@ mod tests {
         ReportRepo::record(&db, &Report { session: id, state, last_action: question, reported_at: now_rfc3339() }).unwrap();
         inspect(&db, &key, Verdict::Confirm, reconcile::CAP_VERDICT.into()).unwrap();
 
-        rule(&db, &host, key.clone(), "How does it go on?".into(), "Split the docs out.".into(), Ruler::Admiral).unwrap();
+        rule(&db, &host, key.clone(), "How does it go on?".into(), "Split the docs out.".into(), Ruler::Captain).unwrap();
         assert!(!TicketRepo::get(&db, &key).unwrap().unwrap().held, "weighed: its cog goes on");
         let ruled = db.cases(None, &key).unwrap().remove(0).ruling.unwrap();
-        assert_eq!(ruled.by, Ruler::Admiral, "a delegated admiral's ruling is its own");
+        assert_eq!(ruled.by, Ruler::Captain, "a delegated captain's ruling is its own");
         assert_eq!(db.rulings_since_weigh(&key).unwrap(), 0, "the count restarts");
         assert!(host.said.borrow()[0].contains("Split the docs out."), "{}", host.said.borrow()[0]);
     }
