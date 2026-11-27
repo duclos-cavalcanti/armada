@@ -257,8 +257,9 @@ impl Fleet {
             if building.contains(ticket) || due.contains(ticket) {
                 continue; // its builder is at work or due: it shows in phase 1 or 2
             }
-            if sailor.is_none() && !ordered.contains(ticket) {
-                continue; // a ticketed MR the fleet never took on (a teammate's): Ships tab only
+            let live = sailor.as_ref().is_some_and(|s| s.session.ended_at.is_none());
+            if !live && !ordered.contains(ticket) {
+                continue; // a ticketed MR the fleet doesn't hold (a teammate's, or one it ceded): Ships tab only
             }
             let mut blocked_on: Vec<String> = ships
                 .iter()
@@ -270,7 +271,6 @@ impl Fleet {
                     blocked_on.push(b);
                 }
             }
-            let live = sailor.as_ref().is_some_and(|s| s.session.ended_at.is_none());
             landing.push(LandingRow { ship: ship.clone(), snapshot, sailor, live, blocked_on });
         }
         let sailing: HashSet<&TicketKey> = ships.iter().filter_map(|s| s.ticket.as_ref()).collect();
