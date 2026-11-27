@@ -184,7 +184,7 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
         // Ticketless cogs (captains, standing singletons) aren't part of the per-ticket
         // handoff/reap plan — skip them here.
         let Some(tkey) = &cog.session.ticket else { continue };
-        if cog.session.kind == CrewKind::Boatswain {
+        if matches!(cog.session.kind, CrewKind::Boatswain | CrewKind::Admiral) {
             continue;
         }
         let status = TicketRepo::get(ledger, tkey)?.and_then(|t| t.status);
@@ -382,6 +382,11 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
         actions.extend(due_ours.into_iter().take(room(self_lookouts, seated_ours)).map(|(_, iid)| Action::LaunchLookout { iid }));
     }
 
+    for cog in cogs.iter().filter(|c| c.session.kind == CrewKind::Admiral && c.liveness == Liveness::Dead) {
+        if let Some(tkey) = &cog.session.ticket {
+            actions.push(Action::StandDown { ticket: tkey.0.clone(), kind: CrewKind::Admiral.as_str().into() });
+        }
+    }
     let mut seated = 0;
     for cog in cogs {
         if cog.session.kind != CrewKind::Boatswain || cog.session.ended_at.is_some() {
@@ -4504,6 +4509,23 @@ mod tests {
         assert_eq!(
             plan(&db, &[b], true, &Levers { boatswains: 3, ..LIVE }).unwrap(),
             [Action::StandDown { ticket: "PROJ-1".into(), kind: "boatswain".into() }]
+        );
+    }
+
+    #[test]
+    fn an_admiral_left_from_before_is_never_healed_only_stood_down_once_dead() {
+        let db = db();
+        let w = judged(&db, "PROJ-1", Verdict::Confirm, "2026-01-01T00:01:00Z");
+        let session = Session { kind: CrewKind::Admiral, tmux_session: "admiral-PROJ-1".into(), ..w.session.clone() };
+        let id = SessionRepo::start(&db, &Session { id: SessionId(0), ..session }).unwrap().unwrap();
+        let state = CogState::Admiral(domain::AdmiralState::Escalated);
+        ReportRepo::record(&db, &Report { session: id.clone(), state, last_action: None, reported_at: "2026-01-01T00:02:00Z".into() }).unwrap();
+        let admiral = |liveness| Cog { session: SessionRepo::get(&db, &id).unwrap().unwrap(), liveness };
+        assert!(plan(&db, &[w.clone(), admiral(Liveness::Active)], true, &LIVE).unwrap().is_empty(), "the operator's while it lives");
+        assert_eq!(
+            plan(&db, &[w, admiral(Liveness::Dead)], true, &LIVE).unwrap(),
+            [Action::StandDown { ticket: "PROJ-1".into(), kind: "admiral".into() }],
+            "dead: stood down, never healed"
         );
     }
 
