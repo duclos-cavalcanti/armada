@@ -59,6 +59,7 @@ pub enum Action {
     LaunchCaptain { convoy: String },          // active convoy with a pass of work + no live captain → launch
     StandDownCaptain { convoy: String },       // captain finished its pass / convoy gone → end its session
     LaunchSailor { ticket: String },           // open ship changed since last sweep → launch a sailor
+    Cede { ticket: String },
     Capped { ticket: String, rulings: u64 },   // a sailor due, but the ticket needed max_rulings rulings → anchor + escalate it
     LaunchLookout { iid: i64 },                // an ally's ship changed, or a worker asked review of ours → launch a lookout on it
     StandDownLookout { session: i64 },         // a lookout finished its review (or its ship sank) → end its session
@@ -143,7 +144,8 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
             // And capped: a ticket that needed `max_rulings` of the operator's rulings since it was
             // last weighed gets no sweep. It's anchored and escalated to the operator instead, its
             // sailor standing by for the ruling (see `capped`).
-            let auto = OrderRepo::get(ledger, tkey)?.is_some_and(|o| o.auto_impl && o.worktree_path.is_some());
+            let auto = OrderRepo::get(ledger, tkey)?.is_some_and(|o| o.auto_impl && o.worktree_path.is_some())
+                && TicketRepo::peer(ledger, tkey)?.is_none();
             let ticket = TicketRepo::get(ledger, tkey)?;
             let held = ticket.as_ref().is_some_and(|t| t.held);
             let todo = ticket.as_ref().is_some_and(|t| t.status == Some(TicketStatus::Todo));
@@ -176,6 +178,8 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
         let reap = Action::Reap { ticket: order.ticket.0.clone() };
         if terminal && !live && !actions.contains(&reap) {
             actions.push(reap);
+        } else if !terminal && TicketRepo::peer(ledger, &order.ticket)?.is_some() {
+            actions.push(Action::Cede { ticket: order.ticket.0.clone() });
         }
     }
 
@@ -915,6 +919,7 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
         Action::LaunchCaptain { convoy } => launch_captain(ledger, host, project, convoy, levers.assess_skill.as_deref(), &levers.provider_env("captain")),
         Action::StandDownCaptain { convoy } => stand_down_captain(ledger, host, convoy),
         Action::LaunchSailor { ticket } => launch_sailor(ledger, forge, host, ticket, None, &levers.provider_env("sailor")).map(drop),
+        Action::Cede { ticket } => clear(ledger, host, project, ticket, false),
         Action::Capped { ticket, rulings } => capped(ledger, forge, host, ticket, *rulings, &levers.provider_env("sailor")),
         Action::LaunchLookout { iid } => launch_lookout(ledger, forge, host, project, *iid, levers.review_skill.as_deref(), &levers.provider_env("lookout")),
         Action::StandDownLookout { session } => stand_down_lookout(ledger, host, project, &SessionId(*session)),
@@ -3139,6 +3144,23 @@ mod tests {
         assert_eq!(class(&db), Some(Classification::Ally), "assigned to a teammate");
         db.set_peers(std::slice::from_ref(&key), &[]).unwrap();
         assert_eq!(class(&db), Some(Classification::Hold), "reassigned to us");
+    }
+
+    #[test]
+    fn a_ticket_handed_to_a_teammate_is_ceded_never_sailed() {
+        let db = db();
+        let key = TicketKey("PROJ-1".into());
+        ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
+        order_wt(&db, "PROJ-1", true, Some("/wt/PROJ-1"));
+        ship(&db, 10, "PROJ-1", ShipState::Open);
+        assert_eq!(plan(&db, &[], true, &LIVE).unwrap(), vec![Action::LaunchSailor { ticket: "PROJ-1".into() }], "ours: sailed");
+        db.set_peers(std::slice::from_ref(&key), &[(key.clone(), "Alex".into())]).unwrap();
+        assert_eq!(plan(&db, &[], true, &LIVE).unwrap(), vec![Action::Cede { ticket: "PROJ-1".into() }], "theirs now: no sailor, our order ceded");
+        clear(&db, &FakeHost::new(), "/project", "PROJ-1", false).unwrap();
+        assert!(OrderRepo::get(&db, &key).unwrap().is_none(), "the order is gone");
+        assert_eq!(TicketRepo::get(&db, &key).unwrap().unwrap().status, Some(TicketStatus::InQa), "the ticket is left as it stands");
+        let after = plan(&db, &[], true, &LIVE).unwrap();
+        assert!(!after.iter().any(|a| matches!(a, Action::Cede { .. } | Action::LaunchSailor { .. })), "an ally's MR now: {after:?}");
     }
 
     #[test]
