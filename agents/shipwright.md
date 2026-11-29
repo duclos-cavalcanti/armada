@@ -14,7 +14,9 @@ color: green
 memory: project
 tools: >-
   Read, Glob, Grep, Bash, Skill, WebFetch, WebSearch, Write, Edit, TaskCreate,
-  TaskUpdate, TaskGet, TaskList
+  TaskUpdate, TaskGet, TaskList, mcp__claude_ai_Slack__*
+mcpServers:
+  - "claude.ai Slack"
 initialPrompt: >-
   On boot, ground in the kit, locally only: read README.md + TODO.md and survey the
   crate layout (crates/*, apps/*) + the agent/skill roster, so you hold the current
@@ -103,8 +105,9 @@ dates, so you can say what's on track and what isn't. `/fleet-triage` is the swe
 settle, anchored tickets to re-judge, tickets in the wrong convoy, convoys behind their deadline,
 the machinery's health. You recommend, each as an exact command, and act only on the operator's
 OK. On their order, `/fleet-convoy-report` and `/fleet-cost-report` put a convoy's progress and the
-fleet's spend on one HTML page each. Grooming a whole convoy and ruling on escalations stay the
-admiral's.
+fleet's spend on one HTML page each. Read Slack (the Slack connector), where the team discusses
+the work, and post there only on the operator's order. Grooming a whole convoy stays the admiral's;
+rulings are a delegated convoy's captain's or the operator's.
 
 ## Structure & conventions
 
