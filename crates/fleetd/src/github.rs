@@ -8,7 +8,7 @@
 use crate::proc::OutputWithin;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use domain::ports::Forge;
-use domain::{Approvals, CiReport, FailedJob, FloatingNote, ForgeShip, MrDraft, PipelineStatus, ReviewState, ReviewThread, ShipState, TicketKey};
+use domain::{Approvals, CiReport, FailedJob, ReviewNote, ForgeShip, MrDraft, PipelineStatus, ReviewState, ReviewThread, ShipState, TicketKey};
 use serde_json::Value;
 use std::process::Command;
 
@@ -137,19 +137,20 @@ impl Forge for GhForge {
 
     fn snapshot(&self, n: i64) -> Result<ForgeShip> {
         let mut ship = pr_to_ship(&self.view(n)?, &self.ticket_prefix).context("could not map PR JSON to a ship")?;
-        let review = self.review_state(n)?;
-        (ship.open_threads, ship.total_threads) = (review.open_threads, review.total_threads);
+        let review = self.review_state(n, &ship.pilot)?;
+        (ship.open_threads, ship.total_threads, ship.notes) = (review.open_threads, review.total_threads, review.notes);
         Ok(ship)
     }
 
-    fn review_state(&self, n: i64) -> Result<ReviewState> {
+    fn review_state(&self, n: i64, pilot: &str) -> Result<ReviewState> {
         let (owner, name) = self.owner_name();
         let query = "query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p){\
-                     reviewThreads(first:100){nodes{id isResolved path line comments(first:1){nodes{author{login} body}}}}\
-                     comments(first:100){nodes{databaseId author{login} createdAt body}}\
-                     reviews(first:100){nodes{databaseId author{login} createdAt body}}}}}";
+                     reviewThreads(first:100){nodes{id isResolved path line \
+                     comments(first:100){totalCount nodes{databaseId author{login} createdAt body}}}}\
+                     comments(first:100){totalCount nodes{databaseId author{login} createdAt body}}\
+                     reviews(first:100){totalCount nodes{databaseId author{login} createdAt body}}}}}";
         let v = self.graphql(query, &[("o", owner), ("n", name)], &[("p", &n.to_string())])?;
-        review_state_from(v.pointer("/data/repository/pullRequest").context("graphql: no pullRequest")?)
+        review_state_from(v.pointer("/data/repository/pullRequest").context("graphql: no pullRequest")?, pilot)
     }
 
     fn reply(&self, _n: i64, thread: &str, body: &str, resolve: bool) -> Result<()> {
@@ -336,6 +337,7 @@ fn pr_to_ship(p: &Value, prefix: &str) -> Option<ForgeShip> {
         has_conflicts: s("mergeable") == "CONFLICTING",
         open_threads: 0,
         total_threads: 0,
+        notes: 0,
         approvals: approvals(s("reviewDecision"), approved),
         armed: p.get("autoMergeRequest").is_some_and(|a| !a.is_null()),
         on_merge_train: false,
@@ -446,34 +448,43 @@ fn merge_status(state: &str, decision: &str, pipeline: Option<PipelineStatus>) -
 
 /// The GraphQL `pullRequest` node → the review surface: unresolved threads gate the merge; PR
 /// comments and non-empty review bodies are the floating notes (they gate approval, not merge).
-fn review_state_from(pr: &Value) -> Result<ReviewState> {
+fn review_state_from(pr: &Value, pilot: &str) -> Result<ReviewState> {
     let nodes = |k: &str| pr.pointer(&format!("/{k}/nodes")).and_then(Value::as_array).cloned().unwrap_or_default();
+    let count = |v: &Value, k: &str| v.pointer(&format!("/{k}/totalCount")).and_then(Value::as_i64).unwrap_or(0);
     let all = nodes("reviewThreads");
-    let threads: Vec<ReviewThread> = all
-        .iter()
-        .filter(|t| !t.get("isResolved").and_then(Value::as_bool).unwrap_or(true))
-        .map(|t| {
-            let first = t.pointer("/comments/nodes/0");
-            ReviewThread {
-                id: t.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
-                path: t.get("path").and_then(Value::as_str).map(String::from),
-                line: t.get("line").and_then(Value::as_i64),
-                author: first.and_then(|c| c.pointer("/author/login")).and_then(Value::as_str).map(String::from),
-                body: first.and_then(|c| c.get("body")).and_then(Value::as_str).unwrap_or("").to_string(),
-            }
-        })
-        .collect();
-    let open_threads = threads.len() as i64;
-    let note = |n: &Value| FloatingNote {
+    let note = |n: &Value| ReviewNote {
         id: n.get("databaseId").and_then(Value::as_i64).unwrap_or(0),
         author: n.pointer("/author/login").and_then(Value::as_str).map(String::from),
         created_at: n.get("createdAt").and_then(Value::as_str).unwrap_or("").to_string(),
         body: n.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
     };
-    let mut floating_notes: Vec<FloatingNote> =
+    let open_threads = all.iter().filter(|t| !t.get("isResolved").and_then(Value::as_bool).unwrap_or(true)).count() as i64;
+    let threads: Vec<ReviewThread> = all
+        .iter()
+        .filter_map(|t| {
+            let resolved = t.get("isResolved").and_then(Value::as_bool).unwrap_or(true);
+            let comments = t.pointer("/comments/nodes").and_then(Value::as_array).cloned().unwrap_or_default();
+            let tail = domain::unanswered(comments.iter().map(note).collect(), pilot);
+            if resolved && tail.is_empty() {
+                return None;
+            }
+            let first = comments.first();
+            Some(ReviewThread {
+                id: t.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                path: t.get("path").and_then(Value::as_str).map(String::from),
+                line: t.get("line").and_then(Value::as_i64),
+                author: first.and_then(|c| c.pointer("/author/login")).and_then(Value::as_str).map(String::from),
+                body: first.and_then(|c| c.get("body")).and_then(Value::as_str).unwrap_or("").to_string(),
+                resolved,
+                tail,
+            })
+        })
+        .collect();
+    let mut floating_notes: Vec<ReviewNote> =
         nodes("comments").iter().chain(nodes("reviews").iter()).map(note).filter(|n| !n.body.trim().is_empty()).collect();
     floating_notes.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-    Ok(ReviewState { open_threads, total_threads: all.len() as i64, threads, floating_notes })
+    let notes = all.iter().map(|t| count(t, "comments")).sum::<i64>() + count(pr, "comments") + count(pr, "reviews");
+    Ok(ReviewState { open_threads, total_threads: all.len() as i64, threads, floating_notes, notes })
 }
 
 #[cfg(test)]
@@ -557,12 +568,33 @@ mod tests {
             "comments": {"nodes": [{"databaseId": 9, "author": {"login": "me"}, "createdAt": "2026-10-25T20:28:37Z", "body": "Probe floating note."}]},
             "reviews": {"nodes": [{"databaseId": 7, "author": {"login": "rev"}, "createdAt": "2026-10-25T20:20:00Z", "body": ""}]}
         });
-        let r = review_state_from(&pr).unwrap();
+        let r = review_state_from(&pr, "me").unwrap();
         assert_eq!(r.open_threads, 1);
         let t = &r.threads[0];
         assert_eq!((t.id.as_str(), t.path.as_deref(), t.line, t.body.as_str()), ("PRRT_1", Some("src/lib.rs"), Some(23), "rename mul?"));
         assert_eq!(r.floating_notes.len(), 1, "an empty review body isn't a note");
         assert_eq!(r.floating_notes[0].body, "Probe floating note.");
+    }
+
+    #[test]
+    fn a_reply_after_the_pilot_resolved_a_thread_brings_it_back_and_counts_as_a_note() {
+        let c = |who: &str, at: &str, body: &str| json!({"author": {"login": who}, "createdAt": at, "body": body});
+        let pr = json!({
+            "reviewThreads": {"nodes": [
+                {"id": "replied", "isResolved": true, "comments": {"totalCount": 3, "nodes": [
+                    c("rev", "2026-11-25T11:00:00Z", "the alarm rollback"), c("me", "2026-11-25T12:05:20Z", "Fixed"),
+                    c("rev", "2026-11-25T12:27:57Z", "must-fix: inside the ban window")]}},
+                {"id": "answered", "isResolved": true, "comments": {"totalCount": 2, "nodes": [
+                    c("rev", "2026-11-25T11:10:00Z", "nit"), c("me", "2026-11-25T11:20:00Z", "done")]}}
+            ]},
+            "comments": {"totalCount": 1, "nodes": [{"databaseId": 9, "author": {"login": "rev"}, "createdAt": "t", "body": "hold"}]},
+            "reviews": {"totalCount": 0, "nodes": []}
+        });
+        let r = review_state_from(&pr, "me").unwrap();
+        assert_eq!(r.open_threads, 0, "the merge gate is unchanged");
+        assert_eq!(r.threads.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["replied"], "answered last by the pilot: not listed");
+        assert_eq!(r.threads[0].tail.iter().map(|n| n.body.as_str()).collect::<Vec<_>>(), ["must-fix: inside the ban window"]);
+        assert_eq!(r.notes, 6, "every thread comment, PR comment and review");
     }
 
     /// Live: reads the sandbox's open PRs through `gh`. `FLEET_GH_SMOKE=owner/repo cargo test -p fleetd -- --ignored`.
@@ -576,7 +608,7 @@ mod tests {
         for s in &ships {
             let snap = f.snapshot(s.iid).unwrap();
             println!("#{} {:?} {:?} pipeline={:?} merge={:?} threads={}", s.iid, s.ticket, snap.state, snap.pipeline, snap.merge_status, snap.open_threads);
-            println!("  notes: {:?}", f.review_state(s.iid).unwrap().floating_notes.len());
+            println!("  notes: {:?}", f.review_state(s.iid, &s.pilot).unwrap().floating_notes.len());
         }
         assert!(!ships.is_empty(), "the sandbox keeps one open PR as a fixture");
     }

@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS ship_snapshots (
     has_conflicts      INTEGER NOT NULL,               -- 0/1
     open_threads       INTEGER NOT NULL,               -- unresolved review threads (merge-blocking)
     total_threads      INTEGER NOT NULL DEFAULT 0,     -- every review thread, resolved or not
+    notes              INTEGER NOT NULL DEFAULT 0,     -- every user note on it: a reply in any thread counts
     blocked_by_json    TEXT    NOT NULL DEFAULT '[]',  -- MR iids declared as blocking it, not merged; JSON
     approvals_current  INTEGER NOT NULL,
     approvals_required INTEGER NOT NULL,

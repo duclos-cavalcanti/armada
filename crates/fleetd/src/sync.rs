@@ -147,6 +147,7 @@ pub fn record_ship(ledger: &Ledger, fs: domain::ForgeShip, now: &str) -> Result<
         has_conflicts: fs.has_conflicts,
         open_threads: fs.open_threads,
         total_threads: fs.total_threads,
+        notes: fs.notes,
         approvals: fs.approvals,
         armed: fs.armed,
         on_merge_train: fs.on_merge_train,
@@ -184,6 +185,7 @@ fn retire_departed(ledger: &Ledger, forge: &dyn Forge, open: &std::collections::
             has_conflicts: fs.has_conflicts,
             open_threads: fs.open_threads,
             total_threads: fs.total_threads,
+            notes: fs.notes,
             approvals: fs.approvals,
             armed: fs.armed,
             on_merge_train: fs.on_merge_train,
@@ -232,7 +234,7 @@ mod tests {
             fs.pipeline = Some(PipelineStatus::Success);
             Ok(fs)
         }
-        fn review_state(&self, _: i64) -> Result<ReviewState> {
+        fn review_state(&self, _: i64, _: &str) -> Result<ReviewState> {
             unimplemented!()
         }
         fn rebase(&self, _: i64) -> Result<()> {
@@ -296,6 +298,7 @@ mod tests {
             has_conflicts: false,
             open_threads: 0,
             total_threads: 0,
+            notes: 0,
             approvals: Approvals { current: 0, required: 0 },
             armed: false,
             on_merge_train: false,

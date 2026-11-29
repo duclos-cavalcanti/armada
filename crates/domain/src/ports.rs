@@ -239,9 +239,9 @@ pub trait Forge {
     fn armada(&self) -> Result<Vec<ForgeShip>>;
     fn snapshot(&self, iid: i64) -> Result<ForgeShip>;
     /// The MR's fresh review surface from the discussions endpoint — the merge-blocking
-    /// open-thread count + the floating notes (the bash `mr-open-threads`/`mr-floating-notes`
-    /// pair, now one fetch). Fresh on demand: a cog resolving review needs current state.
-    fn review_state(&self, iid: i64) -> Result<ReviewState>;
+    /// open-thread count, the threads to answer (each with what `pilot` hasn't answered) + the
+    /// floating notes. Fresh on demand: a cog resolving review needs current state.
+    fn review_state(&self, iid: i64, pilot: &str) -> Result<ReviewState>;
     /// Reply on one review thread, and resolve it when `resolve` (the ask is addressed).
     fn reply(&self, iid: i64, thread: &str, body: &str, resolve: bool) -> Result<()>;
     fn rebase(&self, iid: i64) -> Result<()>;

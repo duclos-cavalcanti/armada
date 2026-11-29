@@ -12,8 +12,8 @@
 use crate::scheduler::{Command, ControlTarget, Pulse, STALLED};
 use crate::Snapshot;
 use anyhow::Result;
-use domain::ports::{Forge, ShipRepo, TicketRepo, Tracker};
-use domain::{CogState, ConvoyKey, Order, Ruler, TicketKey};
+use domain::ports::{Forge, SessionRepo, ShipRepo, TicketRepo, Tracker};
+use domain::{CogState, ConvoyKey, CrewKind, Order, Ruler, TicketKey};
 use ledger::Ledger;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -414,7 +414,20 @@ fn handle_review(reader: &Reader, path: &str) -> String {
     let Some(iid) = parse_iid(path) else {
         return http_response("400 Bad Request", "text/plain", "missing/invalid ?iid=");
     };
-    answer(reader.forge.review_state(iid))
+    let ledger = reader.ledger().ok();
+    let ship = ledger.as_ref().and_then(|l| l.get_by_iid(iid).ok().flatten());
+    let since = ledger.as_ref().zip(ship.as_ref().and_then(|s| s.ticket.as_ref())).and_then(|(l, t)| last_sweep_began(l, t));
+    let pilot = ship.map(|s| s.pilot).unwrap_or_default();
+    answer(reader.forge.review_state(iid, &pilot).map(|r| r.replied_since(since.as_deref())))
+}
+
+fn last_sweep_began(ledger: &Ledger, ticket: &TicketKey) -> Option<String> {
+    SessionRepo::for_ticket(ledger, ticket)
+        .ok()?
+        .into_iter()
+        .filter(|s| matches!(s.kind, CrewKind::Worker | CrewKind::Sailor | CrewKind::Hand) && s.ended_at.is_some())
+        .map(|s| s.created_at)
+        .max()
 }
 
 /// `GET /ship?iid=N` — one ship (ours or an ally's) with its snapshot and fetch ref.
@@ -1348,6 +1361,7 @@ mod tests {
                 has_conflicts: false,
                 open_threads: 0,
                 total_threads: 0,
+                notes: 0,
                 approvals: Approvals { current: 0, required: 0 },
                 armed: false,
                 on_merge_train: false,

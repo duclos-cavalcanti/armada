@@ -383,6 +383,7 @@ const MIGRATIONS: &[&str] = &[
         SELECT id, ticket, convoy, session_id, question, raised_at, reports, ruling_question, ruling, ruled_at, ruled_by, settled_at FROM cases;
     DROP TABLE cases;
     ALTER TABLE cases_v17 RENAME TO cases;",
+    "ALTER TABLE ship_snapshots ADD COLUMN notes INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The ledger's schema version (SQLite `user_version`): one past its last migration.
@@ -923,7 +924,7 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "ALTER TABLE ship_snapshots DROP COLUMN total_threads; ALTER TABLE ship_snapshots DROP COLUMN blocked_by_json; \
-             ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; PRAGMA user_version = 1;",
+             ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; PRAGMA user_version = 1;",
         )
         .unwrap();
         drop(conn);
@@ -947,7 +948,7 @@ mod tests {
         drop(Ledger::open(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials;
+            "DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes;
              INSERT INTO convoys(key, created_at) VALUES ('PROJ-9', 't2'), ('PROJ-5', 't1'), ('PROJ-7', 't3');
              PRAGMA user_version = 10;",
         )
@@ -976,7 +977,7 @@ mod tests {
             let id = ShipRepo::upsert(&db, &s).unwrap();
             db.sync_snapshot(&ShipSnapshot {
                 ship: id.clone(), title: "x".into(), state: ShipState::Open, head_sha: "h".into(), has_conflicts: false,
-                open_threads: 0, total_threads: 0, approvals: Approvals { current, required: 1 }, armed: false,
+                open_threads: 0, total_threads: 0, notes: 0, approvals: Approvals { current, required: 1 }, armed: false,
                 on_merge_train: false, blocked_by: vec![], pipeline: None, merge_status: None, synced_at: "t1".into(),
             })
             .unwrap();
@@ -985,7 +986,7 @@ mod tests {
         let (approved, unapproved) = (ship(1, 1), ship(2, 0));
         drop(db);
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; PRAGMA user_version = 14;").unwrap();
+        conn.execute_batch("ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; PRAGMA user_version = 14;").unwrap();
         drop(conn);
 
         let db = Ledger::open(&path).unwrap();
@@ -1005,7 +1006,7 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO convoys(key, created_at) VALUES ('PROJ-100', 't1');
              INSERT INTO convoy_plans(convoy, body, updated_at) VALUES ('PROJ-100', 'ship the seed', 't2');
-             ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; PRAGMA user_version = 7;",
+             ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; PRAGMA user_version = 7;",
         )
         .unwrap();
         drop(conn);
@@ -1032,7 +1033,7 @@ mod tests {
         // Back to v4: the same rebuild, without the admiral kind.
         let v4 = MIGRATIONS[3].replace(",'admiral'", ""); // v5's rebuild
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {v4} ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; PRAGMA user_version = 4;"))
+        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {v4} ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; PRAGMA user_version = 4;"))
             .unwrap();
         drop(conn);
 
@@ -1568,6 +1569,7 @@ fn row_to_snapshot(r: &rusqlite::Row) -> rusqlite::Result<ShipSnapshot> {
         has_conflicts: r.get::<_, i64>("has_conflicts")? != 0,
         open_threads: r.get("open_threads")?,
         total_threads: r.get("total_threads")?,
+        notes: r.get("notes")?,
         approvals: Approvals {
             current: r.get("approvals_current")?,
             required: r.get("approvals_required")?,
@@ -1648,15 +1650,17 @@ impl ShipRepo for Ledger {
         self.conn.execute(
             "INSERT INTO ship_snapshots(ship_id, title, state, head_sha, has_conflicts, open_threads, total_threads,
                  approvals_current, approvals_required, armed, on_merge_train, pipeline, merge_status, synced_at,
-                 blocked_by_json, approved_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, CASE WHEN ?16 THEN ?14 END)
+                 blocked_by_json, approved_at, notes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, CASE WHEN ?16 THEN ?14 END, ?17)
              ON CONFLICT(ship_id) DO UPDATE SET
                threads_changed_at = CASE
-                 WHEN open_threads <> excluded.open_threads OR total_threads <> excluded.total_threads THEN excluded.synced_at
+                 WHEN open_threads <> excluded.open_threads OR total_threads <> excluded.total_threads
+                   OR notes <> excluded.notes THEN excluded.synced_at
                  ELSE threads_changed_at END,
                approved_at = coalesce(approved_at, excluded.approved_at),
                title=excluded.title, state=excluded.state, head_sha=excluded.head_sha,
                has_conflicts=excluded.has_conflicts, open_threads=excluded.open_threads, total_threads=excluded.total_threads,
+               notes=excluded.notes,
                approvals_current=excluded.approvals_current, approvals_required=excluded.approvals_required,
                armed=excluded.armed, on_merge_train=excluded.on_merge_train, pipeline=excluded.pipeline,
                merge_status=excluded.merge_status, synced_at=excluded.synced_at, blocked_by_json=excluded.blocked_by_json",
@@ -1664,7 +1668,7 @@ impl ShipRepo for Ledger {
                 s.ship.0, s.title, s.state.as_str(), s.head_sha, s.has_conflicts as i64,
                 s.open_threads, s.total_threads, s.approvals.current, s.approvals.required, s.armed as i64,
                 s.on_merge_train as i64, s.pipeline.map(|p| p.as_str()), s.merge_status, s.synced_at,
-                serde_json::to_string(&s.blocked_by)?, s.approvals.met(),
+                serde_json::to_string(&s.blocked_by)?, s.approvals.met(), s.notes,
             ],
         )?;
         Ok(())
@@ -2551,6 +2555,7 @@ mod repo_tests {
             has_conflicts: true,
             open_threads: 2,
             total_threads: 2,
+            notes: 0,
             approvals: Approvals { current: 0, required: 1 },
             armed: false,
             on_merge_train: false,
@@ -2834,7 +2839,7 @@ mod repo_tests {
             .collect::<Vec<_>>()
             .join("\n");
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {v16} PRAGMA user_version = 16;")).unwrap();
+        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {v16} ALTER TABLE ship_snapshots DROP COLUMN notes; PRAGMA user_version = 16;")).unwrap();
         drop(conn);
 
         let db = Ledger::open(&path).unwrap();
@@ -2889,7 +2894,7 @@ mod repo_tests {
             format!("INSERT INTO inspections(session_id, reported_at, verdict, body, inspected_at) VALUES ({}, '{at}', '{v}', 'b', '{at}9');", s.0)
         };
         conn.execute_batch(&format!(
-            "DELETE FROM cases; DROP INDEX one_open_case; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; DROP TABLE cases;
+            "DELETE FROM cases; DROP INDEX one_open_case; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; DROP TABLE cases;
              {} {} {} {} {} {} {}
              INSERT INTO reports(session_id, state, last_action, reported_at) VALUES ({}, 'escalated', 'Y?', 't3'), ({}, 'escalated', 'Z?', 't4');
              PRAGMA user_version = 8;",

@@ -63,7 +63,9 @@ Th `merge_status` is GitLab's authoritative merge-readiness — e.g.
 Do the work the snapshot calls for, this sweep only:
 
 - **`has_conflicts`, or `merge_status` `conflict` or `need_rebase`** → `/fleet-rechart`.
-- **`open_threads > 0`** → `/fleet-parley` to answer review threads.
+- **Every sweep** → `/fleet-parley`: it answers the open threads, and the resolved ones a reviewer
+  replied in since the last sweep (`open_threads` counts only the open ones), and returns at once when
+  none waits on you.
 - **`pipeline` failed** → `/fleet-repair`. If it's fleet-wide and one of `open_blockers` is the
   fix, the red isn't yours: report `sleeping`, and the blocker landing brings the next sweep.
 - **clean + not draft + not armed** → **arm** at the end of your sweep: `fleetc arm`, regardless

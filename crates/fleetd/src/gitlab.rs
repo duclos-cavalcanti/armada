@@ -10,7 +10,7 @@
 use crate::proc::OutputWithin;
 use anyhow::{anyhow, ensure, Context, Result};
 use domain::ports::Forge;
-use domain::{Approvals, CiReport, FailedJob, FloatingNote, ForgeShip, MrDraft, PipelineStatus, ReviewState, ReviewThread, ShipState, TicketKey};
+use domain::{Approvals, CiReport, FailedJob, ReviewNote, ForgeShip, MrDraft, PipelineStatus, ReviewState, ReviewThread, ShipState, TicketKey};
 use std::process::Command;
 
 pub struct GlabForge {
@@ -185,14 +185,15 @@ impl Forge for GlabForge {
         self.query_mrs(&format!(r#"iids: ["{iid}"], first: 1"#))?.pop().ok_or_else(|| anyhow!("no MR !{iid}"))
     }
 
-    fn review_state(&self, iid: i64) -> Result<ReviewState> {
+    fn review_state(&self, iid: i64, pilot: &str) -> Result<ReviewState> {
         let discussions =
             self.api_paginate(&format!("projects/{}/merge_requests/{iid}/discussions", self.project))?;
         Ok(ReviewState {
             open_threads: count_open_threads(&discussions),
             total_threads: count_threads(&discussions),
-            threads: open_threads(&discussions),
+            threads: review_threads(&discussions, pilot),
             floating_notes: floating_notes(&discussions),
+            notes: discussions.iter().flat_map(notes).filter(|n| !nbool(n, "system")).count() as i64,
         })
     }
 
@@ -515,38 +516,47 @@ fn count_threads(discussions: &[serde_json::Value]) -> i64 {
     discussions.iter().filter(|d| notes(d).any(|n| nbool(n, "resolvable") && !nbool(n, "system"))).count() as i64
 }
 
-/// The open threads themselves (the same predicate as the count): each discussion with an
-/// unresolved resolvable note, pointed at by its opening note.
-fn open_threads(discussions: &[serde_json::Value]) -> Vec<ReviewThread> {
+fn review_threads(discussions: &[serde_json::Value], pilot: &str) -> Vec<ReviewThread> {
     discussions
         .iter()
-        .filter(|d| notes(d).any(|n| nbool(n, "resolvable") && !nbool(n, "resolved") && !nbool(n, "system")))
+        .filter(|d| notes(d).any(|n| nbool(n, "resolvable") && !nbool(n, "system")))
         .filter_map(|d| {
             let first = notes(d).next()?;
+            let resolved = !notes(d).any(|n| nbool(n, "resolvable") && !nbool(n, "resolved") && !nbool(n, "system"));
+            let tail = domain::unanswered(notes(d).filter(|n| !nbool(n, "system")).map(review_note).collect(), pilot);
+            if resolved && tail.is_empty() {
+                return None;
+            }
             Some(ReviewThread {
                 id: d.get("id")?.as_str()?.to_string(),
                 path: first.pointer("/position/new_path").and_then(|p| p.as_str()).map(String::from),
                 line: first.pointer("/position/new_line").and_then(|l| l.as_i64()),
                 author: first.pointer("/author/username").and_then(|u| u.as_str()).map(String::from),
                 body: first.get("body").and_then(|b| b.as_str()).unwrap_or("").to_string(),
+                resolved,
+                tail,
             })
         })
         .collect()
 }
 
+fn review_note(n: &serde_json::Value) -> ReviewNote {
+    ReviewNote {
+        id: n.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+        author: n.get("author").and_then(|a| a.get("username")).and_then(|u| u.as_str()).map(String::from),
+        created_at: n.get("created_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        body: n.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+    }
+}
+
 /// The floating notes the count EXCLUDES: notes that are not resolvable and not system (a reviewer
 /// HOLD / `/mr-review` summary that gates approval, not merge). Content only — judgment is the caller's.
-fn floating_notes(discussions: &[serde_json::Value]) -> Vec<FloatingNote> {
+fn floating_notes(discussions: &[serde_json::Value]) -> Vec<ReviewNote> {
     discussions
         .iter()
         .flat_map(notes)
         .filter(|n| !nbool(n, "resolvable") && !nbool(n, "system"))
-        .map(|n| FloatingNote {
-            id: n.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
-            author: n.get("author").and_then(|a| a.get("username")).and_then(|u| u.as_str()).map(String::from),
-            created_at: n.get("created_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            body: n.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        })
+        .map(review_note)
         .collect()
 }
 
@@ -584,7 +594,7 @@ fn is_armed(mr: &serde_json::Value) -> bool {
 /// open-thread count (resolvable, unresolved, non-system), matching `count_open_threads` on REST.
 const MR_FIELDS: &str = "iid title webUrl sourceBranch targetBranch state draft author { username } diffHeadSha \
     conflicts detailedMergeStatus mergeError autoMergeEnabled mergeTrainCar { id } approvalsRequired approvalsLeft \
-    resolvableDiscussionsCount resolvedDiscussionsCount headPipeline { status } \
+    resolvableDiscussionsCount resolvedDiscussionsCount userNotesCount headPipeline { status } \
     blockingMergeRequests { visibleMergeRequests { iid state } }";
 
 /// One GraphQL MR node (`MR_FIELDS`) → a ship. GraphQL's enums are upper-case (`OPENED`,
@@ -643,6 +653,7 @@ fn gql_to_ship(m: &serde_json::Value, prefix: &str) -> Option<ForgeShip> {
         pipeline: lower("/headPipeline/status").as_deref().and_then(pipeline_status),
         open_threads: (i("resolvableDiscussionsCount") - i("resolvedDiscussionsCount")).max(0),
         total_threads: i("resolvableDiscussionsCount"),
+        notes: i("userNotesCount"),
         merge_status: merge_status(m),
         approvals: Approvals { current: (required - i("approvalsLeft")).max(0), required },
         armed: b("autoMergeEnabled"),
@@ -917,7 +928,7 @@ mod tests {
 
         // Only the resolvable-AND-unresolved-AND-not-system thread blocks the merge.
         assert_eq!(count_open_threads(&discussions), 1);
-        let threads = open_threads(&discussions);
+        let threads = review_threads(&discussions, "me");
         assert_eq!(threads.len(), 1, "the thread list matches the count");
         let t = &threads[0];
         assert_eq!((t.id.as_str(), t.path.as_deref(), t.line, t.body.as_str()), ("d1", Some("src/a.rs"), Some(7), "fix this"));
@@ -928,5 +939,38 @@ mod tests {
         assert_eq!(floating[0].id, 4);
         assert_eq!(floating[0].author.as_deref(), Some("rev"));
         assert_eq!(floating[0].body, "HOLD: must-fix");
+    }
+
+    #[test]
+    fn a_reply_after_the_pilot_resolved_a_thread_brings_it_back_with_its_tail() {
+        let note = |id: i64, who: &str, at: &str, body: &str| {
+            serde_json::json!({"id": id, "resolvable": true, "resolved": true, "system": false, "author": {"username": who},
+                "created_at": at, "body": body})
+        };
+        let discussions = vec![
+            serde_json::json!({"id": "replied", "notes": [
+                note(1, "rev", "2026-11-25T11:00:00Z", "the alarm rollback"),
+                note(2, "me", "2026-11-25T12:05:20Z", "Fixed in 1de4026ed6"),
+                note(3, "rev", "2026-11-25T12:27:57Z", "must-fix: rollback inside the ban window"),
+                {"id": 4, "system": true, "author": {"username": "gitlab"}, "created_at": "2026-11-25T12:30:00Z", "body": "added 1 commit"}
+            ]}),
+            serde_json::json!({"id": "answered", "notes": [
+                note(5, "rev", "2026-11-25T11:00:00Z", "nit"),
+                note(6, "me", "2026-11-25T11:10:00Z", "done")
+            ]}),
+            serde_json::json!({"id": "open", "notes": [
+                {"id": 10, "resolvable": true, "resolved": false, "system": false, "author": {"username": "rev"}, "created_at": "2026-11-25T11:00:00Z", "body": "why?"}
+            ]}),
+        ];
+        assert_eq!(count_open_threads(&discussions), 1, "the merge gate is unchanged");
+        let threads = review_threads(&discussions, "me");
+        let ids: Vec<_> = threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["replied", "open"], "answered last by the pilot: not listed");
+        let replied = &threads[0];
+        assert!(replied.resolved);
+        assert_eq!(replied.body, "the alarm rollback", "pointed at by its opening note");
+        let tail: Vec<_> = replied.tail.iter().map(|n| n.body.as_str()).collect();
+        assert_eq!(tail, ["must-fix: rollback inside the ban window"], "after the pilot's last note, no system note");
+        assert!(!threads[1].resolved && threads[1].tail.len() == 1, "the pilot never posted: the whole thread");
     }
 }

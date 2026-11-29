@@ -23,16 +23,24 @@ PACKET=$(fleetc packet)
 # An MR approved once raises the bar, even after a push reset its approvals.
 APPROVED=$(printf '%s' "$PACKET" | jq '.approved_at != null')
 echo "APPROVED=$APPROVED"
-REVIEW=$(fleetc review)   # your MR's: {open_threads, threads: [{id, path, line, author, body}], floating_notes}
+REVIEW=$(fleetc review)   # your MR's: {open_threads, threads: [{id, path, line, author, body, resolved, tail}], floating_notes}
 OPEN=$(printf '%s' "$REVIEW" | jq '.open_threads')
+THREADS=$(printf '%s' "$REVIEW" | jq '.threads | length')
 REVIEW_NOTES=$(printf '%s' "$REVIEW" | jq '.floating_notes | length')
-if [ "$OPEN" -eq 0 ]; then
+if [ "$THREADS" -eq 0 ]; then
   echo "OPEN=0 REVIEW_NOTES=$REVIEW_NOTES"
   printf '%s' "$REVIEW" | jq -r '.floating_notes[] | "  floating-note [\(.created_at)] \(.author): \(.body[0:240])"'
   exit 0
 fi
-printf '%s' "$REVIEW" | jq -r '.threads[] | "== \(.id)  \(.path // "-"):\(.line // "-")  @\(.author)\n\(.body)\n"'
+printf '%s' "$REVIEW" | jq -r '.threads[] | "== \(.id)\(if .resolved then "  (resolved, replied since)" else "" end)  \(.path // "-"):\(.line // "-")  @\(.author)\n\(.body)\n\(.tail | map("  -- @\(.author) [\(.created_at)]: \(.body)") | join("\n"))\n"'
 ```
+
+`threads` holds every thread that may wait on you: each open one, and each resolved one a reviewer
+replied in since the last sweep began (`resolved`). Its `tail` is what you haven't answered: the
+notes after your last one in it. Most replies in a resolved thread close it ("discharged",
+"verified fixed"): leave those unanswered, and the next sweep won't list them. One that asks for a
+change is a finding like an open thread's: answer the tail, not the opening note, and resolve it
+again once it's handled.
 
 **Floating notes** are review comments that aren't threads (a reviewer's summary or HOLD).
 They don't block the merge, so they aren't in `OPEN`, but they can gate an approval:
@@ -161,13 +169,13 @@ against the new HEAD:
 
 ```bash
 REVIEW=$(fleetc review)
-echo "OPEN=$(printf '%s' "$REVIEW" | jq '.open_threads') REVIEW_NOTES=$(printf '%s' "$REVIEW" | jq '.floating_notes | length')"
+echo "OPEN=$(printf '%s' "$REVIEW" | jq '.open_threads') THREADS=$(printf '%s' "$REVIEW" | jq '.threads | length') REVIEW_NOTES=$(printf '%s' "$REVIEW" | jq '.floating_notes | length')"
 printf '%s' "$REVIEW" | jq -r '.floating_notes[] | "  floating-note [\(.created_at)] \(.author): \(.body[0:240])"'
 ```
 
 | Outcome | Action | Exit |
 |---|---|---|
-| Every thread handled, fixes pushed | the `OPEN=N REVIEW_NOTES=M` line above | 0 |
+| Every thread handled, fixes pushed | the `OPEN=N THREADS=T REVIEW_NOTES=M` line above | 0 |
 | An escalation | report the thread, what it asks, and the ruling it needs, in your response | 1 |
 | The push is refused | report the error in your response | 1 |
 

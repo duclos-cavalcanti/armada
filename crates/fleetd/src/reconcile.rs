@@ -1497,11 +1497,12 @@ fn conflicted(s: &ShipSnapshot) -> bool {
 /// ship's fingerprint is unchanged by it and the blocker landing reads as a change.
 fn ship_fingerprint(s: &ShipSnapshot, blocked: bool) -> String {
     format!(
-        "{:?}|{}|{}|{}|{}/{}|{:?}|{:?}{}",
+        "{:?}|{}|{}|{}|{}|{}/{}|{:?}|{:?}{}",
         s.state,
         s.head_sha,
         s.has_conflicts,
         s.open_threads,
+        s.notes,
         s.approvals.current,
         s.approvals.required,
         s.pipeline,
@@ -1521,6 +1522,7 @@ pub(crate) fn poll<F: Forge + ?Sized>(forge: &F, ship: &Ship) -> Result<ShipSnap
         has_conflicts: fs.has_conflicts,
         open_threads: fs.open_threads,
         total_threads: fs.total_threads,
+        notes: fs.notes,
         approvals: fs.approvals,
         armed: fs.armed,
         on_merge_train: fs.on_merge_train,
@@ -2004,6 +2006,7 @@ mod tests {
             has_conflicts: false,
             open_threads: 0,
             total_threads: 0,
+            notes: 0,
             approvals: Approvals { current: 0, required: 0 },
             armed: false,
             on_merge_train: false,
@@ -2056,6 +2059,7 @@ mod tests {
             has_conflicts: false,
             open_threads: 0,
             total_threads: 0,
+            notes: 0,
             approvals: Approvals { current: 0, required: 0 },
             armed: false,
             on_merge_train: false,
@@ -2735,7 +2739,7 @@ mod tests {
         fn snapshot(&self, _iid: i64) -> Result<ForgeShip> {
             self.snapshot.borrow().clone().ok_or_else(|| anyhow!("no fake snapshot"))
         }
-        fn review_state(&self, _iid: i64) -> Result<ReviewState> {
+        fn review_state(&self, _iid: i64, _pilot: &str) -> Result<ReviewState> {
             unimplemented!()
         }
         fn rebase(&self, _iid: i64) -> Result<()> {
@@ -3147,6 +3151,24 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_alone_wakes_the_sailor() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
+        order_wt(&db, "PROJ-1", true, Some("/wt/PROJ-1"));
+        ship(&db, 10, "PROJ-1", ShipState::Open);
+        let s = db.armada().unwrap().into_iter().find(|s| s.iid == 10).unwrap();
+        let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
+        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false))).unwrap();
+        assert!(plan(&db, &[], true, &Levers { review_settle_secs: 0, ..LIVE }).unwrap().is_empty(), "swept, unchanged");
+        db.sync_snapshot(&ShipSnapshot { notes: snap.notes + 1, ..snap }).unwrap();
+        assert_eq!(
+            plan(&db, &[], true, &Levers { review_settle_secs: 0, ..LIVE }).unwrap(),
+            vec![Action::LaunchSailor { ticket: "PROJ-1".into() }],
+            "a reviewer's reply, in a thread open or resolved"
+        );
+    }
+
+    #[test]
     fn a_ticket_handed_to_a_teammate_is_ceded_never_sailed() {
         let db = db();
         let key = TicketKey("PROJ-1".into());
@@ -3206,6 +3228,7 @@ mod tests {
             has_conflicts: false,
             open_threads: 0,
             total_threads: 0,
+            notes: 0,
             approvals: Approvals { current: 0, required: 0 },
             armed: false,
             on_merge_train: false,
@@ -3258,6 +3281,8 @@ mod tests {
         sync(&|n| n.approvals.current = 1, &now_rfc3339()); // a later sync: the threads held still
         assert_eq!(db.threads_changed_at(&s.id).unwrap().as_deref(), Some(long_ago), "only a thread move restamps it");
         assert_eq!(plan(&db, &[], true, &settling).unwrap(), launch, "settled: the sailor answers");
+        sync(&|n| n.notes += 1, &now_rfc3339()); // a reply in a thread, the counts unchanged
+        assert!(plan(&db, &[], true, &settling).unwrap().is_empty(), "a reply moves the threads too: wait");
     }
 
     /// Re-sync ship `iid`'s snapshot through `mutate`, then mark swept = its (new) fingerprint —
@@ -3394,6 +3419,7 @@ mod tests {
             has_conflicts: false,
             open_threads: 0,
             total_threads: 0,
+            notes: 0,
             approvals: Approvals { current: 0, required: 0 },
             armed: false,
             on_merge_train: false,
@@ -3436,6 +3462,7 @@ mod tests {
             has_conflicts: false,
             open_threads: 0,
             total_threads: 0,
+            notes: 0,
             approvals: Approvals { current: 0, required: 0 },
             armed: false,
             on_merge_train: false,
@@ -3653,6 +3680,7 @@ mod tests {
             has_conflicts: false,
             open_threads: 0,
             total_threads: 0,
+            notes: 0,
             approvals: Approvals { current: 0, required: 0 },
             armed: false,
             on_merge_train: false,
@@ -3708,6 +3736,7 @@ mod tests {
             has_conflicts: false,
             open_threads,
             total_threads: open_threads,
+            notes: 0,
             approvals: Approvals { current: 0, required: 0 },
             armed: false,
             on_merge_train: false,
@@ -3839,6 +3868,7 @@ mod tests {
             has_conflicts: false,
             open_threads: 0,
             total_threads: 0,
+            notes: 0,
             approvals: Approvals { current: 0, required: 0 },
             armed: false,
             on_merge_train: false,

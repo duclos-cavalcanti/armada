@@ -1692,6 +1692,7 @@ mod tests {
                 has_conflicts: false,
                 open_threads: self.threads,
                 total_threads: 0,
+                notes: 0,
                 approvals: Approvals { current: 0, required: 0 },
                 armed: true,
                 on_merge_train: false,
@@ -1700,7 +1701,7 @@ mod tests {
                 merge_status: None,
             })
         }
-        fn review_state(&self, _: i64) -> Result<ReviewState> {
+        fn review_state(&self, _: i64, _: &str) -> Result<ReviewState> {
             unimplemented!()
         }
         fn rebase(&self, _: i64) -> Result<()> {
@@ -3567,6 +3568,7 @@ mod tests {
             has_conflicts: false,
             open_threads: 0,
             total_threads: 0,
+            notes: 0,
             approvals: Approvals { current: 0, required: 0 },
             armed: false,
             on_merge_train: false,

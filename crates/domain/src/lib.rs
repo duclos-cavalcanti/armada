@@ -474,6 +474,8 @@ pub struct ShipSnapshot {
     /// Every review thread, resolved or not (`open_threads` of them still open).
     #[serde(default)]
     pub total_threads: i64,
+    #[serde(default)]
+    pub notes: i64,
     pub approvals: Approvals,
     pub armed: bool,
     pub on_merge_train: bool,
@@ -553,6 +555,8 @@ pub struct ForgeShip {
     /// Every review thread, resolved or not (`open_threads` of them still open).
     #[serde(default)]
     pub total_threads: i64,
+    #[serde(default)]
+    pub notes: i64,
     pub approvals: Approvals,
     pub armed: bool,
     pub on_merge_train: bool,
@@ -602,13 +606,26 @@ pub struct ReviewState {
     /// Every review thread, resolved or not (`open_threads` of them still open).
     #[serde(default)]
     pub total_threads: i64,
-    /// The open (unresolved, merge-blocking) threads themselves — what fleet-parley answers.
+    /// The threads fleet-parley answers: each open (unresolved, merge-blocking) one, and each
+    /// resolved one with a reply since the pilot's last note (`resolved`, its `tail` the reply).
     #[serde(default)]
     pub threads: Vec<ReviewThread>,
-    pub floating_notes: Vec<FloatingNote>,
+    pub floating_notes: Vec<ReviewNote>,
+    #[serde(default)]
+    pub notes: i64,
 }
 
-/// One open review thread: where it points and what its opening comment says.
+impl ReviewState {
+    pub fn replied_since(mut self, since: Option<&str>) -> Self {
+        for t in self.threads.iter_mut().filter(|t| t.resolved) {
+            t.tail.retain(|n| since.is_none_or(|s| n.created_at.as_str() > s));
+        }
+        self.threads.retain(|t| !t.resolved || !t.tail.is_empty());
+        self
+    }
+}
+
+/// One review thread: where it points and what its opening comment says.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewThread {
     /// The forge's thread id (GitLab discussion id, GitHub review-thread node id) — what
@@ -618,11 +635,21 @@ pub struct ReviewThread {
     pub line: Option<i64>,
     pub author: Option<String>,
     pub body: String,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub tail: Vec<ReviewNote>,
 }
 
-/// One floating review note — content only; detection here, judgment at the caller.
+pub fn unanswered(mut notes: Vec<ReviewNote>, pilot: &str) -> Vec<ReviewNote> {
+    notes.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let answered = notes.iter().rposition(|n| n.author.as_deref() == Some(pilot)).map_or(0, |i| i + 1);
+    notes.split_off(answered)
+}
+
+/// One review note — content only; detection here, judgment at the caller.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FloatingNote {
+pub struct ReviewNote {
     pub id: i64,
     pub author: Option<String>,
     pub created_at: String,
@@ -1732,5 +1759,38 @@ mod cog_state_tests {
         assert_eq!((s.cog(), s.as_str()), (CrewKind::Admiral, "escalated"));
         assert!(s.is_escalated() && !s.is_done() && !s.is_paused());
         assert_eq!(CogState::parse(CrewKind::Admiral, "sleeping"), None, "a sailor's word, not an admiral's");
+    }
+}
+
+#[cfg(test)]
+mod review_state_tests {
+    use super::*;
+
+    fn note(at: &str, body: &str) -> ReviewNote {
+        ReviewNote { id: 0, author: Some("rev".into()), created_at: at.into(), body: body.into() }
+    }
+
+    fn thread(id: &str, resolved: bool, tail: Vec<ReviewNote>) -> ReviewThread {
+        ReviewThread { id: id.into(), path: None, line: None, author: None, body: String::new(), resolved, tail }
+    }
+
+    #[test]
+    fn a_resolved_thread_shows_only_the_replies_since_the_last_sweep_began() {
+        let state = ReviewState {
+            open_threads: 1,
+            total_threads: 3,
+            threads: vec![
+                thread("judged", true, vec![note("2026-11-28T10:00:00.000Z", "Discharged")]),
+                thread("replied", true, vec![note("2026-11-28T10:00:00.000Z", "Discharged"), note("2026-11-29T09:00:00.000Z", "must-fix")]),
+                thread("open", false, vec![note("2026-11-28T10:00:00.000Z", "why?")]),
+            ],
+            floating_notes: vec![],
+            notes: 4,
+        };
+        let r = state.clone().replied_since(Some("2026-11-29T08:00:00.000000Z"));
+        assert_eq!(r.threads.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["replied", "open"], "an open thread always");
+        assert_eq!(r.threads[0].tail.iter().map(|n| n.body.as_str()).collect::<Vec<_>>(), ["must-fix"]);
+        assert_eq!(r.threads[1].tail.len(), 1, "an open thread's tail is whole");
+        assert_eq!(state.replied_since(None).threads.len(), 3, "no sweep before: every reply");
     }
 }
