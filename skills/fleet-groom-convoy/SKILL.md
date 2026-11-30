@@ -58,6 +58,11 @@ edges, as fleetd derives it (the `*` in the context table): the bare minimum to 
 Every other ticket is a parallel stream. A convoy with no goal: name the ticket that proves the
 outcome, or file it (Step 4).
 
+When the project names a critical-path analysis (`path_skill` in its fleet.toml; read-only), run it
+on the convoy's epic first (`/<that skill> <EPIC>`): the minimum it finds the goal needs, and the
+hard dependencies to it, are your lead for the roles and the edges below. Weigh each against the
+tickets' ACs, as ever; where it and the edges disagree, the ACs decide.
+
 Name each open ticket's role:
 
 - **Crucial**: the goal needs it to prove the outcome.

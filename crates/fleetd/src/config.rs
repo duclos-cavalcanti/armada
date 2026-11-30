@@ -68,6 +68,10 @@ pub struct Config {
     /// before it's dispatched (the captain) and when it's groomed (`/fleet-groom-convoy`), so Ready
     /// means one thing in both. Unset = `/fleet-ready-done` alone.
     pub assess_skill: Option<String>,
+    /// The project's own critical-path analysis (its name, e.g. `assess-epic`): read-only, run on a
+    /// convoy's epic when its critical path is groomed (`/fleet-groom-convoy`), to find the
+    /// minimum the goal needs. Unset = `/fleet-groom-convoy`'s own edge rules alone.
+    pub path_skill: Option<String>,
     /// The tender: the standing convoy (its epic's key) that carries the fixes the whole fleet waits
     /// on. Required: preflight refuses to come online without it, fleetd opens it at boot, its
     /// tickets are seated first, and a cog names it `tender` wherever a convoy goes.
@@ -192,6 +196,7 @@ impl Default for Config {
             review_skill: None,
             groom_skill: None,
             assess_skill: None,
+            path_skill: None,
             tender: None,
             dry_run: false,
             active_secs: domain::LIVENESS_ACTIVE_SECS,
