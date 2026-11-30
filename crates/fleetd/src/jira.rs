@@ -1,5 +1,5 @@
-//! The `jira` Tracker driver — shells out to `jira-cli` for reads, creates and transitions.
-//! Field edits (description, labels) and unlinks go to Jira's REST API through `curl` instead, with jira-cli's
+//! The `jira` Tracker driver — shells out to `jira-cli` for one-issue reads, creates and transitions.
+//! Searches, field edits (description, labels) and unlinks go to Jira's REST API through `curl` instead, with jira-cli's
 //! own credentials: `jira issue edit` re-sends every component on the ticket, so one Jira no longer
 //! accepts (an archived component) fails every edit.
 //!
@@ -48,20 +48,16 @@ impl JiraTracker {
             .collect()
     }
 
-    /// The first `PAGE` issues the JQL matches, as jira-cli prints them. Only the first: jira-cli
-    /// ignores `--paginate`'s offset and returns this page whatever it is told.
-    fn first_page(&self, jql: &str, order: &[&str]) -> Result<String> {
-        let out = Command::new("jira")
-            .args(["issue", "list", "-p", &self.project, "-q", jql, "--raw", "--paginate", &format!("0:{PAGE}")])
-            .args(order)
-            .output_within(crate::proc::API)?;
-        if !out.status.success() {
-            // jira-cli fails an empty match ("No result found"): an empty page, not an error.
-            let err = crate::preflight::one_line(&out.stderr);
-            ensure!(err.contains("No result found"), "jira issue list failed: {err}");
-            return Ok("[]".into());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    fn search_issues(&self, jql: &str) -> Result<Vec<serde_json::Value>> {
+        let query = format!("project = \"{}\" AND ({jql}) ORDER BY key ASC", self.project);
+        let fields: Vec<&str> = SEARCH_FIELDS.iter().copied().chain(self.points_field.as_deref()).collect();
+        token_pages(|token| {
+            let mut body = serde_json::json!({ "jql": query, "maxResults": PAGE, "fields": fields });
+            if let Some(token) = token {
+                body["nextPageToken"] = token.into();
+            }
+            self.rest_json("POST", "/rest/api/3/search/jql", Some(&body))
+        })
     }
 
     /// Several tickets by key: one JQL search (`key in (…)`) per `PAGE` keys, each issue read with
@@ -78,7 +74,7 @@ impl JiraTracker {
         let mut found = Vec::new();
         for chunk in keys.chunks(PAGE) {
             let jql = format!("key in ({})", chunk.iter().map(|k| k.0.as_str()).collect::<Vec<_>>().join(", "));
-            found.extend(page_issues(&self.first_page(&jql, &[])?)?.iter().filter_map(&map));
+            found.extend(self.search_issues(&jql)?.iter().filter_map(&map));
         }
         for key in keys {
             if !found.iter().any(|t| key_of(t) == key) {
@@ -89,8 +85,7 @@ impl JiraTracker {
     }
 
     fn all_issues(&self, jql: &str) -> Result<Vec<TrackerTicket>> {
-        let issues = by_key_pages(jql, |q| self.first_page(q, &["--order-by", "key", "--reverse"]))?;
-        Ok(listed_tickets(&issues, |k| self.get(k)))
+        Ok(listed_tickets(&self.search_issues(jql)?, |k| self.get(k)))
     }
 
     /// Run `jira <args>` and return stdout on success (stderr on failure). The shared
@@ -346,7 +341,7 @@ impl Tracker for JiraTracker {
     }
 
     fn search(&self, jql: &str) -> Result<Vec<TicketDetail>> {
-        Ok(whole_page(&self.first_page(jql, &[])?, jql)?.iter().filter_map(|i| self.detail(i)).collect())
+        Ok(self.search_issues(jql)?.iter().filter_map(|i| self.detail(i)).collect())
     }
 
     fn search_terms(&self, terms: &[String]) -> Result<Vec<TicketDetail>> {
@@ -579,18 +574,27 @@ fn marked(text: &str, node: &serde_json::Value) -> String {
     }
 }
 
-/// The most issues jira-cli returns for one query: it never pages past the first.
+/// The most issues one page of Jira's search returns when it carries fields.
 const PAGE: usize = 100;
 
-/// A page's issues: jira-cli prints `{issues:[…]}` or a bare array.
-fn page_issues(json: &str) -> Result<Vec<serde_json::Value>> {
-    let mut v: serde_json::Value = serde_json::from_str(json)?;
-    let issues = if v.is_array() { v } else { v.get_mut("issues").map(serde_json::Value::take).unwrap_or_default() };
-    serde_json::from_value(issues).context("expected {issues:[...]} (or an array) from jira")
+const SEARCH_FIELDS: &[&str] =
+    &["summary", "status", "issuetype", "assignee", "parent", "issuelinks", "labels", "components", "priority", "fixVersions", "description"];
+
+fn token_pages(mut page: impl FnMut(Option<&str>) -> Result<serde_json::Value>) -> Result<Vec<serde_json::Value>> {
+    let (mut all, mut token) = (Vec::new(), None::<String>);
+    loop {
+        let mut v = page(token.as_deref())?;
+        let issues = v.get_mut("issues").map(serde_json::Value::take).context("jira search: a page with no issues")?;
+        all.extend(serde_json::from_value::<Vec<serde_json::Value>>(issues).context("jira search: issues isn't a list")?);
+        let last = v.get("isLast").and_then(|l| l.as_bool()) == Some(true);
+        let Some(next) = v.get("nextPageToken").and_then(|t| t.as_str()).filter(|_| !last).map(str::to_owned) else {
+            return Ok(all);
+        };
+        ensure!(token.as_deref() != Some(next.as_str()), "jira search handed back the same page token: it didn't page");
+        token = Some(next);
+    }
 }
 
-/// A search's issues, all of them: a full page may not be, and jira-cli can't read past it, so
-/// the query is refused rather than its matches cut short.
 /// The JQL for `search_terms`: open tickets, each term a phrase in the summary or the description,
 /// every term required. A hyphen reads as a space (Jira's text index splits on it); quotes and
 /// backslashes are dropped, as no text search needs them.
@@ -601,29 +605,6 @@ fn terms_jql(terms: &[String]) -> String {
         format!("(summary ~ \"\\\"{p}\\\"\" OR description ~ \"\\\"{p}\\\"\")")
     });
     std::iter::once("statusCategory != Done".to_string()).chain(clauses).collect::<Vec<_>>().join(" AND ")
-}
-
-fn by_key_pages(jql: &str, mut page: impl FnMut(&str) -> Result<String>) -> Result<Vec<serde_json::Value>> {
-    let (mut all, mut after) = (Vec::new(), None::<String>);
-    loop {
-        let query = after.as_ref().map_or_else(|| jql.to_string(), |k| format!("({jql}) AND key > {k}"));
-        let issues = page_issues(&page(&query)?)?;
-        let full = issues.len() >= PAGE;
-        let last = issues.last().and_then(|i| i["key"].as_str()).map(str::to_owned);
-        all.extend(issues);
-        if !full {
-            return Ok(all);
-        }
-        let last = last.with_context(|| format!("a page of {jql:?} ends on an issue with no key"))?;
-        ensure!(after.as_deref() != Some(last.as_str()), "jira returned {jql:?} up to {last} again: it didn't page past it");
-        after = Some(last);
-    }
-}
-
-fn whole_page(json: &str, jql: &str) -> Result<Vec<serde_json::Value>> {
-    let issues = page_issues(json)?;
-    ensure!(issues.len() < PAGE, "{PAGE} or more tickets match {jql:?}, and jira-cli reads only the first {PAGE}: narrow the query");
-    Ok(issues)
 }
 
 fn listed_tickets(issues: &[serde_json::Value], one: impl Fn(&TicketKey) -> Result<TrackerTicket>) -> Vec<TrackerTicket> {
@@ -774,38 +755,32 @@ mod tests {
     use super::*;
 
     fn parse_page(json: &str) -> Result<Vec<TrackerTicket>> {
-        Ok(page_issues(json)?.iter().filter_map(issue_to_ticket).collect())
+        let v: serde_json::Value = serde_json::from_str(json)?;
+        let issues = v.as_array().or_else(|| v["issues"].as_array()).context("no issues")?;
+        Ok(issues.iter().filter_map(issue_to_ticket).collect())
     }
 
-    fn epic<'a>(children: &'a [(u32, &'a str)]) -> impl FnMut(&str) -> Result<String> + 'a {
-        move |jql: &str| {
-            let after = jql.rsplit_once("AND key > PROJ-").map_or(0, |(_, n)| n.parse::<u32>().unwrap());
-            let page: Vec<_> = children
-                .iter()
-                .filter(|(n, _)| *n > after)
-                .take(PAGE)
-                .map(|(n, who)| serde_json::json!({ "key": format!("PROJ-{n}"), "fields": { "summary": "c", "status": { "name": "To Do" }, "assignee": { "displayName": who } } }))
-                .collect();
-            Ok(serde_json::Value::Array(page).to_string())
+    fn epic(children: &[u32]) -> impl FnMut(Option<&str>) -> Result<serde_json::Value> + '_ {
+        move |token: Option<&str>| {
+            let from = token.map_or(0, |t| t.parse::<usize>().unwrap());
+            let page: Vec<_> = children[from..].iter().take(PAGE).map(|n| serde_json::json!({ "key": format!("PROJ-{n}"), "fields": { "summary": "c", "status": { "name": "To Do" } } })).collect();
+            let next = from + page.len();
+            Ok(match next < children.len() {
+                true => serde_json::json!({ "issues": page, "nextPageToken": next.to_string(), "isLast": false }),
+                false => serde_json::json!({ "issues": page, "isLast": true }),
+            })
         }
     }
 
     #[test]
-    fn a_query_past_one_page_is_read_whole_by_key() {
-        let mut children: Vec<(u32, &str)> = (1..=250).map(|n| (n, "me")).collect();
-        let read = |children: &[(u32, &str)]| -> Vec<TrackerTicket> {
-            by_key_pages("parent = PROJ-1000", epic(children)).unwrap().iter().filter_map(issue_to_ticket).collect()
-        };
-        let all = read(&children);
+    fn a_search_past_one_page_is_read_whole_by_its_page_tokens() {
+        let children: Vec<u32> = (1..=250).collect();
+        let all: Vec<TrackerTicket> = token_pages(epic(&children)).unwrap().iter().filter_map(issue_to_ticket).collect();
         assert_eq!(all.len(), 250, "every child, past the first {PAGE}");
         assert_eq!((all[0].key.0.as_str(), all[249].key.0.as_str()), ("PROJ-1", "PROJ-250"));
-
-        children[199].1 = "Morgan";
-        let again = read(&children);
-        assert_eq!(again.iter().find(|t| t.key.0 == "PROJ-200").unwrap().assignee.as_deref(), Some("Morgan"), "a re-read sees child 200 reassigned");
-
-        let exactly: Vec<(u32, &str)> = (1..=200).map(|n| (n, "me")).collect();
-        assert_eq!(read(&exactly).len(), 200, "a last full page ends on an empty one");
+        let exactly: Vec<u32> = (1..=200).collect();
+        assert_eq!(token_pages(epic(&exactly)).unwrap().len(), 200, "a full last page ends the search");
+        assert_eq!(token_pages(|_| Ok(serde_json::json!({ "issues": [] }))).unwrap().len(), 0, "no match: no issues, no error");
     }
 
     #[test]
@@ -826,11 +801,11 @@ mod tests {
     }
 
     #[test]
-    fn a_jira_that_wont_page_past_a_key_fails_instead_of_looping() {
-        let children: Vec<(u32, &str)> = (1..=150).map(|n| (n, "me")).collect();
-        let mut first = epic(&children);
-        let err = by_key_pages("parent = PROJ-1000", |_| first("parent = PROJ-1000")).unwrap_err().to_string();
-        assert!(err.contains("didn't page past it"), "{err}");
+    fn a_search_that_hands_back_its_token_fails_instead_of_looping() {
+        let stuck = |_: Option<&str>| Ok(serde_json::json!({ "issues": [{ "key": "PROJ-1" }], "nextPageToken": "t" }));
+        let err = token_pages(stuck).unwrap_err().to_string();
+        assert!(err.contains("didn't page"), "{err}");
+        assert!(token_pages(|_| Ok(serde_json::json!({ "total": 3 }))).is_err(), "a page with no issues is an error");
     }
 
     #[test]
@@ -883,16 +858,6 @@ mod tests {
         assert_eq!(d.location, "https://example.atlassian.net/browse/PROJ-7");
         assert_eq!(d.ticket.labels, vec!["fleet-proposed".to_string()]);
         assert_eq!(d.ticket.blocked_by, vec![TicketKey("PROJ-3".into())], "view --raw spells it `issuelinks`");
-    }
-
-    #[test]
-    fn a_search_reads_one_page_and_refuses_a_full_one() {
-        let page = |n: usize| serde_json::json!({ "issues": vec![serde_json::json!({ "key": "PROJ-1" }); n] }).to_string();
-        assert_eq!(whole_page(&page(PAGE - 1), "text ~ x").unwrap().len(), PAGE - 1);
-        assert_eq!(whole_page("[]", "text ~ x").unwrap().len(), 0);
-        let full = whole_page(&page(PAGE), "text ~ x").unwrap_err().to_string();
-        assert!(full.contains("narrow the query"), "{full}");
-        assert!(page_issues(r#"{"total": 3}"#).is_err() && page_issues(r#""no""#).is_err());
     }
 
     #[test]
