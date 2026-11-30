@@ -25,6 +25,8 @@ pub struct Config {
     pub reconcile_secs: u64,
     /// How long a convoy rests between captain passes, counted from the last captain's finish.
     pub captain_sleep_secs: u64,
+    /// How long a navigated convoy rests between navigator passes, counted from the last one's finish.
+    pub navigator_sleep_secs: u64,
     /// How many boatswains may sit at once, each grooming a ticket its captain held as not Ready:
     /// -1 = no cap, 0 = none convened.
     pub boatswains: i64,
@@ -185,6 +187,7 @@ impl Default for Config {
             sync_secs: 300,
             reconcile_secs: 60,
             captain_sleep_secs: 900,
+            navigator_sleep_secs: 3600,
             boatswains: 3,
             lookouts: 3,
             self_lookouts: -1,

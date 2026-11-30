@@ -114,6 +114,7 @@ pub trait ConvoyRepo {
     /// Delegate the convoy's rulings to its captain, or take them back. Appends `ConvoyDelegated`;
     /// no-op (no event) if unchanged.
     fn set_delegation(&self, key: &ConvoyKey, on: bool, at: &str) -> Result<()>;
+    fn set_navigation(&self, key: &ConvoyKey, on: bool, at: &str) -> Result<()>;
     fn goal(&self, key: &ConvoyKey) -> Result<Option<TicketKey>>;
     /// Close a convoy (the captain's "all delivered" judgment) — sets `ended_at`, which
     /// reconcile reads to reap the captain. Appends `ConvoyClosed`.

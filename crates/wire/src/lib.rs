@@ -55,6 +55,8 @@ pub struct ConvoyCmd {
     pub standing: bool,
     #[serde(default)]
     pub delegation: Option<bool>,
+    #[serde(default)]
+    pub navigation: Option<bool>,
     /// Sent by its captain: a close it signs off, refused on a standing convoy.
     #[serde(default)]
     pub captain: bool,
@@ -362,6 +364,8 @@ pub struct TicketTextCmd {
     pub case: Option<i64>,
     #[serde(default)]
     pub amendment: Option<i64>,
+    #[serde(default)]
+    pub navigator: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

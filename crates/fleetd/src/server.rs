@@ -351,7 +351,7 @@ fn handle_convoy(request: &str, cmds: &Sender<Command>, open: bool) -> String {
         Err(e) => return http_response("400 Bad Request", "text/plain", &e.to_string()),
     };
     if open {
-        return relay(cmds, |reply| Command::OpenConvoy { key, title: dto.title, plan: dto.plan, goal, standing: dto.standing, delegation: dto.delegation, reply });
+        return relay(cmds, |reply| Command::OpenConvoy { key, title: dto.title, plan: dto.plan, goal, standing: dto.standing, delegation: dto.delegation, navigation: dto.navigation, reply });
     }
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     if cmds.send(Command::CloseConvoy { key, captain: dto.captain, reply: reply_tx }).is_err() {
@@ -951,8 +951,8 @@ fn handle_ticket_edit(request: &str, cmds: &Sender<Command>) -> String {
     };
     let amend = match dto.captain.as_deref().map(ConvoyKey::parse).transpose() {
         Ok(Some(captain)) => match dto.why.filter(|w| !w.trim().is_empty()) {
-            Some(why) => Some(crate::scheduler::Amend { captain, why, case: dto.case.map(domain::CaseId) }),
-            None => return http_response("400 Bad Request", "text/plain", "a captain's edit says why (--why)"),
+            Some(why) => Some(crate::scheduler::Amend { captain, why, case: dto.case.map(domain::CaseId), by: if dto.navigator { CrewKind::Navigator } else { CrewKind::Captain } }),
+            None => return http_response("400 Bad Request", "text/plain", "an in-convoy edit says why (--why)"),
         },
         Ok(None) => None,
         Err(e) => return http_response("400 Bad Request", "text/plain", &e.to_string()),

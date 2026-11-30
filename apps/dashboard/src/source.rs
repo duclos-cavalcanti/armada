@@ -205,7 +205,7 @@ impl Fleet {
             match session.kind {
                 CrewKind::Worker => workers.push(cog(session)?),
                 CrewKind::Hand => hands.push(cog(session)?),
-                CrewKind::Captain | CrewKind::Lookout => crew.push(cog(session)?),
+                CrewKind::Captain | CrewKind::Navigator | CrewKind::Lookout => crew.push(cog(session)?),
                 CrewKind::Sailor | CrewKind::Admiral => {}
                 CrewKind::Boatswain => {
                     if let Some(t) = session.ticket.clone() {
@@ -536,6 +536,7 @@ mod tests {
             goal: None,
             standing: false,
             delegation: false,
+            navigation: false,
         }
     }
 

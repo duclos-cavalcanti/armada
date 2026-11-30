@@ -32,7 +32,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc status   --cog <kind> [--ticket <KEY-N>|--convoy <KEY>] --state <state> [--last-action <text>]\n  \
      fleetc dispatch --ticket <KEY-N> --ac <summary> [--hand] [--fork-from <ref>] [--worktree <path>] [--park-at <where>]\n  \
      fleetc hand     [--worktree <path>]   (ticketless operator-driven hand in a worktree; defaults to cwd)\n  \
-     fleetc convoy   open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] | close [<KEY>]   (the plan ties its tickets together; the goal proves its outcome, and its critical path is all it waits on; standing: fleet-wide work, never delivered; delegation: its captain rules each confirmed escalation, referring to you only what has no way out; re-opening keeps what you leave out; a teammate's ticket in the epic is an ally: never dispatched, still a blocker)\n  \
+     fleetc convoy   open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] [--navigation on|off] | close [<KEY>]   (the plan ties its tickets together; the goal proves its outcome, and its critical path is all it waits on; standing: fleet-wide work, never delivered; delegation: its captain rules each confirmed escalation, referring to you only what has no way out; navigation: a navigator keeps its critical path groomed, a pass every navigator_sleep_secs; re-opening keeps what you leave out; a teammate's ticket in the epic is an ally: never dispatched, still a blocker)\n  \
      fleetc convoy   add <KEY> <KEY-N> [--hand] | remove <KEY> <KEY-N>   (a ticket joins the convoy — its only one, for a hand with --hand — or an added one leaves; only one that's yours or nobody's, assigned to you: a teammate's is refused NOT-OURS)\n  \
      fleetc convoy   list | plan [<KEY>] [--history]   (the active convoys + their open tickets | a convoy's plan; --history: each change as a diff)\n  \
      fleetc anchor   <KEY-N> [--reason <why>] [--not-ready]   (hold everything on it: off the frontier, its cogs stopped, its MR disarmed + drafted; --not-ready: a captain's Ready check failed it, and a boatswain is convened to groom it)\n  \
@@ -186,7 +186,7 @@ fn status(args: &[String]) -> Result<()> {
     let kind = CrewKind::parse(&cog).ok_or_else(|| anyhow!("invalid --cog: {cog}"))?;
     // The cog's own key fills in: a captain's convoy, a ticketed cog's ticket, a lookout's MR.
     let (ticket, convoy, iid) = match kind {
-        CrewKind::Captain => (ticket, convoy.or_else(|| own("FLEET_CONVOY")), None),
+        CrewKind::Captain | CrewKind::Navigator => (ticket, convoy.or_else(|| own("FLEET_CONVOY")), None),
         CrewKind::Lookout => (ticket, convoy, own("FLEET_SHIP").and_then(|s| s.parse().ok())),
         _ => (ticket.or_else(|| own("FLEET_TICKET")), convoy, None),
     };
@@ -271,10 +271,18 @@ fn hand(args: &[String]) -> Result<()> {
 /// next tick), or the operator retiring a standing one. `fleetc convoy add|remove <KEY> <KEY-N>` — a ticket joins the
 /// convoy beyond its epic's children (one convoy per ticket), or an added one leaves; `add --hand`
 /// marks it for a hand (without: for a worker).
+fn on_off(v: &str, flag: &str) -> Result<bool> {
+    match v {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        v => bail!("{flag} takes on or off, not {v}"),
+    }
+}
+
 fn convoy(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("open") => {
-            let (mut key, mut title, mut plan, mut goal, mut standing, mut delegation) = (None, None, None, None, false, None);
+            let (mut key, mut title, mut plan, mut goal, mut standing, mut delegation, mut navigation) = (None, None, None, None, false, None, None);
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 let mut take = || it.next().cloned().ok_or_else(|| anyhow!("{a} needs a value"));
@@ -283,24 +291,19 @@ fn convoy(args: &[String]) -> Result<()> {
                     "--plan" => plan = Some(plan_text(&take()?)?),
                     "--goal" => goal = Some(ticket_key(&take()?, "convoy open --goal")?),
                     "--standing" => standing = true,
-                    "--delegation" => {
-                        delegation = Some(match take()?.as_str() {
-                            "on" => true,
-                            "off" => false,
-                            v => bail!("--delegation takes on or off, not {v}"),
-                        })
-                    }
+                    "--delegation" => delegation = Some(on_off(&take()?, "--delegation")?),
+                    "--navigation" => navigation = Some(on_off(&take()?, "--navigation")?),
                     other => key = Some(other.to_string()),
                 }
             }
             let key = convoy_key(&key.ok_or_else(|| anyhow!("convoy open needs <KEY>"))?, "convoy open")?;
-            post_and_print("/convoy-open", &wire::ConvoyCmd { key, title, plan, goal, standing, delegation, captain: false })
+            post_and_print("/convoy-open", &wire::ConvoyCmd { key, title, plan, goal, standing, delegation, navigation, captain: false })
         }
         Some("close") => {
             let key = args.get(1).cloned().or_else(|| own("FLEET_CONVOY")).ok_or_else(|| anyhow!("convoy close needs <KEY>"))?;
             let key = convoy_key(&key, "convoy close")?;
             let captain = captain_convoy().is_some();
-            submit("/convoy-close", &wire::ConvoyCmd { key, title: None, plan: None, goal: None, standing: false, delegation: None, captain })
+            submit("/convoy-close", &wire::ConvoyCmd { key, title: None, plan: None, goal: None, standing: false, delegation: None, navigation: None, captain })
         }
         Some(verb @ ("add" | "remove")) => {
             let hand = verb == "add" && args.iter().any(|a| a == "--hand");
@@ -316,7 +319,7 @@ fn convoy(args: &[String]) -> Result<()> {
             let key = args[1..].iter().find(|a| *a != "--history").cloned().or_else(|| own("FLEET_CONVOY"));
             convoy_plan(&convoy_key(&key.ok_or_else(|| anyhow!("convoy plan needs <KEY>"))?, "convoy plan")?, history)
         }
-        _ => bail!("usage: fleetc convoy open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] | close [<KEY>] | add <KEY> <KEY-N> [--hand] | remove <KEY> <KEY-N> | list | plan [<KEY>] [--history]"),
+        _ => bail!("usage: fleetc convoy open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] [--navigation on|off] | close [<KEY>] | add <KEY> <KEY-N> [--hand] | remove <KEY> <KEY-N> | list | plan [<KEY>] [--history]"),
     }
 }
 
@@ -337,7 +340,7 @@ fn convoy_list() -> Result<()> {
                 })
                 .collect();
             let title = c.title.unwrap_or_default();
-            let marks: String = [(c.standing, " (standing)"), (c.delegation, " (delegated)")].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
+            let marks: String = [(c.standing, " (standing)"), (c.delegation, " (delegated)"), (c.navigation, " (navigated)")].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
             (c.no, c.key.0, format!("{title}{marks}"), tickets)
         })
         .collect();
@@ -918,6 +921,9 @@ fn render_convoy_table(json: &str) -> Result<String> {
     if v["delegation"] == true {
         out.insert_str(0, "delegated: its captain rules its confirmed escalations\n");
     }
+    if v["navigation"] == true {
+        out.insert_str(0, "navigated: a navigator keeps its critical path groomed\n");
+    }
     out += &format!("{:<12} {:<12} {:<8} {:<10} {:<8} {:<8} {}\n", "TICKET", "STATUS", "CLASS", "DISPATCH", "COG", "SHIP", "WAITING");
     for t in tickets {
         out += &format!(
@@ -1062,11 +1068,11 @@ fn validate_cog_target(t: &wire::CogTarget, verb: &str) -> Result<()> {
                 bail!("{verb} --cog {cog}: --convoy is not valid — use --ticket");
             }
         }
-        "captain" => {
-            let c = convoy.ok_or_else(|| anyhow!("{verb} --cog captain needs --convoy <KEY>"))?;
+        "captain" | "navigator" => {
+            let c = convoy.ok_or_else(|| anyhow!("{verb} --cog {cog} needs --convoy <KEY>"))?;
             convoy_key(c, verb)?;
             if ticket.is_some() {
-                bail!("{verb} --cog captain: --ticket is not valid — use --convoy");
+                bail!("{verb} --cog {cog}: --ticket is not valid — use --convoy");
             }
         }
         "lookout" => {
@@ -1215,7 +1221,7 @@ fn matches_target(s: &domain::Session, t: &wire::CogTarget, ship: Option<&domain
         CrewKind::Worker | CrewKind::Sailor | CrewKind::Hand | CrewKind::Admiral | CrewKind::Boatswain => {
             s.ticket.as_ref().map(|k| &k.0) == t.ticket.as_ref()
         }
-        CrewKind::Captain => s.convoy.as_ref().map(|k| &k.0) == t.convoy.as_ref(),
+        CrewKind::Captain | CrewKind::Navigator => s.convoy.as_ref().map(|k| &k.0) == t.convoy.as_ref(),
         CrewKind::Lookout => ship.is_none_or(|id| s.ship.as_ref() == Some(id)),
     }
 }
@@ -1711,10 +1717,10 @@ fn render_ticket(d: &serde_json::Value) -> String {
 /// `fleetc ticket new --title <t> --type <type> [--convoy <KEY>] [--blocked-by <KEY-N>]… [--body <text>|-]`
 /// — create a ticket in To Do; `--body -` reads the description from stdin. Prints the new key.
 fn ticket_new(args: &[String]) -> Result<()> {
-    if below_captain() {
+    if in_cog() && lane_convoy().is_none() {
         bail!("a cog doesn't file tickets — propose it for the operator: fleetc propose … (/fleet-propose)");
     }
-    post_and_print("/ticket-new", &wire::TicketNewCmd { captain: captain_convoy(), ..draft_flags(args, "ticket new")? })
+    post_and_print("/ticket-new", &wire::TicketNewCmd { captain: lane_convoy(), ..draft_flags(args, "ticket new")? })
 }
 
 /// The ticket-draft flags `ticket new` and `propose` share: `--title`, `--type`, `--convoy`,
@@ -1823,7 +1829,7 @@ fn amendments(args: &[String]) -> Result<()> {
         [flag, key] if flag == "--ticket" => Scope::Ticket(ticket_key(key, "amendments")?),
         [flag, key] if flag == "--convoy" => Scope::Convoy(convoy_key(key, "amendments")?),
         [flag] if flag == "--all" => Scope::Open,
-        [] => match (own("FLEET_TICKET"), captain_convoy()) {
+        [] => match (own("FLEET_TICKET"), lane_convoy()) {
             (Some(t), _) => Scope::Ticket(ticket_key(&t, "amendments (FLEET_TICKET)")?),
             (None, Some(c)) => Scope::Convoy(convoy_key(&c, "amendments (FLEET_CONVOY)")?),
             (None, None) => Scope::Open,
@@ -1988,7 +1994,7 @@ fn ticket_text(sub: &str, args: &[String]) -> Result<()> {
         points: None,
         priority: None,
         fix_versions: None,
-        captain: captain_convoy(),
+        captain: lane_convoy(),
     };
     let mut it = flags.iter();
     while let Some(flag) = it.next() {
@@ -2016,12 +2022,13 @@ fn ticket_text(sub: &str, args: &[String]) -> Result<()> {
     if body.is_none() && !has_fields {
         bail!("{usage}");
     }
-    let captain = captain_convoy();
+    let captain = lane_convoy();
     if let Some(body) = body {
         if sub == "edit" && captain.is_some() && why.is_none() {
-            bail!("a captain's edit says why it keeps the ticket's behaviour and spirit (--why), and names its case (--case)");
+            bail!("a captain's or navigator's edit says why it keeps the ticket's behaviour and spirit (--why)");
         }
-        submit(&format!("/ticket-{sub}"), &wire::TicketTextCmd { ticket: key, body, captain, why, case, amendment })?;
+        let navigator = is_navigator();
+        submit(&format!("/ticket-{sub}"), &wire::TicketTextCmd { ticket: key, body, captain, why, case, amendment, navigator })?;
     }
     if has_fields {
         submit("/ticket-fields", &fields)?;
@@ -2031,7 +2038,15 @@ fn ticket_text(sub: &str, args: &[String]) -> Result<()> {
 
 /// The convoy of the captain running fleetc (`FLEET_CONVOY`, no ticket of its own); `None` otherwise.
 fn captain_convoy() -> Option<String> {
+    (!is_navigator()).then(lane_convoy).flatten()
+}
+
+fn lane_convoy() -> Option<String> {
     own("FLEET_TICKET").is_none().then(|| own("FLEET_CONVOY")).flatten()
+}
+
+fn is_navigator() -> bool {
+    own("FLEET_COG").as_deref() == Some("navigator")
 }
 
 /// `fleetc ticket block|unblock <KEY-N> --by <KEY-N>` — add or remove the edge "the first ticket is
@@ -2039,7 +2054,7 @@ fn captain_convoy() -> Option<String> {
 fn ticket_link(sub: &str, args: &[String]) -> Result<()> {
     // Dropping a blocker reorders the line: the operator's call, the admiral's, or a captain's
     // within its convoy (fleetd holds it to its convoy), never a builder's.
-    if sub == "unblock" && in_cog() && captain_convoy().is_none() {
+    if sub == "unblock" && in_cog() && lane_convoy().is_none() {
         bail!("a cog doesn't remove a blocker — escalate it for the operator");
     }
     let verb = format!("ticket {sub}");
@@ -2061,7 +2076,7 @@ fn ticket_link(sub: &str, args: &[String]) -> Result<()> {
         _ => bail!("usage: fleetc ticket {sub} <KEY-N> {flag} <KEY-N>"),
     };
     let on = !sub.starts_with("un");
-    submit("/ticket-link", &wire::TicketLinkCmd { ticket, other, link, on, captain: captain_convoy() })
+    submit("/ticket-link", &wire::TicketLinkCmd { ticket, other, link, on, captain: lane_convoy() })
 }
 
 /// `fleetc ticket sprint <KEY-N>` — move the ticket into the active sprint; `backlog <KEY-N>` — back
@@ -2359,7 +2374,7 @@ mod tests {
         let export = root.join("snapshot.db");
         ledger::snapshot(&p.ledger(), &export.to_string_lossy()).unwrap();
         let v1 = "ALTER TABLE ship_snapshots DROP COLUMN total_threads; ALTER TABLE ship_snapshots DROP COLUMN blocked_by_json; \
-                  ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; PRAGMA user_version = 1;";
+                  ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE convoys DROP COLUMN navigation; PRAGMA user_version = 1;";
         assert!(std::process::Command::new("sqlite3").arg(&export).arg(v1).status().unwrap().success());
 
         import_into(&p, &export).unwrap();

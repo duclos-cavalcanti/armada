@@ -52,7 +52,7 @@ pub enum Command {
     RecordStatus { target: ControlTarget, state: CogState, last_action: Option<String>, polled: Option<domain::ShipSnapshot>, reply: UrlReply }, // → "ok", or its case's note
     Dispatch { order: Order, reply: Reply },
     LaunchHand { worktree_path: String, reply: Reply }, // ticketless operator-driven hand, no order
-    OpenConvoy { key: ConvoyKey, title: Option<String>, plan: Option<String>, goal: Option<TicketKey>, standing: bool, delegation: Option<bool>, reply: UrlReply },
+    OpenConvoy { key: ConvoyKey, title: Option<String>, plan: Option<String>, goal: Option<TicketKey>, standing: bool, delegation: Option<bool>, navigation: Option<bool>, reply: UrlReply },
     CloseConvoy { key: ConvoyKey, captain: bool, reply: Reply }, // `captain`: its own captain signs it off
     Anchor { target: ControlTarget, reply: Reply },
     Weigh { target: ControlTarget, reply: Reply },
@@ -164,6 +164,7 @@ pub fn run(
                 dry_run,
                 healthy: health.as_ref().is_none_or(|c| crate::health::problems(c).is_empty()),
                 captain_sleep_secs: settings::captain_sleep_secs(&cfg, &ledger),
+                navigator_sleep_secs: settings::navigator_sleep_secs(&cfg, &ledger),
                 boatswains: settings::boatswains(&cfg, &ledger),
                 lookouts: settings::lookouts(&cfg, &ledger),
                 self_lookouts: settings::self_lookouts(&cfg, &ledger),
@@ -179,6 +180,7 @@ pub fn run(
                 groom_skill: cfg.groom_skill.clone(),
                 assess_skill: cfg.assess_skill.clone(),
                 create_skill: cfg.create_skill.clone(),
+                path_skill: cfg.path_skill.clone(),
                 provider: cfg.provider.clone(),
                 cogs: cfg.cogs.clone(),
                 providers: cfg.providers.clone(),
@@ -288,9 +290,10 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
                 .map_err(|e| e.to_string());
             let _ = reply.send(res);
         }
-        Command::OpenConvoy { key, title, plan, goal, standing, delegation, reply } => {
+        Command::OpenConvoy { key, title, plan, goal, standing, delegation, navigation, reply } => {
             let res = open_convoy(ledger, tracker, &key, title.as_deref(), plan.as_deref(), goal.as_ref(), standing)
                 .and_then(|said| delegation.map_or(Ok(()), |on| ledger.set_delegation(&key, on, &now_rfc3339())).map(|()| said))
+                .and_then(|said| navigation.map_or(Ok(()), |on| ledger.set_navigation(&key, on, &now_rfc3339())).map(|()| said))
                 .map_err(|e| e.to_string());
             let _ = reply.send(res);
         }
@@ -820,6 +823,7 @@ pub struct Amend {
     pub captain: ConvoyKey,
     pub why: String,
     pub case: Option<CaseId>,
+    pub by: CrewKind,
 }
 
 pub(crate) fn delegated(ledger: &Ledger, convoy: &ConvoyKey) -> Result<()> {
@@ -880,14 +884,14 @@ fn amend_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, desc
     tracker.edit(ticket, description)?;
     let diff = similar::TextDiff::from_lines(before.trim_end(), description.trim_end()).unified_diff().context_radius(2).to_string();
     let case = a.case.as_ref().map(|c| format!(", case #{}", c.0)).unwrap_or_default();
-    let note = format!("Amended by the captain of convoy {}{case}: {}\n\n```diff\n{}```", a.captain.0, a.why.trim(), diff);
+    let note = format!("Amended by the {} of convoy {}{case}: {}\n\n```diff\n{}```", a.by.as_str(), a.captain.0, a.why.trim(), diff);
     tracker.comment(ticket, &note)?;
     ledger.append(
         &now_rfc3339(),
         EventKind::TicketAmended,
         EntityKind::Ticket,
         &ticket.0,
-        &serde_json::json!({ "captain": a.captain.0, "case": a.case.as_ref().map(|c| c.0), "why": a.why, "diff": diff }),
+        &serde_json::json!({ "captain": a.captain.0, "by": a.by.as_str(), "case": a.case.as_ref().map(|c| c.0), "why": a.why, "diff": diff }),
     )?;
     Ok(())
 }
@@ -1238,8 +1242,9 @@ pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: boo
             confirmed,
         });
     }
-    let (standing, delegation) = ConvoyRepo::active(ledger)?.iter().find(|c| &c.key == convoy).map_or((false, false), |c| (c.standing, c.delegation));
-    Ok(ConvoyView { convoy: convoy.clone(), plan: ConvoyRepo::plan(ledger, convoy)?, goal, standing, delegation, tickets })
+    let (standing, delegation, navigation) =
+        ConvoyRepo::active(ledger)?.iter().find(|c| &c.key == convoy).map_or((false, false, false), |c| (c.standing, c.delegation, c.navigation));
+    Ok(ConvoyView { convoy: convoy.clone(), plan: ConvoyRepo::plan(ledger, convoy)?, goal, standing, delegation, navigation, tickets })
 }
 
 /// Compose a cog's work-packet from the ledger: its dispatch order, its open ship + the ship's
@@ -1281,6 +1286,7 @@ pub enum Verb {
 pub enum ControlTarget {
     Cog { cog: CrewKind, ticket: TicketKey }, // the homogeneous ticketed surface
     Captain { convoy: ConvoyKey },
+    Navigator { convoy: ConvoyKey },
     Lookout { iid: Option<i64> },
 }
 
@@ -1299,10 +1305,13 @@ impl ControlTarget {
                 let ticket = TicketKey::parse(&ticket).map_err(|e| e.to_string())?;
                 Ok(ControlTarget::Cog { cog, ticket })
             }
-            CrewKind::Captain => {
-                let convoy = t.convoy.ok_or_else(|| "--cog captain needs --convoy".to_string())?;
+            CrewKind::Captain | CrewKind::Navigator => {
+                let convoy = t.convoy.ok_or_else(|| format!("--cog {} needs --convoy", cog.as_str()))?;
                 let convoy = ConvoyKey::parse(&convoy).map_err(|e| e.to_string())?;
-                Ok(ControlTarget::Captain { convoy })
+                Ok(match cog {
+                    CrewKind::Captain => ControlTarget::Captain { convoy },
+                    _ => ControlTarget::Navigator { convoy },
+                })
             }
             CrewKind::Lookout => Ok(ControlTarget::Lookout { iid: t.iid }),
         }
@@ -1312,6 +1321,7 @@ impl ControlTarget {
         match self {
             ControlTarget::Cog { cog, .. } => *cog,
             ControlTarget::Captain { .. } => CrewKind::Captain,
+            ControlTarget::Navigator { .. } => CrewKind::Navigator,
             ControlTarget::Lookout { .. } => CrewKind::Lookout,
         }
     }
@@ -1320,7 +1330,7 @@ impl ControlTarget {
     fn key(&self) -> String {
         match self {
             ControlTarget::Cog { ticket, .. } => format!(" for {}", ticket.0),
-            ControlTarget::Captain { convoy } => format!(" for {}", convoy.0),
+            ControlTarget::Captain { convoy } | ControlTarget::Navigator { convoy } => format!(" for {}", convoy.0),
             ControlTarget::Lookout { iid: Some(iid) } => format!(" on !{iid}"),
             ControlTarget::Lookout { iid: None } => String::new(),
         }
@@ -1335,9 +1345,9 @@ fn live_sessions_for(ledger: &Ledger, target: &ControlTarget) -> Result<Vec<Sess
         ControlTarget::Cog { cog, ticket } => {
             live_cogs_on(ledger, ticket)?.into_iter().filter(|s| s.kind == *cog).collect()
         }
-        ControlTarget::Captain { convoy } => SessionRepo::live(ledger)?
+        ControlTarget::Captain { convoy } | ControlTarget::Navigator { convoy } => SessionRepo::live(ledger)?
             .into_iter()
-            .filter(|s| s.kind == CrewKind::Captain && s.convoy.as_ref() == Some(convoy))
+            .filter(|s| s.kind == target.kind() && s.convoy.as_ref() == Some(convoy))
             .collect(),
         ControlTarget::Lookout { iid } => {
             let ship = match iid {
@@ -1370,6 +1380,7 @@ fn control<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, target: &Contr
     match target {
         ControlTarget::Cog { cog, ticket } => control_cog(ledger, host, verb, *cog, ticket),
         ControlTarget::Captain { convoy } => control_captain(ledger, host, verb, convoy),
+        ControlTarget::Navigator { .. } => hold_sessions(ledger, host, verb, live_sessions_for(ledger, target)?),
         ControlTarget::Lookout { iid } => control_lookout(ledger, host, verb, *iid),
     }
 }
@@ -1404,7 +1415,8 @@ fn control_captain<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, convoy
         Verb::Anchor | Verb::Sink => ConvoyRepo::anchor(ledger, convoy, &now)?,
         Verb::Weigh => ConvoyRepo::weigh(ledger, convoy, &now)?,
     }
-    for s in live_sessions_for(ledger, &ControlTarget::Captain { convoy: convoy.clone() })? {
+    let navigator = ControlTarget::Navigator { convoy: convoy.clone() };
+    for s in live_sessions_for(ledger, &ControlTarget::Captain { convoy: convoy.clone() })?.into_iter().chain(live_sessions_for(ledger, &navigator)?) {
         signal(ledger, host, verb, &s)?;
     }
     Ok(())
@@ -1678,6 +1690,7 @@ mod tests {
         dry_run: false,
         healthy: true,
         captain_sleep_secs: 0,
+        navigator_sleep_secs: 0,
         boatswains: 0,
         lookouts: 1,
         self_lookouts: -1,
@@ -1693,6 +1706,7 @@ mod tests {
         groom_skill: None,
         assess_skill: None,
         create_skill: None,
+        path_skill: None,
         provider: String::new(),
         cogs: std::collections::BTreeMap::new(),
         providers: std::collections::BTreeMap::new(),
@@ -2030,7 +2044,7 @@ mod tests {
         let e = in_convoy(&db, &c9, &three).unwrap_err().to_string();
         assert!(e.contains("isn't in convoy PROJ-9"), "{e}");
 
-        let amend = Amend { captain: c9.clone(), why: "AC2 points at the blocker that owns it; behaviour kept".into(), case: Some(CaseId(12)) };
+        let amend = Amend { captain: c9.clone(), why: "AC2 points at the blocker that owns it; behaviour kept".into(), case: Some(CaseId(12)), by: CrewKind::Captain };
         amend_ticket(&db, &tracker, &one, "## ACs\n- AC2: as PROJ-2 delivers it\n", &amend).unwrap();
         let (on, note) = tracker.comments.borrow()[0].clone();
         assert_eq!(on, one);
@@ -2164,7 +2178,7 @@ mod tests {
         assert!(settle_amendment(&db, &AmendmentId(2), false, "", Some(&nine)).is_err(), "a refusal says why");
         assert!(settle_amendment(&db, &AmendmentId(2), true, "security", Some(&nine)).unwrap().contains("referred"));
 
-        let amend = Amend { captain: nine.clone(), why: "AC4 added, behaviour kept".into(), case: None };
+        let amend = Amend { captain: nine.clone(), why: "AC4 added, behaviour kept".into(), case: None, by: CrewKind::Captain };
         assert!(edit_ticket(&db, &tracker, &TicketKey("PROJ-3".into()), "## Outcome", Some(&amend), Some(&AmendmentId(2))).is_err(), "applied on its own ticket only");
         edit_ticket(&db, &tracker, &p2, "## Outcome\n- AC4", Some(&amend), Some(&AmendmentId(2))).unwrap();
         let done = db.amendment(&AmendmentId(2)).unwrap().unwrap();

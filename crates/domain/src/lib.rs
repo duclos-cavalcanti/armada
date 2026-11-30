@@ -88,7 +88,7 @@ id_newtype!(/// Monotonic event cursor (`GET /events?since=`).
 /// moved to the captain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CrewKind { Worker, Sailor, Hand, Captain, Lookout, Admiral, Boatswain }
+pub enum CrewKind { Worker, Sailor, Hand, Captain, Lookout, Admiral, Boatswain, Navigator }
 
 /// One named check of the fleet's health check, as `health_checked` records it (`payload.checks`):
 /// its group and name, what it checks, and how it stands. A `Fail` holds the lookouts; a `Warn`
@@ -157,6 +157,10 @@ pub enum AdmiralState { Escalated }
 #[serde(rename_all = "snake_case")]
 pub enum BoatswainState { Escalated }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigatorState { Done, Escalated }
+
 /// A crew member's self-reported state, typed per cog. The `reports` table stores the
 /// string (`as_str`); readers widen it back with the session's `kind` via `parse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +172,7 @@ pub enum CogState {
     Lookout(LookoutState),
     Admiral(AdmiralState),
     Boatswain(BoatswainState),
+    Navigator(NavigatorState),
 }
 
 /// A ticket's workflow status — a cached mirror of the tracker (re-synced,
@@ -209,7 +214,7 @@ pub enum EventKind {
     ShipOpened, ShipSynced, ShipMerged, ShipClosed,
     ShipRoundsReset, // retired with the sailor's round cap: kept to read the ledger's past events
     EscalationInspected, EscalationRuled, EscalationRecommended,
-    ConvoyOpened, ConvoyClosed, ConvoyPlanned, ConvoyGoalSet, ConvoyDelegated,
+    ConvoyOpened, ConvoyClosed, ConvoyPlanned, ConvoyGoalSet, ConvoyDelegated, ConvoyNavigated,
     SessionAnchored, SessionWeighed,
     ConvoyAnchored, ConvoyWeighed,
     LookoutAnchored, LookoutWeighed,
@@ -318,6 +323,8 @@ pub struct Convoy {
     /// escalations to its captain.
     #[serde(default)]
     pub delegation: bool,
+    #[serde(default)]
+    pub navigation: bool,
 }
 
 /// The goal and every ticket it waits on, through the `board`'s blocker edges, whatever their
@@ -394,6 +401,8 @@ pub struct ConvoyView {
     pub standing: bool,
     #[serde(default)]
     pub delegation: bool,
+    #[serde(default)]
+    pub navigation: bool,
     pub tickets: Vec<ConvoyTicketView>,
 }
 
@@ -1137,7 +1146,7 @@ impl Verdict {
 }
 
 impl CrewKind {
-    pub const ALL: [CrewKind; 7] = [
+    pub const ALL: [CrewKind; 8] = [
         CrewKind::Worker,
         CrewKind::Sailor,
         CrewKind::Hand,
@@ -1145,6 +1154,7 @@ impl CrewKind {
         CrewKind::Lookout,
         CrewKind::Admiral,
         CrewKind::Boatswain,
+        CrewKind::Navigator,
     ];
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -1155,6 +1165,7 @@ impl CrewKind {
             CrewKind::Lookout => "lookout",
             CrewKind::Admiral => "admiral",
             CrewKind::Boatswain => "boatswain",
+            CrewKind::Navigator => "navigator",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1166,6 +1177,7 @@ impl CrewKind {
             "lookout" => Some(Self::Lookout),
             "admiral" => Some(Self::Admiral),
             "boatswain" => Some(Self::Boatswain),
+            "navigator" => Some(Self::Navigator),
             _ => None,
         }
     }
@@ -1299,6 +1311,22 @@ impl BoatswainState {
     }
 }
 
+impl NavigatorState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NavigatorState::Done => "done",
+            NavigatorState::Escalated => "escalated",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "done" => Some(Self::Done),
+            "escalated" => Some(Self::Escalated),
+            _ => None,
+        }
+    }
+}
+
 impl CogState {
     /// Which cog this state belongs to (the enum variant carries it).
     pub fn cog(&self) -> CrewKind {
@@ -1310,6 +1338,7 @@ impl CogState {
             CogState::Lookout(_) => CrewKind::Lookout,
             CogState::Admiral(_) => CrewKind::Admiral,
             CogState::Boatswain(_) => CrewKind::Boatswain,
+            CogState::Navigator(_) => CrewKind::Navigator,
         }
     }
     pub fn as_str(&self) -> &'static str {
@@ -1321,6 +1350,7 @@ impl CogState {
             CogState::Lookout(s) => s.as_str(),
             CogState::Admiral(s) => s.as_str(),
             CogState::Boatswain(s) => s.as_str(),
+            CogState::Navigator(s) => s.as_str(),
         }
     }
     /// Widen a stored string back to a typed state, given the session's cog. The cog
@@ -1334,6 +1364,7 @@ impl CogState {
             CrewKind::Lookout => LookoutState::parse(s).map(CogState::Lookout),
             CrewKind::Admiral => AdmiralState::parse(s).map(CogState::Admiral),
             CrewKind::Boatswain => BoatswainState::parse(s).map(CogState::Boatswain),
+            CrewKind::Navigator => NavigatorState::parse(s).map(CogState::Navigator),
         }
     }
     /// A builder's happy terminal — MR open + reviewed, ready to hand to a sailor.
@@ -1349,6 +1380,7 @@ impl CogState {
             self,
             CogState::Sailor(SailorState::Sleeping)
                 | CogState::Captain(CaptainState::Done)
+                | CogState::Navigator(NavigatorState::Done)
                 | CogState::Lookout(LookoutState::Reviewed)
         )
     }
@@ -1362,6 +1394,7 @@ impl CogState {
                 | CogState::Lookout(LookoutState::Escalated)
                 | CogState::Admiral(AdmiralState::Escalated)
                 | CogState::Boatswain(BoatswainState::Escalated)
+                | CogState::Navigator(NavigatorState::Escalated)
         )
     }
     /// A DELIBERATE non-terminal hold (a wait on blockers, a pipeline or a review, an anchor).
@@ -1550,6 +1583,7 @@ impl EventKind {
             EventKind::ConvoyPlanned => "convoy_planned",
             EventKind::ConvoyGoalSet => "convoy_goal_set",
             EventKind::ConvoyDelegated => "convoy_delegated",
+            EventKind::ConvoyNavigated => "convoy_navigated",
             EventKind::SessionAnchored => "session_anchored",
             EventKind::SessionWeighed => "session_weighed",
             EventKind::ConvoyAnchored => "convoy_anchored",
@@ -1590,6 +1624,7 @@ impl EventKind {
             "convoy_planned" => Some(Self::ConvoyPlanned),
             "convoy_goal_set" => Some(Self::ConvoyGoalSet),
             "convoy_delegated" => Some(Self::ConvoyDelegated),
+            "convoy_navigated" => Some(Self::ConvoyNavigated),
             "session_anchored" => Some(Self::SessionAnchored),
             "session_weighed" => Some(Self::SessionWeighed),
             "convoy_anchored" => Some(Self::ConvoyAnchored),

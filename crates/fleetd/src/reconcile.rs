@@ -58,6 +58,8 @@ pub enum Action {
     StandDown { ticket: String, kind: String }, // dead COLD session (sailor) → end it; re-spawn on change. A boatswain too
     LaunchCaptain { convoy: String },          // active convoy with a pass of work + no live captain → launch
     StandDownCaptain { convoy: String },       // captain finished its pass / convoy gone → end its session
+    LaunchNavigator { convoy: String },
+    StandDownNavigator { convoy: String },
     LaunchSailor { ticket: String },           // open ship changed since last sweep → launch a sailor
     Cede { ticket: String },
     Capped { ticket: String, rulings: u64 },   // a sailor due, but the ticket needed max_rulings rulings → anchor + escalate it
@@ -70,7 +72,7 @@ pub enum Action {
 /// liveness). Pure (reads only). `cogs` carry liveness for the heal/terminal checks; `stacks` is
 /// the forge's capability (`Forge::stacks`) — without it, no STACKED spawn and no BLOCK.
 pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Result<Vec<Action>> {
-    let &Levers { captain_sleep_secs, boatswains, lookouts, self_lookouts, review_settle_secs, max_rulings, .. } = levers;
+    let &Levers { captain_sleep_secs, navigator_sleep_secs, boatswains, lookouts, self_lookouts, review_settle_secs, max_rulings, .. } = levers;
     let mut actions = Vec::new();
 
     // DISPATCH — iterate the order queue (intent). Spawn a CLEAN (all blockers terminal) ticket OR
@@ -332,6 +334,36 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
             || amended_since(ledger, &convoy.key, finished.as_deref())?;
         if !has_live_captain && due {
             actions.push(Action::LaunchCaptain { convoy: convoy.key.0.clone() });
+        }
+    }
+
+    // NAVIGATOR — a navigated convoy (`convoy open --navigation on`) with a goal gets one, cold-looped
+    // like its captain: a pass over the critical path every `navigator_sleep_secs` from its last
+    // finish. STAND DOWN one that reported `done`, died, or whose convoy is no longer navigated;
+    // an escalated one waits in its pane for the operator. An operator anchor holds it.
+    let mut charted = Vec::new();
+    for cog in cogs {
+        if cog.session.kind != CrewKind::Navigator || cog.session.ended_at.is_some() {
+            continue;
+        }
+        let Some(convoy) = &cog.session.convoy else { continue };
+        let navigated = active.iter().any(|c| &c.key == convoy && c.navigation);
+        let done = ReportRepo::latest(ledger, &cog.session.id)?.is_some_and(|r| r.state.is_done());
+        if cog.session.anchored_at.is_none() && (done || cog.liveness == Liveness::Dead || !navigated) {
+            actions.push(Action::StandDownNavigator { convoy: convoy.0.clone() });
+            charted.push(convoy);
+        }
+    }
+    for convoy in active.iter().filter(|c| c.navigation && c.goal.is_some() && c.anchored_at.is_none() && !c.standing) {
+        let live = charted.contains(&&convoy.key)
+            || cogs.iter().any(|c| {
+                c.session.kind == CrewKind::Navigator
+                    && c.session.ended_at.is_none()
+                    && c.liveness != Liveness::Dead
+                    && c.session.convoy.as_ref() == Some(&convoy.key)
+            });
+        if !live && rested(ledger.last_navigator_finish(&convoy.key)?.as_deref(), navigator_sleep_secs) {
+            actions.push(Action::LaunchNavigator { convoy: convoy.key.0.clone() });
         }
     }
 
@@ -830,6 +862,7 @@ pub struct Levers {
     /// The last health check passed. A miss holds the lookouts: none launches until it passes again.
     pub healthy: bool,
     pub captain_sleep_secs: u64,
+    pub navigator_sleep_secs: u64,
     pub boatswains: i64,
     pub lookouts: i64,
     pub self_lookouts: i64,
@@ -853,6 +886,8 @@ pub struct Levers {
     pub assess_skill: Option<String>,
     /// The project's ticket-filing skill, handed to each captain and boatswain in `FLEET_CREATE_SKILL`.
     pub create_skill: Option<String>,
+    /// The project's critical-path analysis, handed to each navigator in `FLEET_PATH_SKILL`.
+    pub path_skill: Option<String>,
     /// `cfg.provider` — the fleet-wide default provider name.
     pub provider: String,
     /// `cfg.cogs` — a cog kind's provider override.
@@ -944,6 +979,21 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
             &levers.provider_env("captain"),
         ),
         Action::StandDownCaptain { convoy } => stand_down_captain(ledger, host, convoy),
+        Action::LaunchNavigator { convoy } => launch_convoy_cog(
+            ledger,
+            host,
+            project,
+            CrewKind::Navigator,
+            convoy,
+            &[
+                ("FLEET_PATH_SKILL", levers.path_skill.as_deref()),
+                ("FLEET_ASSESS_SKILL", levers.assess_skill.as_deref()),
+                ("FLEET_GROOM_SKILL", levers.groom_skill.as_deref()),
+                ("FLEET_CREATE_SKILL", levers.create_skill.as_deref()),
+            ],
+            &levers.provider_env("navigator"),
+        ),
+        Action::StandDownNavigator { convoy } => stand_down_convoy_cog(ledger, host, CrewKind::Navigator, convoy),
         Action::LaunchSailor { ticket } => launch_sailor(ledger, forge, host, ticket, None, &levers.provider_env("sailor")).map(drop),
         Action::Cede { ticket } => clear(ledger, host, project, ticket, false),
         Action::Capped { ticket, rulings } => capped(ledger, forge, host, ticket, *rulings, &levers.provider_env("sailor")),
@@ -1438,13 +1488,25 @@ fn stand_down<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str, kind: &st
 /// `TmuxHost` stays generic. `Ok(None)` from the `one_live_captain_per_convoy` lock means the slot
 /// is already held → a benign skip.
 fn launch_captain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, convoy: &str, skills: &[(&str, Option<&str>)], provider_env: &str) -> Result<()> {
-    let tmux_session = format!("captain-{convoy}");
+    launch_convoy_cog(ledger, host, project, CrewKind::Captain, convoy, skills, provider_env)
+}
+
+fn launch_convoy_cog<H: SessionHost>(
+    ledger: &Ledger,
+    host: &H,
+    project: &str,
+    kind: CrewKind,
+    convoy: &str,
+    skills: &[(&str, Option<&str>)],
+    provider_env: &str,
+) -> Result<()> {
+    let tmux_session = format!("{}-{convoy}", kind.as_str());
     let hid = new_session_id();
     let session_id = match SessionRepo::start(
         ledger,
         &Session {
             id: SessionId(0),
-            kind: CrewKind::Captain,
+            kind,
             ticket: None,
             convoy: Some(ConvoyKey(convoy.to_string())),
             worktree_path: project.to_string(),
@@ -1460,7 +1522,8 @@ fn launch_captain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, conv
         None => return Ok(()),
     };
 
-    let cmd = format!("{provider_env}{}FLEET_CONVOY={convoy} {}", skill_env(skills), launch_cmd("captain", Launch::Fresh(&hid)));
+    let cog = if kind == CrewKind::Captain { String::new() } else { format!("FLEET_COG={} ", kind.as_str()) };
+    let cmd = format!("{provider_env}{}{cog}FLEET_CONVOY={convoy} {}", skill_env(skills), launch_cmd(kind.as_str(), Launch::Fresh(&hid)));
     host.spawn(&tmux_session, Path::new(project), &cmd)?;
 
     ledger.append(
@@ -1468,7 +1531,7 @@ fn launch_captain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, conv
         EventKind::SessionStarted,
         EntityKind::Session,
         &session_id.0.to_string(),
-        &serde_json::json!({ "convoy": convoy, "kind": "captain" }),
+        &serde_json::json!({ "convoy": convoy, "kind": kind.as_str() }),
     )?;
     Ok(())
 }
@@ -1478,9 +1541,13 @@ fn launch_captain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, conv
 /// (best-effort — it may already be dead, a finish not an error). No Jira, no order: a captain owns
 /// neither. The trigger re-launches on the convoy's next pass worth of work.
 fn stand_down_captain<H: SessionHost>(ledger: &Ledger, host: &H, convoy: &str) -> Result<()> {
+    stand_down_convoy_cog(ledger, host, CrewKind::Captain, convoy)
+}
+
+fn stand_down_convoy_cog<H: SessionHost>(ledger: &Ledger, host: &H, kind: CrewKind, convoy: &str) -> Result<()> {
     let ckey = ConvoyKey(convoy.to_string());
     for session in SessionRepo::live(ledger)? {
-        if session.kind != CrewKind::Captain || session.convoy.as_ref() != Some(&ckey) {
+        if session.kind != kind || session.convoy.as_ref() != Some(&ckey) {
             continue;
         }
         SessionRepo::end(ledger, &session.id, &now_rfc3339())?;
@@ -1490,7 +1557,7 @@ fn stand_down_captain<H: SessionHost>(ledger: &Ledger, host: &H, convoy: &str) -
             EventKind::SessionEnded,
             EntityKind::Session,
             &session.id.0.to_string(),
-            &serde_json::json!({ "convoy": convoy, "kind": "captain", "reason": "stand_down" }),
+            &serde_json::json!({ "convoy": convoy, "kind": kind.as_str(), "reason": "stand_down" }),
         )?;
     }
     Ok(())
@@ -1871,6 +1938,7 @@ mod tests {
         dry_run: false,
         healthy: true,
         captain_sleep_secs: 0,
+        navigator_sleep_secs: 0,
         boatswains: 0,
         lookouts: 1,
         self_lookouts: -1,
@@ -1886,6 +1954,7 @@ mod tests {
         groom_skill: None,
         assess_skill: None,
         create_skill: None,
+        path_skill: None,
         provider: String::new(),
         cogs: std::collections::BTreeMap::new(),
         providers: std::collections::BTreeMap::new(),
@@ -1896,6 +1965,7 @@ mod tests {
         dry_run: true,
         healthy: true,
         captain_sleep_secs: 0,
+        navigator_sleep_secs: 0,
         boatswains: 0,
         lookouts: 1,
         self_lookouts: -1,
@@ -1911,6 +1981,7 @@ mod tests {
         groom_skill: None,
         assess_skill: None,
         create_skill: None,
+        path_skill: None,
         provider: String::new(),
         cogs: std::collections::BTreeMap::new(),
         providers: std::collections::BTreeMap::new(),
@@ -4738,6 +4809,78 @@ mod tests {
             "cmd was: {cmd}"
         );
         assert!(tracker.moves.borrow().is_empty());
+    }
+
+    fn navigated(db: &Ledger, on: bool, goal: bool) -> ConvoyKey {
+        let c = ConvoyKey("PROJ-100".into());
+        db.open(&c, None, false, "t1").unwrap();
+        convoy_ticket(db, "PROJ-1", "PROJ-100", TicketStatus::InProgress);
+        if goal {
+            db.set_goal(&c, &TicketKey("PROJ-1".into()), "t1").unwrap();
+        }
+        db.set_navigation(&c, on, "t1").unwrap();
+        c
+    }
+
+    fn navigator_cogs(plan: Vec<Action>) -> Vec<Action> {
+        plan.into_iter().filter(|a| matches!(a, Action::LaunchNavigator { .. } | Action::StandDownNavigator { .. })).collect()
+    }
+
+    #[test]
+    fn a_navigator_charts_only_a_navigated_convoy_with_a_goal_and_rests_between_passes() {
+        let launch = vec![Action::LaunchNavigator { convoy: "PROJ-100".into() }];
+        for (on, goal) in [(false, true), (true, false)] {
+            let db = db();
+            navigated(&db, on, goal);
+            assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "navigation {on}, goal {goal}: none");
+        }
+        let db = db();
+        let c = navigated(&db, true, true);
+        assert_eq!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()), launch, "off by default, on by the switch");
+
+        let pass = Session { kind: CrewKind::Navigator, tmux_session: "navigator-PROJ-100".into(), ..captain_cog("PROJ-100").session };
+        let id = SessionRepo::start(&db, &pass).unwrap().expect("session start");
+        SessionRepo::end(&db, &id, &now_rfc3339()).unwrap();
+        let rest = Levers { navigator_sleep_secs: 3600, ..LIVE };
+        assert!(navigator_cogs(plan(&db, &[], true, &rest).unwrap()).is_empty(), "resting after its pass");
+        ConvoyRepo::anchor(&db, &c, "t2").unwrap();
+        assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "an anchored convoy holds it");
+    }
+
+    #[test]
+    fn a_navigator_stands_down_when_done_dead_or_switched_off_but_waits_escalated() {
+        let db = db();
+        let c = navigated(&db, true, true);
+        let pass = Session { kind: CrewKind::Navigator, tmux_session: "navigator-PROJ-100".into(), ..captain_cog("PROJ-100").session };
+        let id = SessionRepo::start(&db, &pass).unwrap().expect("session start");
+        let cog = |liveness| Cog { session: Session { id: id.clone(), ..pass.clone() }, liveness };
+        let report = |state| ReportRepo::record(&db, &Report { session: id.clone(), state: CogState::Navigator(state), last_action: None, reported_at: now_rfc3339() }).unwrap();
+        let down = vec![Action::StandDownNavigator { convoy: "PROJ-100".into() }];
+
+        assert!(navigator_cogs(plan(&db, &[cog(Liveness::Active)], true, &LIVE).unwrap()).is_empty(), "mid-pass");
+        report(domain::NavigatorState::Escalated);
+        assert!(navigator_cogs(plan(&db, &[cog(Liveness::Quiet)], true, &LIVE).unwrap()).is_empty(), "escalated: it waits for the operator");
+        assert_eq!(navigator_cogs(plan(&db, &[cog(Liveness::Dead)], true, &LIVE).unwrap()), down, "dead");
+        report(domain::NavigatorState::Done);
+        assert_eq!(navigator_cogs(plan(&db, &[cog(Liveness::Active)], true, &LIVE).unwrap()), down, "done");
+        report(domain::NavigatorState::Escalated);
+        db.set_navigation(&c, false, "t2").unwrap();
+        assert_eq!(navigator_cogs(plan(&db, &[cog(Liveness::Active)], true, &LIVE).unwrap()), down, "switched off");
+    }
+
+    #[test]
+    fn a_navigator_launches_in_the_project_with_its_convoy_its_kind_and_the_projects_skills() {
+        let db = db();
+        navigated(&db, true, true);
+        let host = FakeHost::new();
+        let levers = Levers { path_skill: Some("assess-epic".into()), groom_skill: Some("groom-ticket".into()), ..LIVE };
+        execute(&Action::LaunchNavigator { convoy: "PROJ-100".into() }, &db, &FakeTracker::new(), &host, &FakeForge::new(), "/project", &levers).unwrap();
+        let (name, cwd, cmd) = host.spawned.borrow()[0].clone();
+        assert_eq!((name.as_str(), cwd.as_str()), ("navigator-PROJ-100", "/project"));
+        assert!(cmd.starts_with("FLEET_PATH_SKILL=assess-epic FLEET_GROOM_SKILL=groom-ticket FLEET_COG=navigator FLEET_CONVOY=PROJ-100 claude "), "{cmd}");
+        assert!(cmd.contains("--agent navigator"), "{cmd}");
+        execute(&Action::StandDownNavigator { convoy: "PROJ-100".into() }, &db, &FakeTracker::new(), &host, &FakeForge::new(), "/project", &levers).unwrap();
+        assert!(SessionRepo::live(&db).unwrap().is_empty());
     }
 
     #[test]

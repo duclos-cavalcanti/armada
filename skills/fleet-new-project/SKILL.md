@@ -93,6 +93,7 @@ poll_secs          = 5
 sync_secs          = 300
 reconcile_secs     = 60
 captain_sleep_secs = 900
+navigator_sleep_secs = 3600            # a navigated convoy's rest between navigator passes (convoy open --navigation on)
 boatswains         = 3
 lookouts           = 3
 self_lookouts      = -1                # lookouts on our own MRs, apart from the allies': -1 = no cap
