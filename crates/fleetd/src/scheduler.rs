@@ -13,12 +13,12 @@ use crate::tmux::TmuxHost;
 use crate::{context, now_rfc3339, reconcile, refloat, sync, Snapshot};
 use anyhow::{anyhow, bail, Context, Result};
 use domain::ports::{
-    CaseRepo, ConvoyRepo, EventLog, Forge, LookoutRepo, MemoryRepo, OrderRepo, ProposalRepo, ReportRepo, SessionHost, SessionRepo,
+    AmendmentRepo, CaseRepo, ConvoyRepo, EventLog, Forge, LookoutRepo, MemoryRepo, OrderRepo, ProposalRepo, ReportRepo, SessionHost, SessionRepo,
     InspectionRepo, ShipRepo, TicketRepo, Tracker,
 };
 use domain::{
     Classification, CogState, ConvoyKey, ConvoyTicketView, ConvoyView, CrewKind, EntityKind, EventKind, HandState, Inspection,
-    CaseId, Ruler, Ruling, TicketLabel, Verdict,
+    Amendment, AmendmentId, AmendmentOutcome, CaseId, Ruler, Ruling, TicketLabel, Verdict,
     LivenessThresholds, MrDraft, Order, Packet, Proposal, ProposalId, Proposed, Report, Session, Ship, ShipState, TicketDraft,
     TicketKey, TicketStatus, WorkerState,
 };
@@ -69,7 +69,9 @@ pub enum Command {
     Arm { ticket: TicketKey, reply: Reply }, // an action: arm the ticket's MR, unless held/blocked (forge)
     Moor { ticket: TicketKey, moored: bool, reply: Reply }, // keep its MR sailing but never armed, or cast it off
     LinkTicket { ticket: TicketKey, other: TicketKey, link: domain::TicketLink, on: bool, captain: Option<ConvoyKey>, reply: Reply }, // an action: add or remove a link (tracker, + ledger)
-    EditTicket { ticket: TicketKey, description: String, amend: Option<Amend>, reply: Reply }, // an action: replace its description (tracker)
+    EditTicket { ticket: TicketKey, description: String, amend: Option<Amend>, amendment: Option<AmendmentId>, reply: Reply }, // an action: replace its description (tracker)
+    FileAmendment { from: TicketKey, ticket: TicketKey, edit: String, threads: Vec<String>, reply: UrlReply },
+    SettleAmendment { id: AmendmentId, refer: bool, why: String, captain: Option<ConvoyKey>, reply: UrlReply },
     SetEpic { ticket: TicketKey, epic: ConvoyKey, reply: Reply }, // an action: move it under an epic (tracker, + ledger)
     Propose { from: Option<TicketKey>, proposed: Proposed, reply: UrlReply }, // hold a cog's proposal → its id
     AcceptProposal { id: ProposalId, convoy: Option<ConvoyKey>, captain: Option<ConvoyKey>, reply: UrlReply }, // an action: accept it → its key (a new one is filed)
@@ -377,12 +379,15 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
             let res = res.and_then(|()| link_ticket(ledger, tracker, &ticket, &other, link, on));
             let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
-        Command::EditTicket { ticket, description, amend, reply } => {
-            let res = match &amend {
-                Some(a) => amend_ticket(ledger, tracker, &ticket, &description, a),
-                None => tracker.edit(&ticket, &description),
-            };
+        Command::EditTicket { ticket, description, amend, amendment, reply } => {
+            let res = edit_ticket(ledger, tracker, &ticket, &description, amend.as_ref(), amendment.as_ref());
             let _ = reply.send(res.map_err(|e| format!("{e:#}")));
+        }
+        Command::FileAmendment { from, ticket, edit, threads, reply } => {
+            let _ = reply.send(file_amendment(ledger, tracker, from, ticket, edit, threads).map_err(|e| format!("{e:#}")));
+        }
+        Command::SettleAmendment { id, refer, why, captain, reply } => {
+            let _ = reply.send(settle_amendment(ledger, &id, refer, &why, captain.as_ref()).map_err(|e| format!("{e:#}")));
         }
         Command::SetEpic { ticket, epic, reply } => {
             let _ = reply.send(set_epic(ledger, tracker, &ticket, &epic).map_err(|e| format!("{e:#}")));
@@ -885,6 +890,63 @@ fn amend_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, desc
         &serde_json::json!({ "captain": a.captain.0, "case": a.case.as_ref().map(|c| c.0), "why": a.why, "diff": diff }),
     )?;
     Ok(())
+}
+
+fn file_amendment(ledger: &Ledger, tracker: &dyn Tracker, from: TicketKey, ticket: TicketKey, edit: String, threads: Vec<String>) -> Result<String> {
+    anyhow::ensure!(from != ticket, "{} can't amend itself: a change to its own ACs is an escalation", ticket.0);
+    anyhow::ensure!(!edit.trim().is_empty(), "an amendment carries the exact edit");
+    ensure_ticket(ledger, tracker, &ticket)?;
+    own(ledger, tracker, &ticket, false)?;
+    let base = tracker.read(&ticket)?.description;
+    let ask = Amendment {
+        id: AmendmentId(0),
+        from_ticket: from,
+        ticket: ticket.clone(),
+        edit,
+        threads,
+        base,
+        created_at: now_rfc3339(),
+        referred: None,
+        ended_at: None,
+        outcome: None,
+        reason: None,
+    };
+    let (id, replaced) = ledger.file(&ask)?;
+    let replaced = replaced.map(|r| format!(", replacing amendment {}", r.0)).unwrap_or_default();
+    Ok(format!("amendment {} on {}{replaced}: pending its convoy's captain", id.0, ticket.0))
+}
+
+fn edit_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, description: &str, amend: Option<&Amend>, amendment: Option<&AmendmentId>) -> Result<()> {
+    let applying = amendment.map(|id| open_amendment_on(ledger, id, ticket)).transpose()?;
+    match amend {
+        Some(a) => amend_ticket(ledger, tracker, ticket, description, a)?,
+        None => tracker.edit(ticket, description)?,
+    }
+    match applying {
+        Some(a) => ledger.settle_amendment(&a.id, AmendmentOutcome::Applied, amend.map_or("applied by the operator", |m| m.why.as_str()), &now_rfc3339()),
+        None => Ok(()),
+    }
+}
+
+fn open_amendment_on(ledger: &Ledger, id: &AmendmentId, ticket: &TicketKey) -> Result<Amendment> {
+    let a = ledger.amendment(id)?.filter(|a| a.ended_at.is_none()).ok_or_else(|| anyhow!("amendment {} isn't open", id.0))?;
+    anyhow::ensure!(&a.ticket == ticket, "amendment {} is on {}, not {}", id.0, a.ticket.0, ticket.0);
+    Ok(a)
+}
+
+fn settle_amendment(ledger: &Ledger, id: &AmendmentId, refer: bool, why: &str, captain: Option<&ConvoyKey>) -> Result<String> {
+    anyhow::ensure!(!why.trim().is_empty(), "say why (--why): it goes back to the reviewer's thread");
+    let a = ledger.amendment(id)?.filter(|a| a.ended_at.is_none()).ok_or_else(|| anyhow!("amendment {} isn't open", id.0))?;
+    match captain {
+        Some(c) => in_convoy(ledger, c, &a.from_ticket)?,
+        None => anyhow::ensure!(!refer, "the operator applies or refuses an amendment; only a captain refers one"),
+    }
+    if refer {
+        ledger.refer(id, why)?;
+        return Ok(format!("amendment {} on {} referred to the operator", id.0, a.ticket.0));
+    }
+    ledger.settle_amendment(id, AmendmentOutcome::Refused, why, &now_rfc3339())?;
+    Ok(format!("amendment {} on {} refused", id.0, a.ticket.0))
 }
 
 /// Add or remove a link between two tickets in the tracker. A blocking edge goes into the ledger
@@ -2075,6 +2137,41 @@ mod tests {
         assert!(blockers().is_empty(), "a relation never gates the line");
         link_ticket(&db, &tracker, &TicketKey("PROJ-404".into()), &one, domain::TicketLink::BlockedBy, true)
             .expect("off the board: the tracker's edge only, synced if it joins");
+    }
+
+    #[test]
+    fn an_amendment_is_filed_on_our_ticket_settled_by_its_convoys_captain_or_the_operator() {
+        let db = Ledger::in_memory().unwrap();
+        let mut from = tt("PROJ-1", TicketStatus::InQa);
+        from.convoy = Some(ConvoyKey("PROJ-9".into()));
+        let mut target = tt("PROJ-2", TicketStatus::Todo);
+        target.convoy = Some(ConvoyKey("PROJ-9".into()));
+        let tracker = FakeTracker::new(vec![from, target, tt("PROJ-3", TicketStatus::Todo)]);
+        sync::sync_board(&db, &tracker, "now").unwrap();
+        let (p1, p2, nine) = (TicketKey("PROJ-1".into()), TicketKey("PROJ-2".into()), ConvoyKey("PROJ-9".into()));
+        let file = |t: &TicketKey, edit: &str| file_amendment(&db, &tracker, p1.clone(), t.clone(), edit.into(), vec!["d1".into()]);
+
+        assert!(file(&p1, "add AC9").is_err(), "a ticket's own ACs are an escalation");
+        assert!(file(&p2, "  ").is_err());
+        file(&p2, "add AC4").unwrap();
+        assert!(file(&p2, "add AC4, widened").unwrap().contains("replacing amendment 1"));
+        let open = db.open_amendments().unwrap();
+        assert_eq!(open.iter().map(|a| (a.id.0, a.edit.as_str())).collect::<Vec<_>>(), [(2, "add AC4, widened")]);
+
+        let other = ConvoyKey("PROJ-8".into());
+        assert!(settle_amendment(&db, &AmendmentId(2), true, "security", Some(&other)).is_err(), "another convoy's captain");
+        assert!(settle_amendment(&db, &AmendmentId(2), true, "security", None).is_err(), "the operator applies or refuses");
+        assert!(settle_amendment(&db, &AmendmentId(2), false, "", Some(&nine)).is_err(), "a refusal says why");
+        assert!(settle_amendment(&db, &AmendmentId(2), true, "security", Some(&nine)).unwrap().contains("referred"));
+
+        let amend = Amend { captain: nine.clone(), why: "AC4 added, behaviour kept".into(), case: None };
+        assert!(edit_ticket(&db, &tracker, &TicketKey("PROJ-3".into()), "## Outcome", Some(&amend), Some(&AmendmentId(2))).is_err(), "applied on its own ticket only");
+        edit_ticket(&db, &tracker, &p2, "## Outcome\n- AC4", Some(&amend), Some(&AmendmentId(2))).unwrap();
+        let done = db.amendment(&AmendmentId(2)).unwrap().unwrap();
+        assert_eq!((done.outcome, done.reason.as_deref()), (Some(AmendmentOutcome::Applied), Some("AC4 added, behaviour kept")));
+
+        file(&p2, "add AC5").unwrap();
+        assert!(settle_amendment(&db, &AmendmentId(3), false, "AC5 changes the outcome", None).unwrap().contains("refused"));
     }
 
     #[test]

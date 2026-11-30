@@ -172,6 +172,8 @@ fn loop_route(method: Option<&str>, path: Option<&str>, request: &str, cmds: &Se
         (Some("POST"), Some("/ticket-epic")) => handle_ticket_epic(request, cmds),
         (Some("POST"), Some("/ticket-edit")) => handle_ticket_edit(request, cmds),
         (Some("POST"), Some("/propose")) => handle_propose(request, cmds),
+        (Some("POST"), Some("/amend")) => handle_amend(request, cmds),
+        (Some("POST"), Some("/amendment")) => handle_amendment(request, cmds),
         (Some("POST"), Some("/decommission")) => handle_decommission(request, cmds, false),
         (Some("POST"), Some("/recall")) => handle_decommission(request, cmds, true),
         (Some("POST"), Some("/proposal-accept")) => handle_proposal(request, cmds, true),
@@ -680,6 +682,27 @@ fn handle_propose(request: &str, cmds: &Sender<Command>) -> String {
     }
 }
 
+fn handle_amend(request: &str, cmds: &Sender<Command>) -> String {
+    let parsed = parse_body::<wire::AmendCmd>(request).and_then(|dto| {
+        if dto.edit.trim().is_empty() {
+            return Err(http_response("400 Bad Request", "text/plain", "an amendment carries the exact edit"));
+        }
+        Ok((parse_ticket(&dto.from_ticket)?, parse_ticket(&dto.ticket)?, dto.edit, dto.threads))
+    });
+    match parsed {
+        Ok((from, ticket, edit, threads)) => relay(cmds, |reply| Command::FileAmendment { from, ticket, edit, threads, reply }),
+        Err(r) => r,
+    }
+}
+
+fn handle_amendment(request: &str, cmds: &Sender<Command>) -> String {
+    let parsed = parse_body::<wire::AmendmentCmd>(request).and_then(|dto| Ok((parse_captain(dto.captain.clone())?, dto)));
+    match parsed {
+        Ok((captain, dto)) => relay(cmds, |reply| Command::SettleAmendment { id: domain::AmendmentId(dto.id), refer: dto.refer, why: dto.why, captain, reply }),
+        Err(r) => r,
+    }
+}
+
 /// `POST /decommission` — withdraw a ticket from the fleet for good — or `POST /recall` (`recall`):
 /// back to the backlog, its work forgotten. Reply with what was done.
 fn handle_decommission(request: &str, cmds: &Sender<Command>, recall: bool) -> String {
@@ -935,7 +958,8 @@ fn handle_ticket_edit(request: &str, cmds: &Sender<Command>) -> String {
         Err(e) => return http_response("400 Bad Request", "text/plain", &e.to_string()),
     };
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    if cmds.send(Command::EditTicket { ticket, description: dto.body, amend, reply: reply_tx }).is_err() {
+    let amendment = dto.amendment.map(domain::AmendmentId);
+    if cmds.send(Command::EditTicket { ticket, description: dto.body, amend, amendment, reply: reply_tx }).is_err() {
         return http_response("503 Service Unavailable", "text/plain", "writer unavailable");
     }
     match reply_rx.recv() {
@@ -1311,7 +1335,7 @@ mod tests {
             let refused = route("POST", here).expect(here);
             assert!(refused.starts_with("HTTP/1.1 400"), "{here} is answered here, its empty body refused: {refused}");
         }
-        for ledger_write in ["/status", "/launch", "/arm", "/moor", "/ticket-edit", "/ticket-link", "/ticket-epic", "/propose"] {
+        for ledger_write in ["/status", "/launch", "/arm", "/moor", "/ticket-edit", "/ticket-link", "/ticket-epic", "/propose", "/amend", "/amendment"] {
             assert!(route("POST", ledger_write).is_none(), "{ledger_write} goes to the loop");
         }
         let _ = std::fs::remove_file(&path);
@@ -1534,6 +1558,8 @@ mod tests {
                     | Command::Recommend { reply, .. }
                     | Command::Remember { reply, .. }
                     | Command::Forget { reply, .. }
+                    | Command::FileAmendment { reply, .. }
+                    | Command::SettleAmendment { reply, .. }
                     | Command::DropProposal { reply, .. } => { let _ = reply.send(Err("n/a".into())); }
                     Command::LinkTicket { reply, .. }
                     | Command::EditTicket { reply, .. }
@@ -1593,6 +1619,8 @@ mod tests {
                     | Command::Recommend { reply, .. }
                     | Command::Remember { reply, .. }
                     | Command::Forget { reply, .. }
+                    | Command::FileAmendment { reply, .. }
+                    | Command::SettleAmendment { reply, .. }
                     | Command::DropProposal { reply, .. } => { let _ = reply.send(Err("n/a".into())); }
                     Command::LinkTicket { reply, .. }
                     | Command::EditTicket { reply, .. }

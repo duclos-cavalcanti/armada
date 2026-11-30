@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use domain::ports::{
-    CaseRepo, ConvoyRepo, EventLog, InspectionRepo, LookoutRepo, MemoryRepo, OrderRepo, ProposalRepo, ReportRepo,
+    AmendmentRepo, CaseRepo, ConvoyRepo, EventLog, InspectionRepo, LookoutRepo, MemoryRepo, OrderRepo, ProposalRepo, ReportRepo,
     SessionRepo, ShipRepo, TicketRepo,
 };
 use domain::*;
@@ -2398,6 +2398,82 @@ impl ProposalRepo for Ledger {
     }
 }
 
+fn row_to_amendment(r: &rusqlite::Row) -> rusqlite::Result<Amendment> {
+    let threads: Vec<String> = serde_json::from_str(&r.get::<_, String>("threads_json")?)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into()))?;
+    let outcome = r.get::<_, Option<String>>("outcome")?.map(|o| require(AmendmentOutcome::parse(&o), 0, "amendment outcome")).transpose()?;
+    Ok(Amendment {
+        id: AmendmentId(r.get("id")?),
+        from_ticket: ticket_key(r.get("from_ticket")?)?,
+        ticket: ticket_key(r.get("ticket")?)?,
+        edit: r.get("edit")?,
+        threads,
+        base: r.get("base")?,
+        created_at: r.get("created_at")?,
+        referred: r.get("referred")?,
+        ended_at: r.get("ended_at")?,
+        outcome,
+        reason: r.get("reason")?,
+    })
+}
+
+impl AmendmentRepo for Ledger {
+    fn file(&self, a: &Amendment) -> Result<(AmendmentId, Option<AmendmentId>)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let replaced: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM amendments WHERE ticket = ?1 AND from_ticket = ?2 AND ended_at IS NULL",
+                params![a.ticket.0, a.from_ticket.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(old) = replaced {
+            tx.execute(
+                "UPDATE amendments SET ended_at = ?2, outcome = 'replaced', reason = 'a newer ask replaced it' WHERE id = ?1",
+                params![old, a.created_at],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO amendments(from_ticket, ticket, edit, threads_json, base, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![a.from_ticket.0, a.ticket.0, a.edit, serde_json::to_string(&a.threads)?, a.base, a.created_at],
+        )?;
+        let id = AmendmentId(tx.last_insert_rowid());
+        tx.commit()?;
+        Ok((id, replaced.map(AmendmentId)))
+    }
+
+    fn amendment(&self, id: &AmendmentId) -> Result<Option<Amendment>> {
+        Ok(self.conn.query_row("SELECT * FROM amendments WHERE id = ?1", params![id.0], row_to_amendment).optional()?)
+    }
+
+    fn amendments_from(&self, ticket: &TicketKey) -> Result<Vec<Amendment>> {
+        let mut stmt = self.conn.prepare("SELECT * FROM amendments WHERE from_ticket = ?1 ORDER BY id")?;
+        let rows = stmt.query_map(params![ticket.0], row_to_amendment)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn open_amendments(&self) -> Result<Vec<Amendment>> {
+        let mut stmt = self.conn.prepare("SELECT * FROM amendments WHERE ended_at IS NULL ORDER BY id")?;
+        let rows = stmt.query_map([], row_to_amendment)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn refer(&self, id: &AmendmentId, why: &str) -> Result<()> {
+        let n = self.conn.execute("UPDATE amendments SET referred = ?2 WHERE id = ?1 AND ended_at IS NULL", params![id.0, why.trim()])?;
+        anyhow::ensure!(n == 1, "amendment {} isn't open", id.0);
+        Ok(())
+    }
+
+    fn settle_amendment(&self, id: &AmendmentId, outcome: AmendmentOutcome, reason: &str, at: &str) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE amendments SET ended_at = ?2, outcome = ?3, reason = ?4 WHERE id = ?1 AND ended_at IS NULL",
+            params![id.0, at, outcome.as_str(), reason.trim()],
+        )?;
+        anyhow::ensure!(n == 1, "amendment {} isn't open", id.0);
+        Ok(())
+    }
+}
+
 // ── memory (the operator's standing decisions) ───────────────────────────────────
 
 /// One memory entry as its row holds it: (id, kind, what, when, then, why, ruling).
@@ -2932,6 +3008,39 @@ mod repo_tests {
         db.open(&ConvoyKey("PROJ-050".into()), None, false, "t6").unwrap();
         let order: Vec<i64> = db.active().unwrap().iter().map(|c| c.no).collect();
         assert_eq!(order, [1, 2, 3, 4], "listed by number, not by key");
+    }
+
+    #[test]
+    fn a_newer_amendment_replaces_the_open_one_and_each_settles_once() {
+        let db = db_with("PROJ-1");
+        TicketRepo::upsert(&db, &Ticket { key: TicketKey("PROJ-2".into()), ..TicketRepo::get(&db, &TicketKey("PROJ-1".into())).unwrap().unwrap() }).unwrap();
+        let ask = |edit: &str, at: &str| Amendment {
+            id: AmendmentId(0),
+            from_ticket: TicketKey("PROJ-1".into()),
+            ticket: TicketKey("PROJ-2".into()),
+            edit: edit.into(),
+            threads: vec!["d1".into()],
+            base: "## Outcome".into(),
+            created_at: at.into(),
+            referred: None,
+            ended_at: None,
+            outcome: None,
+            reason: None,
+        };
+        let (first, none) = db.file(&ask("add AC4", "t1")).unwrap();
+        assert_eq!(none, None);
+        let (second, replaced) = db.file(&ask("add AC4, widened", "t2")).unwrap();
+        assert_eq!(replaced, Some(first.clone()), "one open per ticket and source");
+        assert_eq!(db.amendment(&first).unwrap().unwrap().outcome, Some(AmendmentOutcome::Replaced));
+        assert_eq!(db.open_amendments().unwrap().iter().map(|a| a.edit.as_str()).collect::<Vec<_>>(), ["add AC4, widened"]);
+
+        db.refer(&second, "touches security").unwrap();
+        db.settle_amendment(&second, AmendmentOutcome::Applied, "AC4 added", "t3").unwrap();
+        let done = db.amendment(&second).unwrap().unwrap();
+        assert_eq!((done.referred.as_deref(), done.outcome, done.threads), (Some("touches security"), Some(AmendmentOutcome::Applied), vec!["d1".to_string()]));
+        assert!(db.settle_amendment(&second, AmendmentOutcome::Refused, "late", "t4").is_err(), "settled once");
+        assert!(db.refer(&second, "again").is_err());
+        assert_eq!(db.amendments_from(&TicketKey("PROJ-1".into())).unwrap().len(), 2);
     }
 
     #[test]

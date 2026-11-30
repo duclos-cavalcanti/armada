@@ -76,6 +76,7 @@ id_newtype!(SessionId, i64);
 id_newtype!(ShipId, i64);
 id_newtype!(ProposalId, i64);
 id_newtype!(CaseId, i64);
+id_newtype!(AmendmentId, i64);
 id_newtype!(/// Monotonic event cursor (`GET /events?since=`).
             Seq, i64);
 
@@ -795,6 +796,43 @@ impl TicketFields {
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmendmentOutcome {
+    Applied,
+    Refused,
+    Replaced,
+}
+
+impl AmendmentOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AmendmentOutcome::Applied => "applied",
+            AmendmentOutcome::Refused => "refused",
+            AmendmentOutcome::Replaced => "replaced",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [AmendmentOutcome::Applied, AmendmentOutcome::Refused, AmendmentOutcome::Replaced].into_iter().find(|o| o.as_str() == s)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Amendment {
+    pub id: AmendmentId,
+    pub from_ticket: TicketKey,
+    pub ticket: TicketKey,
+    pub edit: String,
+    pub threads: Vec<String>,
+    pub base: String,
+    pub created_at: Timestamp,
+    pub referred: Option<String>,
+    pub ended_at: Option<Timestamp>,
+    pub outcome: Option<AmendmentOutcome>,
+    pub reason: Option<String>,
 }
 
 /// Work a cog found mid-ticket that isn't its own, held for the operator (or the admiral) to accept

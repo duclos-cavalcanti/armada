@@ -20,6 +20,7 @@ the operator's, or a delegated convoy's captain's.
 fleetc convoy list                 # the active convoys (#N), each with its open tickets
 fleetc convoy plan <C>             # what each convoy is for: the measure of where a ticket belongs
 fleetc proposal                    # the open proposals; one in full: fleetc proposal <id>
+fleetc amendments --all            # the open amendments: a captain's to settle, or referred to you
 fleetc ledger "SELECT key, status, convoy FROM tickets WHERE held = 1 AND status NOT IN ('done','cancelled')
                AND key NOT IN (SELECT ticket FROM orders)"   # the anchored tickets; each one's why: fleetc ticket <KEY>
 fleetc context --convoy <C> --format table   # each convoy's tickets: dispatched, cogs, ships, held
@@ -38,9 +39,12 @@ And the deadlines from the tracker: the sprint's end, and each ticket's due date
 
 - **Proposals.** Each one: accept it into the convoy whose plan it serves (`--convoy`), drop it
   (a duplicate, obsolete, or out of every plan; cite which), or leave it for the admiral when it
-  needs real grooming first. One whose why starts "Amend:" asks an edit to that ticket, written
-  in its comments: apply it (`fleetc ticket edit`, or `rework` if its MR is open), then drop the
-  proposal, unless the ticket should also join a convoy.
+  needs real grooming first. One whose why starts "Amend:" is an edit asked the old way, written
+  in the ticket's comments: apply it (`fleetc ticket edit`, or `rework` if its MR is open), then
+  drop the proposal, unless the ticket should also join a convoy.
+- **Amendments referred to you.** Each: apply it (`fleetc ticket edit <KEY> --body -
+  --amendment <N>`, or `rework` first if the ticket's MR is open), or refuse it (`fleetc amendment
+  refuse <N> --why …`). Either wakes its sailor to answer the threads.
 - **Anchored tickets.** Re-judge each hold against its reason: the ruling it waited on is made, the
   blocker landed, the ticket has gone Done or Cancelled elsewhere. Then weigh it, leave it,
   `recall` it to the backlog, or `decommission` it. A hold that only waits on a blocker its edge
@@ -70,6 +74,7 @@ Report, nothing written yet:
 ```
 Triage · <project> · sprint ends <date> (<n> days)
 Proposals   <id> <KEY> → accept into #N | drop (<why>) | admiral (<why>)
+Amendments  #<N> <KEY> ← <from> → apply | refuse (<why>)
 Anchored    <KEY> → weigh | leave | recall | decommission — <why>
 Placement   <KEY> → #N (<why>)
 At risk     <KEY> (#N) — <what's stuck> → <the unblock>

@@ -246,6 +246,28 @@ CREATE TABLE IF NOT EXISTS proposals (
     CHECK (accepted_as IS NULL OR ended_at IS NOT NULL)  -- accepted ⇒ ended
 );
 
+-- A sailor's ask to edit another ticket, for a reviewer's thread on its MR (`fleetc propose --amend`):
+-- the exact edit, the threads it answers, and the ticket's description when it was asked. Its
+-- convoy's captain applies, refuses or refers it; the operator settles a referred one. One open per
+-- (ticket, from_ticket): a newer ask replaces the open one. ended_at NULL = open.
+CREATE TABLE IF NOT EXISTS amendments (
+    id           INTEGER PRIMARY KEY,
+    from_ticket  TEXT NOT NULL REFERENCES tickets(key),
+    ticket       TEXT NOT NULL REFERENCES tickets(key),
+    edit         TEXT NOT NULL CHECK (length(trim(edit)) > 0),
+    threads_json TEXT NOT NULL DEFAULT '[]',
+    base         TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    referred     TEXT CHECK (referred IS NULL OR length(trim(referred)) > 0),
+    ended_at     TEXT,
+    outcome      TEXT CHECK (outcome IN ('applied','refused','replaced')),
+    reason       TEXT,
+    CHECK ((ended_at IS NULL) = (outcome IS NULL)),
+    CHECK (outcome IS NULL OR length(trim(reason)) > 0),
+    CHECK (ticket <> from_ticket)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_amendment ON amendments(ticket, from_ticket) WHERE ended_at IS NULL;
+
 -- The project's memory (domain::Memory): the operator's standing decisions, written only through
 -- `fleetc memory set` / `drop`. `refused`: what no MR may build. `ruling`: how every cog answers a
 -- situation that keeps coming back. A row is one version of an entry: setting it again ends the

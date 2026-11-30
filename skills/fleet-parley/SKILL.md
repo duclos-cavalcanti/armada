@@ -71,11 +71,12 @@ Then classify each proven finding — the first that fires wins:
 1. **Its fix is in the tracker** — it asks nothing of this MR, only a ticket edit: another
    ticket's acceptance criteria, edge, tier, owner or description, or this ticket's description
    outside its ACs. A finding about a ticket this MR deferred to is one. You don't edit another
-   ticket: write the exact edit on it (`fleetc ticket comment <KEY> --body -`), then propose it so
-   it's applied (`fleetc propose --existing <KEY> --why "Amend: <the edit in a line>, asked on
-   !<iid>; in full in its comments"`). New work is a new proposal (`/fleet-propose`). Reply "No
-   change to this MR: the fix is <KEY>'s, proposed there." and resolve. The MR never waits on it:
-   the operator or the admiral applies it.
+   ticket: ask for the edit, every thread it answers named, the exact new text in the body (the
+   AC lines as they should read, not a summary):
+   `fleetc propose --amend <KEY> --threads <id>,<id> --body -`. One ask per ticket: a new one
+   replaces your open ask on it, so put every edit that ticket needs in it. Its convoy's captain
+   applies, refuses or refers it to the operator. Reply "Pending amendment #<N> on <KEY>: <the
+   edit in a line>." and leave the thread open. New work is a new proposal (`/fleet-propose`).
 2. **Escalate** — you can't answer it; the operator rules:
    - **Two reviewers conflict** on the same lines; both can't be satisfied.
    - **It would amend this ticket's acceptance criteria, a design decision, or an invariant**:
@@ -109,6 +110,13 @@ Then classify each proven finding — the first that fires wins:
      reply lists each site. Fix only the sighting, and the next round finds the rest one by one.
 6. **Asks nothing** (a verdict, a pass, an acknowledgement): reply with the disposition and
    resolve it now.
+
+**Your settled amendments first.** `fleetc amendments` lists your asks. For each one settled
+since its threads were last answered: **applied** → quote the new lines from `fleetc ticket
+<KEY>` on each of its threads, resolve them, and ask their reviewers to look again (Step 3);
+**refused** → reply with its reason on each, and resolve; a thread that comes back on it is a
+finding that keeps coming back: escalate it. An open or referred one: leave its threads open, as
+they are.
 
 A finding that leaves a choice open (two fixes both prove out) is yours to make when it's
 reversible: changing this MR alone would undo it, and it sets no user-visible behaviour and no
@@ -155,7 +163,8 @@ is your job; judging the answer is the reviewer's, and one who disagrees re-open
 An ask for evidence CI produces (a test that must pass, a job that must go green) is answered
 by the fix and a reply naming that job: resolve it. The pipeline gates the merge on its own,
 green or red, so an open thread would only be a second gate on your sweep and your arm. Leave
-open only what you can't answer yet: an escalation, until the operator rules.
+open only what you can't answer yet: an escalation, until the operator rules, and a pending
+amendment, until it's settled.
 
 **Then ask the reviewers you answered to look again:** once per author of a thread you replied to
 this sweep, `fleetc rereview --user <author>`. fleetd re-requests the review only of one holding a

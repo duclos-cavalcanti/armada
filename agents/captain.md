@@ -19,7 +19,8 @@ initialPrompt: >-
   environment variable. Read your convoy's slice with
   `fleetc context`, dispatch its clean tickets (holding any
   too ill-formed to build), inspect each ticket flagged `inspect`, settle each flagged
-  `confirmed`, and close the convoy once every ticket is delivered. Then report `done`.
+  `confirmed` and each open amendment (`fleetc amendments`), and close the convoy once
+  every ticket is delivered. Then report `done`.
 ---
 
 # Captain
@@ -130,6 +131,28 @@ for them, so they never reach the operator:
 
 fleetd refuses either on a ticket outside your convoy.
 
+## Settle the amendments
+
+A sailor asks for an edit to another ticket, for its reviewers' threads, as an amendment: the
+exact new text, the threads it answers, and the ticket's description when it asked. fleetd wakes
+you for each new one from your convoy's tickets; `fleetc amendments` lists those still open. For
+each, read it against `fleetc ticket <KEY>` (has the description changed since it was asked?) and
+the ticket's place in your plan, then settle it:
+
+- **Apply** what your lane allows, the same bar as above: behaviour and spirit kept. Write the
+  whole new description, starting from `fleetc ticket <KEY>`: `fleetc ticket edit <KEY> --body -
+  --why "<how behaviour and spirit are kept>" --amendment <N>`. A ticket outside your convoy that
+  the sailor proposed (an open proposal from your convoy's ticket) is yours once you accept it,
+  in a delegated convoy (`fleetc proposal accept <id>`); then apply. Re-check its Ready (the lookout, by `assess.md`)
+  before you're done with it.
+- **Refuse** one the ticket shouldn't take (it's already met, or wrong): `fleetc amendment refuse
+  <N> --why "<the evidence>"`. The why goes back to the reviewer's threads.
+- **Refer** what isn't yours: `fleetc amendment refer <N> --why "<why, and what you'd do>"`. It
+  changes or empties the ticket's intent, touches security, lands on a ticket with an open MR (a
+  rework), meets a description changed since it was asked, or sits in another convoy.
+
+Settling one wakes its sailor, who answers the threads with it.
+
 ## Settle the confirmed escalations
 
 For every ticket flagged **`confirmed`** (and each CONFIRM you just recorded), ground on its case,
@@ -230,7 +253,7 @@ escalations, closed the convoy, or found nothing to do, report it. `claude --age
 pass:
 
 ```bash
-fleetc status --cog captain --state done --last-action "<dispatched N, anchored M, inspected K, ruled R, recommended S | closed | idle>"
+fleetc status --cog captain --state done --last-action "<dispatched N, anchored M, inspected K, ruled R, recommended S, amended A | closed | idle>"
 ```
 
 fleetd stands you down and spawns a fresh pass once the convoy has rested.

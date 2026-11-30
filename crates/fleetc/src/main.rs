@@ -75,10 +75,13 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc ticket   link|unlink <KEY-N> --to <KEY-N> --type <name>   (a link of the tracker's own type, e.g. Jira's \"Work item split\": the first <its outward verb> the second)\n  \
      fleetc ticket   epic <KEY-N> <EPIC>   (move the ticket under an epic in the tracker; its convoy is `convoy add`'s; never a cog)\n  \
      fleetc ticket   sprint|backlog <KEY-N>   (move the ticket into the active sprint, or back to the backlog; never a cog)\n  \
-     fleetc ticket   edit [<KEY-N>] [--body <text|->] [--title <t>] [--component <c>]… [--label <l>]… [--points <N>] [--priority <p>] [--fix-version <v>]… [--why <text>] [--case <N>]   (--body replaces the description, whole: read it first; --component and --fix-version replace the set, --label adds; a captain: its convoy's tickets, with why)\n  \
+     fleetc ticket   edit [<KEY-N>] [--body <text|->] [--title <t>] [--component <c>]… [--label <l>]… [--points <N>] [--priority <p>] [--fix-version <v>]… [--why <text>] [--case <N>] [--amendment <N>]   (--body replaces the description, whole: read it first; --amendment: the edit applies that amendment; --component and --fix-version replace the set, --label adds; a captain: its convoy's tickets, with why)\n  \
      fleetc ticket   comment [<KEY-N>] --body <text|->   (comment on the ticket)\n  \
      fleetc propose  --title <t> --type <type> [--convoy <KEY>] [--blocked-by <KEY-N>]… [--body <text>|-]   (a cog: file a new ticket labelled fleet-proposed; prints its id + key)\n  \
      fleetc propose  --existing <KEY-N> --why <text> [--convoy <KEY>]   (a cog: propose taking on an existing ticket)\n  \
+     fleetc propose  --amend <KEY-N> --threads <id>[,<id>…] --body <text|->   (a sailor: ask its convoy's captain to edit another ticket for a reviewer's threads, the exact edit in the body; a newer ask replaces the open one)\n  \
+     fleetc amendments [--ticket <KEY-N> | --convoy <KEY> | --all]   (the amendments asked from a ticket, or from a convoy's tickets: open, referred, applied, refused; a cog's own by default)\n  \
+     fleetc amendment refuse|refer <N> --why <text>   (a captain: refuse one, its why sent back to the threads, or refer it to the operator; the operator refuses; apply one with ticket edit --amendment)\n  \
      fleetc proposal [<id> | accept <id> [--convoy <KEY>] | drop <id>]   (the open proposals; one in full; accept — official, into --convoy; drop — a proposed ticket is cancelled)\n  \
      fleetc launch   --title <t> --body <text> [--ticket <KEY-N>] [--target <branch>] [--draft] [--worktree <path>]   (open the MR for the worktree's branch; prints its URL)\n  \
      fleetc settings [list | set <key> <value> | env <kind>]   (live config levers, no restart; each cog's provider, read-only; env: the env a cog kind launches with)\n  \
@@ -147,6 +150,8 @@ fn run() -> Result<()> {
         Some("ticket") => ticket(&args[1..]),
         Some("propose") => propose(&args[1..]),
         Some("proposal") => proposal(&args[1..]),
+        Some("amendments") => amendments(&args[1..]),
+        Some("amendment") => amendment(&args[1..]),
         Some("arm") => arm(&args[1..]),
         Some("moor") => moor(&args[1..], true),
         Some("unmoor") => moor(&args[1..], false),
@@ -1755,6 +1760,9 @@ fn draft_flags(args: &[String], verb: &str) -> Result<wire::TicketNewCmd> {
 /// The proposing ticket is the cog's own (`FLEET_TICKET`, which fleetd injects at spawn); either
 /// shape lands in its convoy on accept unless `--convoy` names another.
 fn propose(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "--amend") {
+        return propose_amendment(args);
+    }
     let proposed = if args.iter().any(|a| a == "--existing") {
         let (mut ticket, mut why, mut convoy) = (None, None, None);
         let mut it = args.iter();
@@ -1783,6 +1791,100 @@ fn propose(args: &[String]) -> Result<()> {
     }
     println!("{resp}");
     Ok(())
+}
+
+fn propose_amendment(args: &[String]) -> Result<()> {
+    let usage = "usage: fleetc propose --amend <KEY-N> --threads <id>[,<id>…] --body <text|->";
+    let (mut ticket, mut threads, mut body) = (None, vec![], None);
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut take = || it.next().cloned().ok_or_else(|| anyhow!("{flag} needs a value"));
+        match flag.as_str() {
+            "--amend" => ticket = Some(ticket_key(&take()?, "propose --amend")?),
+            "--threads" => threads.extend(take()?.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from)),
+            "--body" => body = Some(body_text(take()?)?),
+            _ => bail!("{usage}"),
+        }
+    }
+    let from_ticket = own("FLEET_TICKET").ok_or_else(|| anyhow!("propose --amend comes from a sailor's ticket (FLEET_TICKET)"))?;
+    let cmd = wire::AmendCmd {
+        from_ticket: ticket_key(&from_ticket, "propose --amend (FLEET_TICKET)")?,
+        ticket: ticket.ok_or_else(|| anyhow!("{usage}"))?,
+        edit: body.ok_or_else(|| anyhow!("{usage}"))?,
+        threads,
+    };
+    post_and_print("/amend", &cmd)
+}
+
+fn amendments(args: &[String]) -> Result<()> {
+    let db = project_dir().ledger();
+    let ledger = ledger::Ledger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
+    let scope = match args {
+        [flag, key] if flag == "--ticket" => Scope::Ticket(ticket_key(key, "amendments")?),
+        [flag, key] if flag == "--convoy" => Scope::Convoy(convoy_key(key, "amendments")?),
+        [flag] if flag == "--all" => Scope::Open,
+        [] => match (own("FLEET_TICKET"), captain_convoy()) {
+            (Some(t), _) => Scope::Ticket(ticket_key(&t, "amendments (FLEET_TICKET)")?),
+            (None, Some(c)) => Scope::Convoy(convoy_key(&c, "amendments (FLEET_CONVOY)")?),
+            (None, None) => Scope::Open,
+        },
+        _ => bail!("usage: fleetc amendments [--ticket <KEY-N> | --convoy <KEY> | --all]"),
+    };
+    let from = |t: &domain::TicketKey| domain::ports::AmendmentRepo::amendments_from(&ledger, t);
+    let listed: Vec<domain::Amendment> = match scope {
+        Scope::Ticket(t) => from(&domain::TicketKey(t))?,
+        Scope::Convoy(c) => {
+            let mut open = vec![];
+            for t in domain::ports::TicketRepo::board(&ledger)?.into_iter().filter(|t| t.convoy.as_ref().is_some_and(|k| k.0 == c)) {
+                open.extend(from(&t.key)?.into_iter().filter(|a| a.ended_at.is_none()));
+            }
+            open
+        }
+        Scope::Open => domain::ports::AmendmentRepo::open_amendments(&ledger)?,
+    };
+    print!("{}", render_amendments(&listed));
+    Ok(())
+}
+
+enum Scope {
+    Ticket(String),
+    Convoy(String),
+    Open,
+}
+
+fn render_amendments(list: &[domain::Amendment]) -> String {
+    if list.is_empty() {
+        return "no amendments\n".into();
+    }
+    list.iter()
+        .map(|a| {
+            let state = match (a.outcome, &a.referred) {
+                (Some(o), _) => format!("{} — {}", o.as_str(), a.reason.as_deref().unwrap_or("")),
+                (None, Some(why)) => format!("referred to the operator — {why}"),
+                (None, None) => "open".to_string(),
+            };
+            let threads = if a.threads.is_empty() { "—".to_string() } else { a.threads.join(", ") };
+            format!("#{} {} ← {} · {} · threads {}\n  {}\n{}\n\n", a.id.0, a.ticket.0, a.from_ticket.0, a.created_at, threads, state, a.edit.trim_end())
+        })
+        .collect()
+}
+
+fn amendment(args: &[String]) -> Result<()> {
+    let usage = "usage: fleetc amendment refuse|refer <N> --why <text>";
+    let [verb, id, flag, why] = args else { bail!("{usage}") };
+    let refer = match verb.as_str() {
+        "refuse" => false,
+        "refer" => true,
+        _ => bail!("{usage}"),
+    };
+    if flag != "--why" {
+        bail!("{usage}");
+    }
+    if below_captain() {
+        bail!("a cog doesn't settle amendments — its convoy's captain does");
+    }
+    let id = id.trim_start_matches('#').parse::<i64>().map_err(|_| anyhow!("an amendment id is a number, got {id:?}"))?;
+    post_and_print("/amendment", &wire::AmendmentCmd { id, refer, why: why.clone(), captain: captain_convoy() })
 }
 
 /// `fleetc proposal` — the open proposals; `<id>`: one in full; `accept <id> [--convoy <KEY>]`:
@@ -1870,14 +1972,14 @@ fn render_proposal(p: &domain::Proposal) -> String {
 fn ticket_text(sub: &str, args: &[String]) -> Result<()> {
     let verb = format!("ticket {sub}");
     let usage = match sub {
-        "edit" => "usage: fleetc ticket edit [<KEY-N>] [--body <text|->] [--title <t>] [--component <c>]… [--label <l>]… [--points <N>] [--priority <p>] [--fix-version <v>]… [--why <text>] [--case <N>]".to_string(),
+        "edit" => "usage: fleetc ticket edit [<KEY-N>] [--body <text|->] [--title <t>] [--component <c>]… [--label <l>]… [--points <N>] [--priority <p>] [--fix-version <v>]… [--why <text>] [--case <N>] [--amendment <N>]".to_string(),
         _ => format!("usage: fleetc ticket {sub} [<KEY-N>] --body <text|->"),
     };
     let (key, flags) = match args.split_first() {
         Some((k, rest)) if !k.starts_with('-') => (ticket_key(k, &verb)?, rest),
         _ => (ticket_or_own(&[], &verb)?, args),
     };
-    let (mut body, mut why, mut case) = (None, None, None);
+    let (mut body, mut why, mut case, mut amendment) = (None, None, None, None);
     let mut fields = wire::TicketFieldsCmd {
         ticket: key.clone(),
         title: None,
@@ -1894,6 +1996,7 @@ fn ticket_text(sub: &str, args: &[String]) -> Result<()> {
         match (sub, flag.as_str()) {
             (_, "--body") => body = Some(body_text(take()?)?),
             ("edit", "--why") => why = Some(take()?),
+            ("edit", "--amendment") => amendment = Some(take()?.trim_start_matches('#').parse::<i64>().map_err(|_| anyhow!("--amendment takes an amendment number"))?),
             ("edit", "--case") => case = Some(take()?.trim_start_matches('#').parse::<i64>().map_err(|_| anyhow!("--case takes a case number"))?),
             ("edit", "--title") => fields.title = Some(take()?),
             ("edit", "--component") => fields.components.get_or_insert_with(Vec::new).push(take()?),
@@ -1918,7 +2021,7 @@ fn ticket_text(sub: &str, args: &[String]) -> Result<()> {
         if sub == "edit" && captain.is_some() && why.is_none() {
             bail!("a captain's edit says why it keeps the ticket's behaviour and spirit (--why), and names its case (--case)");
         }
-        submit(&format!("/ticket-{sub}"), &wire::TicketTextCmd { ticket: key, body, captain, why, case })?;
+        submit(&format!("/ticket-{sub}"), &wire::TicketTextCmd { ticket: key, body, captain, why, case, amendment })?;
     }
     if has_fields {
         submit("/ticket-fields", &fields)?;

@@ -209,6 +209,15 @@ pub trait ProposalRepo {
     fn pending(&self) -> Result<Vec<Proposal>>;
 }
 
+pub trait AmendmentRepo {
+    fn file(&self, a: &Amendment) -> Result<(AmendmentId, Option<AmendmentId>)>;
+    fn amendment(&self, id: &AmendmentId) -> Result<Option<Amendment>>;
+    fn amendments_from(&self, ticket: &TicketKey) -> Result<Vec<Amendment>>;
+    fn open_amendments(&self) -> Result<Vec<Amendment>>;
+    fn refer(&self, id: &AmendmentId, why: &str) -> Result<()>;
+    fn settle_amendment(&self, id: &AmendmentId, outcome: AmendmentOutcome, reason: &str, at: &str) -> Result<()>;
+}
+
 pub trait EventLog {
     /// Append one change-log entry; returns the assigned `seq`.
     fn append(

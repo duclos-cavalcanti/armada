@@ -31,11 +31,11 @@ use crate::now_rfc3339;
 use crate::Cog;
 use anyhow::{anyhow, Context, Result};
 use domain::ports::{
-    CaseRepo, ConvoyRepo, EventLog, Forge, LookoutRepo, OrderRepo, ReportRepo, SessionHost,
+    AmendmentRepo, CaseRepo, ConvoyRepo, EventLog, Forge, LookoutRepo, OrderRepo, ReportRepo, SessionHost,
     SessionRepo, ShipRepo, TicketRepo, Tracker,
 };
 use domain::{
-    Classification, CogState, ConvoyKey, CrewKind, EntityKind, EventKind, HandState, Inspection,
+    AmendmentOutcome, Classification, CogState, ConvoyKey, CrewKind, EntityKind, EventKind, HandState, Inspection,
     Liveness, LookoutState, Order, PipelineStatus, Report, Session, SessionId, Ship, ShipId, ShipSnapshot, ShipState, Ticket,
     TicketKey, TicketStatus, Verdict, WorkerState,
 };
@@ -154,7 +154,7 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
             let live_sailor = live.contains(&CrewKind::Sailor);
             let live_builder = live.iter().any(|k| matches!(k, CrewKind::Worker | CrewKind::Hand));
             let blocked = has_open_blocker(ledger, tkey)?;
-            let changed = Some(ship_fingerprint(&snap, blocked)) != ship.swept;
+            let changed = Some(ship_fingerprint(&snap, blocked, settled_amendments(ledger, tkey)?)) != ship.swept;
             let urgent = conflicted(&snap) || snap.pipeline == Some(PipelineStatus::Failed);
             let settled = urgent || rested(ledger.threads_changed_at(&ship.id)?.as_deref(), review_settle_secs);
             if auto && !held && !todo && !live_sailor && !live_builder && settled && (needs_work(&snap, blocked) || changed) {
@@ -327,7 +327,9 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
                     && c.session.convoy.as_ref() == Some(&convoy.key)
             });
         let finished = ledger.last_captain_finish(&convoy.key)?;
-        let due = rested(finished.as_deref(), captain_sleep_secs) || escalated_since(ledger, &convoy.key, finished.as_deref())?;
+        let due = rested(finished.as_deref(), captain_sleep_secs)
+            || escalated_since(ledger, &convoy.key, finished.as_deref())?
+            || amended_since(ledger, &convoy.key, finished.as_deref())?;
         if !has_live_captain && due {
             actions.push(Action::LaunchCaptain { convoy: convoy.key.0.clone() });
         }
@@ -792,6 +794,21 @@ fn escalated_since(ledger: &Ledger, convoy: &ConvoyKey, finished: Option<&str>) 
         }
     }
     Ok(false)
+}
+
+fn amended_since(ledger: &Ledger, convoy: &ConvoyKey, finished: Option<&str>) -> Result<bool> {
+    let since = finished.and_then(instant);
+    for a in ledger.open_amendments()?.into_iter().filter(|a| a.referred.is_none()) {
+        let theirs = TicketRepo::get(ledger, &a.from_ticket)?.and_then(|t| t.convoy);
+        if theirs.as_ref() == Some(convoy) && since.is_none_or(|s| instant(&a.created_at).is_none_or(|at| at > s)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn settled_amendments(ledger: &Ledger, ticket: &TicketKey) -> Result<usize> {
+    Ok(ledger.amendments_from(ticket)?.iter().filter(|a| matches!(a.outcome, Some(AmendmentOutcome::Applied | AmendmentOutcome::Refused))).count())
 }
 
 /// Some ticket of the convoy is still open: not Done or Cancelled.
@@ -1506,10 +1523,12 @@ fn conflicted(s: &ShipSnapshot) -> bool {
 /// threads, approvals, pipeline, merge-readiness), never `synced_at` (always moves), so it changes
 /// only when something sweep-worthy changed — a readiness change (ci_must_pass → mergeable) re-fires
 /// the sailor. `blocked` (an open ticket blocker) appends a marker only when set, so an unblocked
-/// ship's fingerprint is unchanged by it and the blocker landing reads as a change.
-fn ship_fingerprint(s: &ShipSnapshot, blocked: bool) -> String {
+/// ship's fingerprint is unchanged by it and the blocker landing reads as a change. `amended` (the
+/// ticket's amendments applied or refused) appends only when there are some, so settling one wakes
+/// the sailor to answer its threads.
+fn ship_fingerprint(s: &ShipSnapshot, blocked: bool, amended: usize) -> String {
     format!(
-        "{:?}|{}|{}|{}|{}|{}/{}|{:?}|{:?}{}",
+        "{:?}|{}|{}|{}|{}|{}/{}|{:?}|{:?}{}{}",
         s.state,
         s.head_sha,
         s.has_conflicts,
@@ -1520,6 +1539,7 @@ fn ship_fingerprint(s: &ShipSnapshot, blocked: bool) -> String {
         s.pipeline,
         s.merge_status,
         if blocked { "|blocked" } else { "" },
+        if amended > 0 { format!("|amended:{amended}") } else { String::new() },
     )
 }
 
@@ -1590,7 +1610,7 @@ fn launch_sailor<H: SessionHost, F: Forge + ?Sized>(
     }
 
     let snap = fresh_snapshot(ledger, forge, &ship)?;
-    ShipRepo::set_swept(ledger, &ship.id, Some(&ship_fingerprint(&snap, has_open_blocker(ledger, &tkey)?)))?;
+    ShipRepo::set_swept(ledger, &ship.id, Some(&ship_fingerprint(&snap, has_open_blocker(ledger, &tkey)?, settled_amendments(ledger, &tkey)?)))?;
     ShipRepo::count_round(ledger, &ship.id)?;
 
     let worktree = OrderRepo::get(ledger, &tkey)?
@@ -3134,7 +3154,7 @@ mod tests {
         // Swept while blocked (the sweep couldn't arm) → quiet while nothing changes…
         let s = db.armada().unwrap().into_iter().find(|s| s.iid == 10).unwrap();
         let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
-        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, true))).unwrap();
+        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, true, 0))).unwrap();
         assert!(plan(&db, &[], true, &LIVE).unwrap().is_empty(), "unchanged while PROJ-1 is open");
 
         // …until PROJ-1 lands: the blocker lifting is itself a change → the sweep that arms.
@@ -3172,7 +3192,7 @@ mod tests {
         ship(&db, 10, "PROJ-1", ShipState::Open);
         let s = db.armada().unwrap().into_iter().find(|s| s.iid == 10).unwrap();
         let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
-        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false))).unwrap();
+        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false, 0))).unwrap();
         assert!(plan(&db, &[], true, &Levers { review_settle_secs: 0, ..LIVE }).unwrap().is_empty(), "swept, unchanged");
         db.sync_snapshot(&ShipSnapshot { notes: snap.notes + 1, ..snap }).unwrap();
         assert_eq!(
@@ -3208,7 +3228,7 @@ mod tests {
         // mark swept = the current fingerprint → nothing changed.
         let s = db.armada().unwrap().into_iter().find(|s| s.iid == 10).unwrap();
         let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
-        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false))).unwrap();
+        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false, 0))).unwrap();
         assert!(plan(&db, &[], true, &LIVE).unwrap().is_empty());
     }
 
@@ -3307,7 +3327,7 @@ mod tests {
         mutate(&mut snap);
         db.sync_snapshot(&snap).unwrap();
         let snap = ShipRepo::snapshot(db, &s.id).unwrap().unwrap();
-        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false))).unwrap();
+        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false, 0))).unwrap();
     }
 
     #[test]
@@ -3369,7 +3389,7 @@ mod tests {
             mutate(&mut snap);
             db.sync_snapshot(&snap).unwrap();
             let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
-            db.set_swept(&s.id, Some(&ship_fingerprint(&snap, true))).unwrap();
+            db.set_swept(&s.id, Some(&ship_fingerprint(&snap, true, 0))).unwrap();
         };
         let launch = vec![Action::LaunchSailor { ticket: "PROJ-2".into() }];
         swept(&|s| s.pipeline = Some(PipelineStatus::Failed));
@@ -4409,6 +4429,55 @@ mod tests {
         let id = SessionRepo::start(&db, &captain_cog("PROJ-100").session).unwrap().expect("session start");
         SessionRepo::end(&db, &id, "2000-01-01T00:00:00Z").unwrap();
         assert!(plan(&db, &[], true, &Levers { captain_sleep_secs: 900, ..LIVE }).unwrap().is_empty(), "the latest finish counts");
+    }
+
+    fn amendment(from: &str, ticket: &str, at: &str) -> domain::Amendment {
+        domain::Amendment {
+            id: domain::AmendmentId(0),
+            from_ticket: TicketKey(from.into()),
+            ticket: TicketKey(ticket.into()),
+            edit: "add AC4".into(),
+            threads: vec!["d1".into()],
+            base: String::new(),
+            created_at: at.into(),
+            referred: None,
+            ended_at: None,
+            outcome: None,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn a_new_amendment_from_the_convoy_cuts_its_rest_short_until_referred() {
+        let db = db();
+        db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
+        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::InQa);
+        ticket(&db, "PROJ-2", TicketStatus::Todo, false, vec![]);
+        let rest = Levers { captain_sleep_secs: 900, ..LIVE };
+        let id = SessionRepo::start(&db, &captain_cog("PROJ-100").session).unwrap().expect("session start");
+        SessionRepo::end(&db, &id, &now_rfc3339()).unwrap();
+        assert_eq!(plan(&db, &[], true, &rest).unwrap(), vec![], "resting");
+        let (asked, _) = db.file(&amendment("PROJ-1", "PROJ-2", &now_rfc3339())).unwrap();
+        assert_eq!(plan(&db, &[], true, &rest).unwrap(), vec![Action::LaunchCaptain { convoy: "PROJ-100".into() }]);
+        db.refer(&asked, "touches security").unwrap();
+        assert!(plan(&db, &[], true, &rest).unwrap().is_empty(), "referred: the operator's, not the captain's");
+    }
+
+    #[test]
+    fn a_settled_amendment_wakes_the_sailor_and_a_new_ask_does_not() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
+        ticket(&db, "PROJ-2", TicketStatus::Todo, false, vec![]);
+        order_wt(&db, "PROJ-1", true, Some("/wt/PROJ-1"));
+        ship(&db, 10, "PROJ-1", ShipState::Open);
+        let s = db.armada().unwrap().into_iter().find(|s| s.iid == 10).unwrap();
+        let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
+        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false, 0))).unwrap();
+        let levers = Levers { review_settle_secs: 0, ..LIVE };
+        let (asked, _) = db.file(&amendment("PROJ-1", "PROJ-2", "t1")).unwrap();
+        assert!(plan(&db, &[], true, &levers).unwrap().is_empty(), "its own ask, filed mid-sweep, wakes no one");
+        db.settle_amendment(&asked, domain::AmendmentOutcome::Applied, "AC4 added", "t2").unwrap();
+        assert_eq!(plan(&db, &[], true, &levers).unwrap(), vec![Action::LaunchSailor { ticket: "PROJ-1".into() }]);
     }
 
     #[test]

@@ -360,6 +360,26 @@ pub struct TicketTextCmd {
     pub why: Option<String>,
     #[serde(default)]
     pub case: Option<i64>,
+    #[serde(default)]
+    pub amendment: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AmendCmd {
+    pub from_ticket: String,
+    pub ticket: String,
+    pub edit: String,
+    #[serde(default)]
+    pub threads: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AmendmentCmd {
+    pub id: i64,
+    pub refer: bool,
+    pub why: String,
+    #[serde(default)]
+    pub captain: Option<String>,
 }
 
 /// An operator message pushed into a cog's tmux pane (`POST /send`). The target is the control
