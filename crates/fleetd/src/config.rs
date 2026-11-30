@@ -72,6 +72,10 @@ pub struct Config {
     /// convoy's epic when its critical path is groomed (`/fleet-groom-convoy`), to find the
     /// minimum the goal needs. Unset = `/fleet-groom-convoy`'s own edge rules alone.
     pub path_skill: Option<String>,
+    /// The project's own ticket-filing skill (its name, e.g. `create-jira-ticket`), which
+    /// `/fleet-commission` files through: the captain's, the boatswain's, the admiral's and the
+    /// operator's tickets alike. Unset = `/fleet-commission`'s own draft to `/fleet-ready-done`.
+    pub create_skill: Option<String>,
     /// The tender: the standing convoy (its epic's key) that carries the fixes the whole fleet waits
     /// on. Required: preflight refuses to come online without it, fleetd opens it at boot, its
     /// tickets are seated first, and a cog names it `tender` wherever a convoy goes.
@@ -197,6 +201,7 @@ impl Default for Config {
             groom_skill: None,
             assess_skill: None,
             path_skill: None,
+            create_skill: None,
             tender: None,
             dry_run: false,
             active_secs: domain::LIVENESS_ACTIVE_SECS,

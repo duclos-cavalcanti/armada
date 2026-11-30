@@ -41,6 +41,7 @@ pub fn checks(cfg: &Config) -> Vec<HealthCheck> {
         skill(checkout, "review-skill", "the review skill fleet.toml names exists", cfg.review_skill.as_deref(), HealthStatus::Fail, "the kit's /fleet-review runs"),
         skill(checkout, "grooming-skill", "the grooming skill fleet.toml names exists", cfg.groom_skill.as_deref(), HealthStatus::Warn, "a boatswain grooms by /fleet-ready-done"),
         skill(checkout, "dor-skill", "the readiness check fleet.toml names exists", cfg.assess_skill.as_deref(), HealthStatus::Warn, "Ready is judged by /fleet-ready-done"),
+        skill(checkout, "create-skill", "the ticket-filing skill fleet.toml names exists", cfg.create_skill.as_deref(), HealthStatus::Warn, "tickets are drafted by /fleet-commission"),
         skill(checkout, "path-skill", "the critical-path analysis fleet.toml names exists", cfg.path_skill.as_deref(), HealthStatus::Warn, "the path is groomed by /fleet-groom-convoy's edge rules"),
         worktrees(checkout),
     ]);
@@ -462,11 +463,13 @@ pub(crate) mod tests {
         cfg.review_skill = Some("no-such-review".into());
         cfg.groom_skill = Some("no-such-groom".into());
         cfg.path_skill = Some("no-such-path".into());
+        cfg.create_skill = Some("no-such-create".into());
         let c = checks(&cfg);
         assert_eq!(status(&c, "review-skill").0, HealthStatus::Fail);
         assert_eq!(status(&c, "grooming-skill").0, HealthStatus::Warn, "a grooming skill doesn't hold reviews");
         assert_eq!(status(&c, "path-skill").0, HealthStatus::Warn, "nor does a path skill");
-        assert!(problems(&c).iter().any(|p| p.starts_with("review-skill:")) && !problems(&c).iter().any(|p| p.starts_with("grooming-skill:") || p.starts_with("path-skill:")));
+        assert_eq!(status(&c, "create-skill").0, HealthStatus::Warn, "nor a filing skill");
+        assert!(problems(&c).iter().any(|p| p.starts_with("review-skill:")) && !problems(&c).iter().any(|p| p.starts_with("grooming-skill:") || p.starts_with("path-skill:") || p.starts_with("create-skill:")));
 
         std::fs::create_dir_all(Path::new(&checkout).join(".claude/skills/no-such-review")).unwrap();
         std::fs::write(Path::new(&checkout).join(".claude/skills/no-such-review/SKILL.md"), "x").unwrap();

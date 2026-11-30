@@ -58,7 +58,9 @@ as you go.
    read-only readiness check (e.g. `assess-ticket`)? If so, `assess_skill = "<name>"`: captains run
    it on every ticket before dispatch, and grooming holds tickets to it. And a read-only
    critical-path analysis of an epic (e.g. `assess-epic`)? If so, `path_skill = "<name>"`: grooming
-   a convoy's critical path runs it on the convoy's epic. Leave out what it lacks:
+   a convoy's critical path runs it on the convoy's epic. And its own ticket-filing skill (e.g.
+   `create-jira-ticket`)? If so, `create_skill = "<name>"`: `/fleet-commission` files through it.
+   Leave out what it lacks:
    `/fleet-ready-done` stands in.
 8. **The tender** — every fleet has one: the standing convoy for the fixes the whole fleet waits on
    (a red that fails the same job on every MR). Its epic is filed in Step 2.
@@ -107,6 +109,7 @@ refloats           = 3                 # refloats per aground run before the hea
 # groom_skill      = "<name>"          # the project's own grooming skill; unset = /fleet-ready-done
 # assess_skill     = "<name>"          # its read-only readiness check, run before dispatch; unset = /fleet-ready-done
 # path_skill       = "<name>"          # its read-only critical-path analysis of an epic; unset = /fleet-groom-convoy's rules
+# create_skill     = "<name>"          # its ticket-filing skill, run by /fleet-commission; unset = /fleet-ready-done's draft
 dry_run            = false
 tender             = "<PREFIX-N>"      # the standing convoy for fleet-wide fixes: required, opened by fleetd at boot, seated first
 

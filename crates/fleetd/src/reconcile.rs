@@ -834,6 +834,8 @@ pub struct Levers {
     pub groom_skill: Option<String>,
     /// The project's readiness check, handed to each captain and boatswain in `FLEET_ASSESS_SKILL`.
     pub assess_skill: Option<String>,
+    /// The project's ticket-filing skill, handed to each captain and boatswain in `FLEET_CREATE_SKILL`.
+    pub create_skill: Option<String>,
     /// `cfg.provider` — the fleet-wide default provider name.
     pub provider: String,
     /// `cfg.cogs` — a cog kind's provider override.
@@ -916,7 +918,14 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
         Action::TrialsWake { ticket } => trials_wake(ledger, forge, host, ticket, levers.trial_rounds),
         Action::ReviewWake { ticket } => review_wake(ledger, forge, host, ticket, levers.review_rounds),
         Action::StandDown { ticket, kind } => stand_down(ledger, host, ticket, kind),
-        Action::LaunchCaptain { convoy } => launch_captain(ledger, host, project, convoy, levers.assess_skill.as_deref(), &levers.provider_env("captain")),
+        Action::LaunchCaptain { convoy } => launch_captain(
+            ledger,
+            host,
+            project,
+            convoy,
+            &[("FLEET_ASSESS_SKILL", levers.assess_skill.as_deref()), ("FLEET_CREATE_SKILL", levers.create_skill.as_deref())],
+            &levers.provider_env("captain"),
+        ),
         Action::StandDownCaptain { convoy } => stand_down_captain(ledger, host, convoy),
         Action::LaunchSailor { ticket } => launch_sailor(ledger, forge, host, ticket, None, &levers.provider_env("sailor")).map(drop),
         Action::Cede { ticket } => clear(ledger, host, project, ticket, false),
@@ -928,7 +937,11 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
             host,
             project,
             ticket,
-            &[("FLEET_GROOM_SKILL", levers.groom_skill.as_deref()), ("FLEET_ASSESS_SKILL", levers.assess_skill.as_deref())],
+            &[
+                ("FLEET_GROOM_SKILL", levers.groom_skill.as_deref()),
+                ("FLEET_ASSESS_SKILL", levers.assess_skill.as_deref()),
+                ("FLEET_CREATE_SKILL", levers.create_skill.as_deref()),
+            ],
             &levers.provider_env("boatswain"),
         ),
     }
@@ -1407,7 +1420,7 @@ fn stand_down<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str, kind: &st
 /// adapter-agnostic contract (no tmux/vendor leak into the agent), injected as a cmd-prefix so
 /// `TmuxHost` stays generic. `Ok(None)` from the `one_live_captain_per_convoy` lock means the slot
 /// is already held → a benign skip.
-fn launch_captain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, convoy: &str, assess_skill: Option<&str>, provider_env: &str) -> Result<()> {
+fn launch_captain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, convoy: &str, skills: &[(&str, Option<&str>)], provider_env: &str) -> Result<()> {
     let tmux_session = format!("captain-{convoy}");
     let hid = new_session_id();
     let session_id = match SessionRepo::start(
@@ -1430,8 +1443,7 @@ fn launch_captain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, conv
         None => return Ok(()),
     };
 
-    let env = skill_env(&[("FLEET_ASSESS_SKILL", assess_skill)]);
-    let cmd = format!("{provider_env}{env}FLEET_CONVOY={convoy} {}", launch_cmd("captain", Launch::Fresh(&hid)));
+    let cmd = format!("{provider_env}{}FLEET_CONVOY={convoy} {}", skill_env(skills), launch_cmd("captain", Launch::Fresh(&hid)));
     host.spawn(&tmux_session, Path::new(project), &cmd)?;
 
     ledger.append(
@@ -1853,6 +1865,7 @@ mod tests {
         review_skill: None,
         groom_skill: None,
         assess_skill: None,
+        create_skill: None,
         provider: String::new(),
         cogs: std::collections::BTreeMap::new(),
         providers: std::collections::BTreeMap::new(),
@@ -1877,6 +1890,7 @@ mod tests {
         review_skill: None,
         groom_skill: None,
         assess_skill: None,
+        create_skill: None,
         provider: String::new(),
         cogs: std::collections::BTreeMap::new(),
         providers: std::collections::BTreeMap::new(),
@@ -4658,15 +4672,15 @@ mod tests {
     }
 
     #[test]
-    fn a_captain_is_handed_the_projects_readiness_check() {
+    fn a_captain_is_handed_the_projects_readiness_check_and_filing_skill() {
         let db = db();
         db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
         convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::Todo);
         let host = FakeHost::new();
-        let levers = Levers { assess_skill: Some("assess-ticket".into()), ..LIVE };
+        let levers = Levers { assess_skill: Some("assess-ticket".into()), create_skill: Some("create-ticket".into()), ..LIVE };
         tick(&db, &FakeTracker::new(), &host, &FakeForge::new(), &[], "/project", &levers).unwrap();
         let cmd = host.spawned.borrow()[0].2.clone();
-        assert!(cmd.starts_with("FLEET_ASSESS_SKILL=assess-ticket FLEET_CONVOY=PROJ-100 claude "), "{cmd}");
+        assert!(cmd.starts_with("FLEET_ASSESS_SKILL=assess-ticket FLEET_CREATE_SKILL=create-ticket FLEET_CONVOY=PROJ-100 claude "), "{cmd}");
         assert_eq!(skill_env(&[("X", Some("a b;rm")), ("Y", None)]), "", "a name a skill can't have, or none, is left out");
     }
 
