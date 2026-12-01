@@ -43,7 +43,7 @@ In a chat with the operator (the admiral), show them the verdict too. Then:
 
 - **REFUTE** → when the way out names a step of the captain's (a blocker edge, an AC amendment
   that keeps behaviour and spirit), take it first, in your convoy: `fleetc ticket block <KEY> --by
-  <KEY>`, or `fleetc ticket edit <KEY> --body - --why "<…>" --case <N>` (fleetd records the diff on
+  <KEY> --why "<the verdict's case>"`, or `fleetc ticket edit <KEY> --body - --why "<…>" --case <N>` (fleetd records the diff on
   the ticket). Then point the cog at the verdict you recorded, so it reads its way out there and
   unblocks itself. One line, never the verdict itself: the ledger holds it.
   ```bash

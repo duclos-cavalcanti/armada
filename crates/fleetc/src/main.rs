@@ -69,7 +69,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc ticket   [<KEY-N>] [--where]    (a ticket's full text; --where: its URL or file path)\n  \
      fleetc ticket   new --title <t> --type <story|bug|task|epic> [--convoy <KEY>] [--blocked-by <KEY-N>]… [--component <c>]… [--label <l>]… [--points <N>] [--priority <p>] [--fix-version <v>]… [--body <text>|-]   (prints the new key)\n  \
      fleetc ticket   search <query> | --terms <term>… [--convoy <KEY>] [--full]   (the tickets it matches, one line each, or in full; Jira: the query is JQL; --terms: the open tickets whose title or description holds every term, a hyphen read as a space — the duplicate check)\n  \
-     fleetc ticket   block|unblock <KEY-N> --by <KEY-N>   (add or remove an 'is blocked by' edge; unblock: never a cog)\n  \
+     fleetc ticket   block|unblock <KEY-N> --by <KEY-N> [--why <text>]   (add or remove an 'is blocked by' edge; unblock: never a cog; a captain or navigator says why, commented on the ticket)\n  \
      fleetc ticket   relate|unrelate <KEY-N> --to <KEY-N>   (add or remove a 'relates to' link, both ways; the fleet never acts on it)\n  \
      fleetc ticket   duplicate|unduplicate <KEY-N> --of <KEY-N>   (mark the first a duplicate of the second, or stop)\n  \
      fleetc ticket   link|unlink <KEY-N> --to <KEY-N> --type <name>   (a link of the tracker's own type, e.g. Jira's \"Work item split\": the first <its outward verb> the second)\n  \
@@ -81,7 +81,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc propose  --existing <KEY-N> --why <text> [--convoy <KEY>]   (a cog: propose taking on an existing ticket)\n  \
      fleetc propose  --amend <KEY-N> --threads <id>[,<id>…] --body <text|->   (a sailor: ask its convoy's captain to edit another ticket for a reviewer's threads, the exact edit in the body; a newer ask replaces the open one)\n  \
      fleetc amendments [--ticket <KEY-N> | --convoy <KEY> | --all]   (the amendments asked from a ticket, or from a convoy's tickets: open, referred, applied, refused; a cog's own by default)\n  \
-     fleetc amendment refuse|refer <N> --why <text>   (a captain: refuse one, its why sent back to the threads, or refer it to the operator; the operator refuses; apply one with ticket edit --amendment)\n  \
+     fleetc amendment refuse|refer|applied <N> --why <text>   (a captain: refuse one, its why sent back to the threads, or refer it to the operator; the operator refuses; apply one with ticket edit --amendment, or mark it applied with no description edit: an edge, or a ticket at the tracker's size cap)\n  \
      fleetc proposal [<id> | --convoy <KEY> | accept <id> [--convoy <KEY>] | drop <id>]   (the open proposals; --convoy: those bound for it or raised from its tickets; one in full; accept — official, into --convoy; drop — a proposed ticket is cancelled)\n  \
      fleetc launch   --title <t> --body <text> [--ticket <KEY-N>] [--target <branch>] [--draft] [--worktree <path>]   (open the MR for the worktree's branch; prints its URL)\n  \
      fleetc settings [list | set <key> <value> | env <kind>]   (live config levers, no restart; each cog's provider, read-only; env: the env a cog kind launches with)\n  \
@@ -1876,11 +1876,12 @@ fn render_amendments(list: &[domain::Amendment]) -> String {
 }
 
 fn amendment(args: &[String]) -> Result<()> {
-    let usage = "usage: fleetc amendment refuse|refer <N> --why <text>";
+    let usage = "usage: fleetc amendment refuse|refer|applied <N> --why <text>";
     let [verb, id, flag, why] = args else { bail!("{usage}") };
-    let refer = match verb.as_str() {
-        "refuse" => false,
-        "refer" => true,
+    let (refer, applied) = match verb.as_str() {
+        "refuse" => (false, false),
+        "refer" => (true, false),
+        "applied" => (false, true),
         _ => bail!("{usage}"),
     };
     if flag != "--why" {
@@ -1890,7 +1891,7 @@ fn amendment(args: &[String]) -> Result<()> {
         bail!("a cog doesn't settle amendments — its convoy's captain does");
     }
     let id = id.trim_start_matches('#').parse::<i64>().map_err(|_| anyhow!("an amendment id is a number, got {id:?}"))?;
-    post_and_print("/amendment", &wire::AmendmentCmd { id, refer, why: why.clone(), captain: captain_convoy() })
+    post_and_print("/amendment", &wire::AmendmentCmd { id, refer, applied, why: why.clone(), captain: captain_convoy() })
 }
 
 /// `fleetc proposal` — the open proposals; `<id>`: one in full; `accept <id> [--convoy <KEY>]`:
@@ -2079,16 +2080,24 @@ fn ticket_link(sub: &str, args: &[String]) -> Result<()> {
         },
         _ => ("relates".to_string(), "--to"),
     };
-    let args: Vec<String> = match args.iter().position(|a| a == "--type") {
-        Some(i) => args.iter().enumerate().filter(|(j, _)| *j != i && *j != i + 1).map(|(_, a)| a.clone()).collect(),
-        None => args.to_vec(),
+    let pluck = |args: Vec<String>, flag: &str| -> (Vec<String>, Option<String>) {
+        match args.iter().position(|a| a == flag) {
+            Some(i) => (args.iter().enumerate().filter(|(j, _)| *j != i && *j != i + 1).map(|(_, a)| a.clone()).collect(), args.get(i + 1).cloned()),
+            None => (args, None),
+        }
     };
+    let (args, _) = pluck(args.to_vec(), "--type");
+    let (args, why) = pluck(args, "--why");
     let (ticket, other) = match args.as_slice() {
         [key, f, other] if f == flag => (ticket_key(key, &verb)?, ticket_key(other, &verb)?),
         _ => bail!("usage: fleetc ticket {sub} <KEY-N> {flag} <KEY-N>"),
     };
     let on = !sub.starts_with("un");
-    submit("/ticket-link", &wire::TicketLinkCmd { ticket, other, link, on, captain: lane_convoy() })
+    let captain = lane_convoy();
+    if captain.is_some() && link == "blocked-by" && why.as_deref().is_none_or(|w| w.trim().is_empty()) {
+        bail!("a captain's or navigator's edge says why it keeps the path sound (--why)");
+    }
+    submit("/ticket-link", &wire::TicketLinkCmd { ticket, other, link, on, captain, why, navigator: is_navigator() })
 }
 
 /// `fleetc ticket sprint <KEY-N>` — move the ticket into the active sprint; `backlog <KEY-N>` — back

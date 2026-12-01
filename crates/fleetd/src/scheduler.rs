@@ -68,10 +68,10 @@ pub enum Command {
     Launch { launch: Launch, reply: UrlReply }, // an action: open a ticket's MR (forge)
     Arm { ticket: TicketKey, reply: Reply }, // an action: arm the ticket's MR, unless held/blocked (forge)
     Moor { ticket: TicketKey, moored: bool, reply: Reply }, // keep its MR sailing but never armed, or cast it off
-    LinkTicket { ticket: TicketKey, other: TicketKey, link: domain::TicketLink, on: bool, captain: Option<ConvoyKey>, reply: Reply }, // an action: add or remove a link (tracker, + ledger)
+    LinkTicket { ticket: TicketKey, other: TicketKey, link: domain::TicketLink, on: bool, lane: Option<Lane>, reply: Reply }, // an action: add or remove a link (tracker, + ledger)
     EditTicket { ticket: TicketKey, description: String, amend: Option<Amend>, amendment: Option<AmendmentId>, reply: Reply }, // an action: replace its description (tracker)
     FileAmendment { from: TicketKey, ticket: TicketKey, edit: String, threads: Vec<String>, reply: UrlReply },
-    SettleAmendment { id: AmendmentId, refer: bool, why: String, captain: Option<ConvoyKey>, reply: UrlReply },
+    SettleAmendment { id: AmendmentId, refer: bool, applied: bool, why: String, captain: Option<ConvoyKey>, reply: UrlReply },
     SetEpic { ticket: TicketKey, epic: ConvoyKey, reply: Reply }, // an action: move it under an epic (tracker, + ledger)
     Propose { from: Option<TicketKey>, proposed: Proposed, reply: UrlReply }, // hold a cog's proposal → its id
     AcceptProposal { id: ProposalId, convoy: Option<ConvoyKey>, captain: Option<ConvoyKey>, reply: UrlReply }, // an action: accept it → its key (a new one is filed)
@@ -371,15 +371,11 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
             let res = ensure_ticket(ledger, tracker, &ticket).and_then(|()| moor(ledger, forge, &ticket, moored));
             let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
-        Command::LinkTicket { ticket, other, link, on, captain, reply } => {
-            let res = match &captain {
-                Some(c) => in_convoy(ledger, c, &ticket).and_then(|()| match link {
-                    domain::TicketLink::BlockedBy if on && standing_holds(ledger, &other)? => delegated(ledger, c),
-                    _ => in_convoy(ledger, c, &other),
-                }),
-                None => Ok(()),
+        Command::LinkTicket { ticket, other, link, on, lane, reply } => {
+            let res = match &lane {
+                Some(l) => lane_link(ledger, tracker, &ticket, &other, link, on, l),
+                None => link_ticket(ledger, tracker, &ticket, &other, link, on),
             };
-            let res = res.and_then(|()| link_ticket(ledger, tracker, &ticket, &other, link, on));
             let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
         Command::EditTicket { ticket, description, amend, amendment, reply } => {
@@ -389,8 +385,9 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
         Command::FileAmendment { from, ticket, edit, threads, reply } => {
             let _ = reply.send(file_amendment(ledger, tracker, from, ticket, edit, threads).map_err(|e| format!("{e:#}")));
         }
-        Command::SettleAmendment { id, refer, why, captain, reply } => {
-            let _ = reply.send(settle_amendment(ledger, &id, refer, &why, captain.as_ref()).map_err(|e| format!("{e:#}")));
+        Command::SettleAmendment { id, refer, applied, why, captain, reply } => {
+            let res = if applied { applied_amendment(ledger, &id, &why, captain.as_ref()) } else { settle_amendment(ledger, &id, refer, &why, captain.as_ref()) };
+            let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
         Command::SetEpic { ticket, epic, reply } => {
             let _ = reply.send(set_epic(ledger, tracker, &ticket, &epic).map_err(|e| format!("{e:#}")));
@@ -953,6 +950,16 @@ fn open_amendment_on(ledger: &Ledger, id: &AmendmentId, ticket: &TicketKey) -> R
     Ok(a)
 }
 
+fn applied_amendment(ledger: &Ledger, id: &AmendmentId, why: &str, captain: Option<&ConvoyKey>) -> Result<String> {
+    anyhow::ensure!(!why.trim().is_empty(), "say how it was applied (--why): it goes back to the reviewer's thread");
+    let a = ledger.amendment(id)?.filter(|a| a.ended_at.is_none()).ok_or_else(|| anyhow!("amendment {} isn't open", id.0))?;
+    if let Some(c) = captain {
+        in_convoy(ledger, c, &a.from_ticket)?;
+    }
+    ledger.settle_amendment(id, AmendmentOutcome::Applied, why, &now_rfc3339())?;
+    Ok(format!("amendment {} on {} applied", id.0, a.ticket.0))
+}
+
 fn settle_amendment(ledger: &Ledger, id: &AmendmentId, refer: bool, why: &str, captain: Option<&ConvoyKey>) -> Result<String> {
     anyhow::ensure!(!why.trim().is_empty(), "say why (--why): it goes back to the reviewer's thread");
     let a = ledger.amendment(id)?.filter(|a| a.ended_at.is_none()).ok_or_else(|| anyhow!("amendment {} isn't open", id.0))?;
@@ -966,6 +973,38 @@ fn settle_amendment(ledger: &Ledger, id: &AmendmentId, refer: bool, why: &str, c
     }
     ledger.settle_amendment(id, AmendmentOutcome::Refused, why, &now_rfc3339())?;
     Ok(format!("amendment {} on {} refused", id.0, a.ticket.0))
+}
+
+#[derive(Debug, Clone)]
+pub struct Lane {
+    pub convoy: ConvoyKey,
+    pub why: String,
+    pub by: CrewKind,
+}
+
+fn lane_link(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, other: &TicketKey, link: domain::TicketLink, on: bool, l: &Lane) -> Result<()> {
+    in_convoy(ledger, &l.convoy, ticket)?;
+    let blocks = link == domain::TicketLink::BlockedBy;
+    match link {
+        domain::TicketLink::BlockedBy if !on => {}
+        domain::TicketLink::BlockedBy if standing_holds(ledger, other)? => delegated(ledger, &l.convoy)?,
+        _ => in_convoy(ledger, &l.convoy, other)?,
+    }
+    link_ticket(ledger, tracker, ticket, other, link, on)?;
+    if !blocks {
+        return Ok(());
+    }
+    let verb = if on { "blocked by" } else { "no longer blocked by" };
+    tracker.comment(ticket, &format!("Edge by the {} of convoy {}: {verb} {}. {}", l.by.as_str(), l.convoy.0, other.0, l.why.trim()))?;
+    let kind = if on { EventKind::TicketBlocked } else { EventKind::TicketUnblocked };
+    ledger.append(
+        &now_rfc3339(),
+        kind,
+        EntityKind::Ticket,
+        &ticket.0,
+        &serde_json::json!({ "by_ticket": other.0, "convoy": l.convoy.0, "cog": l.by.as_str(), "why": l.why }),
+    )?;
+    Ok(())
 }
 
 /// Add or remove a link between two tickets in the tracker. A blocking edge goes into the ledger
@@ -2166,6 +2205,48 @@ mod tests {
         assert!(blockers().is_empty(), "a relation never gates the line");
         link_ticket(&db, &tracker, &TicketKey("PROJ-404".into()), &one, domain::TicketLink::BlockedBy, true)
             .expect("off the board: the tracker's edge only, synced if it joins");
+    }
+
+    #[test]
+    fn a_lane_edge_drops_any_blocker_off_its_convoys_ticket_adds_only_within_it_and_says_why() {
+        let db = Ledger::in_memory().unwrap();
+        let (nine, eight) = (ConvoyKey("PROJ-9".into()), ConvoyKey("PROJ-8".into()));
+        let in_ = |key: &str, c: &ConvoyKey| TrackerTicket { convoy: Some(c.clone()), ..tt(key, TicketStatus::Todo) };
+        let tracker = FakeTracker::new(vec![in_("PROJ-1", &nine), in_("PROJ-2", &nine), in_("PROJ-3", &eight)]);
+        sync::sync_board(&db, &tracker, "now").unwrap();
+        let (one, two, three) = (TicketKey("PROJ-1".into()), TicketKey("PROJ-2".into()), TicketKey("PROJ-3".into()));
+        let lane = Lane { convoy: nine.clone(), why: "deferrable: off the path".into(), by: CrewKind::Navigator };
+        let edge = |t: &TicketKey, o: &TicketKey, on| lane_link(&db, &tracker, t, o, domain::TicketLink::BlockedBy, on, &lane);
+        let blockers = || TicketRepo::get(&db, &one).unwrap().unwrap().blocked_by;
+
+        link_ticket(&db, &tracker, &one, &three, domain::TicketLink::BlockedBy, true).unwrap();
+        assert!(edge(&one, &three, true).is_err(), "never ties the path to another convoy's work");
+        edge(&one, &three, false).unwrap();
+        assert!(blockers().is_empty(), "but drops a wait on it");
+        assert!(edge(&three, &one, false).is_err(), "another convoy's ticket: never");
+        edge(&one, &two, true).unwrap();
+        assert_eq!(blockers(), vec![two.clone()]);
+
+        let (on, note) = tracker.comments.borrow().last().cloned().unwrap();
+        assert_eq!((on, note.as_str()), (one.clone(), "Edge by the navigator of convoy PROJ-9: blocked by PROJ-2. deferrable: off the path"));
+        assert_eq!((db.events_of(EventKind::TicketUnblocked).unwrap().len(), db.events_of(EventKind::TicketBlocked).unwrap().len()), (1, 1));
+    }
+
+    #[test]
+    fn an_amendment_is_marked_applied_with_no_edit_by_its_convoys_captain() {
+        let db = Ledger::in_memory().unwrap();
+        let nine = ConvoyKey("PROJ-9".into());
+        let from = TrackerTicket { convoy: Some(nine.clone()), ..tt("PROJ-1", TicketStatus::InQa) };
+        let tracker = FakeTracker::new(vec![from, tt("PROJ-2", TicketStatus::Todo)]);
+        sync::sync_board(&db, &tracker, "now").unwrap();
+        file_amendment(&db, &tracker, TicketKey("PROJ-1".into()), TicketKey("PROJ-2".into()), "add the edge".into(), vec![]).unwrap();
+        let id = AmendmentId(1);
+        assert!(applied_amendment(&db, &id, " ", Some(&nine)).is_err(), "says how");
+        assert!(applied_amendment(&db, &id, "edge added", Some(&ConvoyKey("PROJ-8".into()))).is_err(), "another convoy's captain");
+        assert!(applied_amendment(&db, &id, "edge added", Some(&nine)).unwrap().contains("applied"));
+        let a = db.amendment(&id).unwrap().unwrap();
+        assert_eq!((a.outcome, a.reason.as_deref()), (Some(AmendmentOutcome::Applied), Some("edge added")));
+        assert!(applied_amendment(&db, &id, "again", None).is_err(), "settled once");
     }
 
     #[test]

@@ -120,9 +120,10 @@ out, and it carries on. A CONFIRM is yours to settle next, in the same pass.
 **Your lane, within your convoy.** Two fixes are yours to make, when the verdict's way out calls
 for them, so they never reach the operator:
 
-- **A blocker edge** between two of your convoy's tickets — `fleetc ticket block <KEY> --by <KEY>`
-  (or `unblock` a wrong one). A cog stuck on an unmerged MR with no edge then reports `waiting`,
-  and fleetd wakes it when the blocker merges.
+- **A blocker edge** between two of your convoy's tickets — `fleetc ticket block <KEY> --by <KEY>
+  --why "<…>"` (or `unblock` a wrong one, to any blocker); fleetd comments it and the why on the
+  ticket. A cog stuck on an unmerged MR with no edge then reports `waiting`, and fleetd wakes it
+  when the blocker merges.
 - **An AC amendment** that preserves the ticket's behaviour and respects its spirit: tighten an
   AC, split it, point it at the blocker that owns it. `fleetc ticket edit <KEY> --body - --why
   "<how behaviour and spirit are kept>" --case <N>`, starting from `fleetc ticket <KEY>`, since it
@@ -147,11 +148,13 @@ since the ask against its text now) and the ticket's place in your plan.
   --amendment <N>`. On a ticket of your convoy whose MR is open, `fleetc rework <KEY>` after.
   A proposal from your convoy's ticket is yours once you accept it (`fleetc proposal accept <id>`).
 - **Split** what the ticket shouldn't take into a follow-up, `/fleet-commission` into your convoy,
-  wired with its edges (`fleetc ticket block`), anchored when its gate can't be an edge. Apply the
-  rest, and say where the split went in the why.
+  wired with its edges (`fleetc ticket block … --why`), anchored when its gate can't be an edge.
+  Apply the rest, and say where the split went in the why.
 - **Rule** for the sailor what the threads need beyond the edit: `fleetc ruling <ASKING-KEY>`.
 - **Refuse** one the ticket shouldn't take (already met, or wrong): `fleetc amendment refuse <N>
   --why "<the evidence>"`. The why goes back to the reviewer's threads.
+- **Mark applied** one done with no description edit (an edge it asked, or a ticket at the
+  tracker's size cap): `fleetc amendment applied <N> --why "<what you ran>"`.
 - **Refer** only what the escalation bar refers: `fleetc amendment refer <N> --why "<why, and what
   you'd do>"`. Also a ticket in no convoy with an open MR: rework is the operator's there.
 
@@ -189,9 +192,9 @@ take a reviewer's ask into scope or rule it out.
 
 - `fleetc ruling <KEY> --question "<the question, in general terms>" --answer -` records it as
   yours and sends it to the cog, with the verdict's Prepared steps as it amends them. Then do what
-  it calls for and say what you ran: `fleetc ticket edit`, `fleetc ticket block`, `fleetc rework
-  <KEY>` (its ACs changed under its MR), `/fleet-commission` (a follow-up, into your convoy). A
-  ruling cap's escalation (fleetd's CONFIRM, no inspection) is yours too: rule how the ticket goes on.
+  it calls for and say what you ran: `fleetc ticket edit`, `fleetc ticket block … --why`, `fleetc
+  rework <KEY>` (its ACs changed under its MR), `/fleet-commission` (a follow-up, into your
+  convoy). A ruling cap's escalation (fleetd's CONFIRM, no inspection) is yours too: rule how the ticket goes on.
 - **Refer** only what has no way out, where every option would (the escalation bar, amendments too):
   - make a security or compliance call;
   - reverse or narrow a standing ruling (`fleetc memory`) or a past one (applying one to a new
@@ -223,7 +226,7 @@ proposed. Delegated, settle its proposal, then rule; else recommend the same:
    the proposal (`fleetc proposal drop <id>`), and rule that the red is its own to repair.
 2. **Already being fixed** (a Duplicates match: a ticket in the standing convoy or the team's
    backlog, or an open proposal for the same red with a lower id than this one's): drop the
-   proposal, and `fleetc ticket block <its ticket> --by <the match's KEY>`.
+   proposal, and `fleetc ticket block <its ticket> --by <the match's KEY> --why "<the match>"`.
 3. **New**: `fleetc proposal accept <id> --convoy <the standing convoy>`, its title
    `<job>: <identifier> — <the fix>`.
 

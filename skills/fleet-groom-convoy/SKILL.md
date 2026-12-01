@@ -101,7 +101,8 @@ Plan: <the revised sequencing: the critical path, then the parallel hardening st
 Then apply what the operator approves, all of it or the rows they pick, and say what you ran:
 
 - **The goal**: `fleetc convoy open <C> --goal <KEY>`.
-- **Edges**: `fleetc ticket block <KEY> --by <KEY>`, `fleetc ticket unblock <KEY> --by <KEY>`.
+- **Edges**: `fleetc ticket block <KEY> --by <KEY>`, `fleetc ticket unblock <KEY> --by <KEY>` (a
+  captain or navigator adds `--why "<…>"`).
 - **A ticket's gaps**: the project's grooming skill on it (`/<groom_skill> <KEY>`), else
   `fleetc ticket edit <KEY> --body -`, starting from `fleetc ticket <KEY>` (it replaces the
   description whole). Weigh it back if it was anchored as not Ready (`fleetc weigh <KEY>`), once

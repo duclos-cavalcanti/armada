@@ -331,6 +331,10 @@ pub struct TicketLinkCmd {
     /// Sent by a captain: its convoy, which both tickets must be in.
     #[serde(default)]
     pub captain: Option<String>,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub navigator: bool,
 }
 
 /// Move a ticket into the active sprint, or back to the backlog (`POST /ticket-sprint`,
@@ -381,6 +385,8 @@ pub struct AmendCmd {
 pub struct AmendmentCmd {
     pub id: i64,
     pub refer: bool,
+    #[serde(default)]
+    pub applied: bool,
     pub why: String,
     #[serde(default)]
     pub captain: Option<String>,

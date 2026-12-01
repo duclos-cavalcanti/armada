@@ -698,7 +698,7 @@ fn handle_amend(request: &str, cmds: &Sender<Command>) -> String {
 fn handle_amendment(request: &str, cmds: &Sender<Command>) -> String {
     let parsed = parse_body::<wire::AmendmentCmd>(request).and_then(|dto| Ok((parse_captain(dto.captain.clone())?, dto)));
     match parsed {
-        Ok((captain, dto)) => relay(cmds, |reply| Command::SettleAmendment { id: domain::AmendmentId(dto.id), refer: dto.refer, why: dto.why, captain, reply }),
+        Ok((captain, dto)) => relay(cmds, |reply| Command::SettleAmendment { id: domain::AmendmentId(dto.id), refer: dto.refer, applied: dto.applied, why: dto.why, captain, reply }),
         Err(r) => r,
     }
 }
@@ -821,7 +821,14 @@ fn handle_ticket_link(request: &str, cmds: &Sender<Command>) -> String {
         Ok(c) => c,
         Err(e) => return http_response("400 Bad Request", "text/plain", &e.to_string()),
     };
-    if cmds.send(Command::LinkTicket { ticket, other, link, on: dto.on, captain, reply: reply_tx }).is_err() {
+    let lane = match captain {
+        Some(convoy) => match dto.why.filter(|w| !w.trim().is_empty()) {
+            Some(why) => Some(crate::scheduler::Lane { convoy, why, by: if dto.navigator { CrewKind::Navigator } else { CrewKind::Captain } }),
+            None => return http_response("400 Bad Request", "text/plain", "an in-convoy edge says why (--why)"),
+        },
+        None => None,
+    };
+    if cmds.send(Command::LinkTicket { ticket, other, link, on: dto.on, lane, reply: reply_tx }).is_err() {
         return http_response("503 Service Unavailable", "text/plain", "writer unavailable");
     }
     match reply_rx.recv() {
