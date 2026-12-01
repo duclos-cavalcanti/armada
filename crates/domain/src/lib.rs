@@ -1521,6 +1521,16 @@ impl EntityKind {
 
 /// Default liveness thresholds (seconds). The *defaults*; the running values are
 /// injected from config (fleetd), so they change without a recompile.
+pub const GROOM_ROUNDS: u64 = 2;
+
+pub fn after(a: &str, b: &str) -> bool {
+    let at = |t: &str| time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok();
+    match (at(a), at(b)) {
+        (Some(a), Some(b)) => a > b,
+        _ => a > b,
+    }
+}
+
 pub const LIVENESS_ACTIVE_SECS: i64 = 120;
 pub const LIVENESS_QUIET_SECS: i64 = 1800;
 

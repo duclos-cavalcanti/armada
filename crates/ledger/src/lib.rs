@@ -205,6 +205,23 @@ impl Ledger {
             .optional()?)
     }
 
+    pub fn awaiting_boatswain(&self) -> Result<Vec<(TicketKey, String, u64)>> {
+        let mut due = Vec::new();
+        for t in TicketRepo::board(self)?.into_iter().filter(|t| t.held) {
+            let Some((at, holds)) = self.not_ready(&t.key)? else { continue };
+            let convened = SessionRepo::for_ticket(self, &t.key)?.iter().any(|s| s.kind == CrewKind::Boatswain && after(&s.created_at, &at));
+            if !convened && holds <= GROOM_ROUNDS {
+                due.push((t.key, at, holds));
+            }
+        }
+        due.sort_by(|a, b| match (after(&a.1, &b.1), after(&b.1, &a.1)) {
+            (true, _) => std::cmp::Ordering::Greater,
+            (_, true) => std::cmp::Ordering::Less,
+            _ => std::cmp::Ordering::Equal,
+        });
+        Ok(due)
+    }
+
     /// Why a ticket is held: the reason on its latest `TicketHeld` event (`""` when the hold gave
     /// none; `None` when it was never held). The hold itself is the ticket's `held` flag.
     pub fn held_reason(&self, key: &TicketKey) -> Result<Option<String>> {

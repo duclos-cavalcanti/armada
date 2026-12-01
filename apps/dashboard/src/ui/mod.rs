@@ -256,7 +256,17 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
         Pane::Anchored => (
             format!(" Anchored · {} tickets {}", app.count(pane), peek(app, pane)),
             Some(header(&[("Ticket", 12), ("Convoy", 16), ("Boatswain", 11), ("Why", 0)])),
-            f.held.iter().map(|t| held_row(t, &f.held_reasons, f.convoy_no(t.convoy.as_ref()), f.boatswains.get(&t.key))).collect(),
+            f.held.iter().map(|t| held_row(t, &f.held_reasons, f.convoy_no(t.convoy.as_ref()), f.boatswain_on(&t.key).map(|c| c.state.clone().unwrap_or_else(|| "grooming".into())).as_ref())).collect(),
+        ),
+        Pane::Grooming => (
+            format!(" Boatswains · {} grooming ", app.count(pane)),
+            Some(header(&[("Ticket", 12), ("Convoy", 16), ("Path", 5), ("State", 10), ("Live", 7), ("Report", 7), ("Up", 7), ("Why held", 0)])),
+            f.boatswains.iter().map(|c| boatswain_row(c, f)).collect(),
+        ),
+        Pane::GroomQueue => (
+            format!(" Waiting for a boatswain · {} ", app.count(pane)),
+            Some(header(&[("#", 4), ("Ticket", 12), ("Convoy", 16), ("Path", 5), ("Waiting", 8), ("Round", 6), ("Why held", 0)])),
+            f.groom_queue.iter().enumerate().map(|(i, q)| groom_queue_row(i, q, f)).collect(),
         ),
         Pane::Health => (health_title(f), None, health_rows(f)),
         Pane::Log => (
@@ -615,6 +625,48 @@ fn held_row(t: &Ticket, reasons: &HashMap<String, String>, convoy_no: Option<i64
         convoy_cell(convoy_no, t.convoy.as_ref().map(|c| c.0.as_str()), 16),
         state_cell(boatswain.map(String::as_str)),
         (format!("⚓ {reason}"), 0, yellow()),
+    ])
+}
+
+// ── boatswains ─────────────────────────────────────────────────────────────────────
+
+fn ticket_convoy(f: &crate::source::Fleet, ticket: Option<&domain::TicketKey>) -> (String, usize, Style) {
+    let convoy = ticket.and_then(|t| f.board.iter().find(|b| &b.key == t)).and_then(|b| b.convoy.as_ref());
+    convoy_cell(f.convoy_no(convoy), convoy.map(|c| c.0.as_str()), 16)
+}
+
+fn path_cell(f: &crate::source::Fleet, ticket: Option<&domain::TicketKey>) -> (String, usize, Style) {
+    if f.on_path(ticket) { ("●".into(), 5, Style::default().fg(Color::Red)) } else { ("".into(), 5, dim()) }
+}
+
+fn why_held(f: &crate::source::Fleet, ticket: Option<&domain::TicketKey>) -> (String, usize, Style) {
+    let why = ticket.and_then(|t| f.held_reasons.get(&t.0)).filter(|r| !r.is_empty()).cloned().unwrap_or_else(|| "—".into());
+    (why, 0, dim())
+}
+
+fn boatswain_row(c: &CogRow, f: &crate::source::Fleet) -> Line<'static> {
+    let ticket = c.session.ticket.as_ref();
+    cells(vec![
+        (ticket.map(|t| t.0.clone()).unwrap_or_default(), 12, Style::default()),
+        ticket_convoy(f, ticket),
+        path_cell(f, ticket),
+        state_cell(c.state.as_deref()),
+        live_cell(c.liveness.as_deref(), f.is_up(c)),
+        (fmt_age(c.age_secs), 7, dim()),
+        (fmt_age(age_of(&c.session.created_at)), 7, dim()),
+        why_held(f, ticket),
+    ])
+}
+
+fn groom_queue_row(i: usize, (ticket, at, rounds): &(domain::TicketKey, String, u64), f: &crate::source::Fleet) -> Line<'static> {
+    cells(vec![
+        (format!("{}", i + 1), 4, dim()),
+        (ticket.0.clone(), 12, Style::default()),
+        ticket_convoy(f, Some(ticket)),
+        path_cell(f, Some(ticket)),
+        (fmt_age(age_of(at)), 8, yellow()),
+        (format!("{rounds}/{}", domain::GROOM_ROUNDS), 6, dim()),
+        why_held(f, Some(ticket)),
     ])
 }
 

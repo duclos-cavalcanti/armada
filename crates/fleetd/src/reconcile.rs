@@ -434,23 +434,15 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
             continue;
         }
         let Some(tkey) = &cog.session.ticket else { continue };
-        let grooming = ledger.not_ready(tkey)?.is_some_and(|(at, _)| after(&cog.session.created_at, &at));
+        let grooming = ledger.not_ready(tkey)?.is_some_and(|(at, _)| domain::after(&cog.session.created_at, &at));
         if cog.liveness == Liveness::Dead || !grooming {
             actions.push(Action::StandDown { ticket: tkey.0.clone(), kind: CrewKind::Boatswain.as_str().into() });
         } else {
             seated += 1;
         }
     }
-    let mut due = Vec::new();
-    for t in TicketRepo::board(ledger)?.into_iter().filter(|t| t.held) {
-        let Some((at, holds)) = ledger.not_ready(&t.key)? else { continue };
-        let convened = SessionRepo::for_ticket(ledger, &t.key)?.iter().any(|s| s.kind == CrewKind::Boatswain && after(&s.created_at, &at));
-        if !convened && holds <= GROOM_ROUNDS {
-            due.push((instant(&at), t.key.0.clone()));
-        }
-    }
-    due.sort();
-    actions.extend(due.into_iter().take(room(boatswains, seated)).map(|(_, ticket)| Action::LaunchBoatswain { ticket }));
+    let due = ledger.awaiting_boatswain()?;
+    actions.extend(due.into_iter().take(room(boatswains, seated)).map(|(ticket, _, _)| Action::LaunchBoatswain { ticket: ticket.0 }));
 
     // De-dup identical actions (e.g. a merged ship + terminal ticket both → one Reap).
     let mut seen: Vec<Action> = Vec::new();
@@ -760,7 +752,6 @@ pub(crate) fn escalation(ledger: &Ledger, ticket: &TicketKey) -> Result<Option<(
     Ok(None)
 }
 
-const GROOM_ROUNDS: u64 = 2;
 
 /// The ship is still open: not merged or closed.
 fn afloat(ledger: &Ledger, armada: &[Ship], id: &ShipId) -> Result<bool> {
@@ -796,14 +787,6 @@ fn in_review(ledger: &Ledger, ticket: &TicketKey) -> Result<bool> {
         }
     }
     Ok(false)
-}
-
-/// `a` is later than `b` (both RFC 3339; compared as text only when one won't parse).
-fn after(a: &str, b: &str) -> bool {
-    match (instant(a), instant(b)) {
-        (Some(a), Some(b)) => a > b,
-        _ => a > b,
-    }
 }
 
 /// `sleep_secs` have passed since `finished`: a convoy has rested since its last captain finished,

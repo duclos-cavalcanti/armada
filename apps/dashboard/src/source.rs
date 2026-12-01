@@ -124,7 +124,8 @@ pub struct Fleet {
     pub landing: Vec<LandingRow>,
     /// The ticketless cogs: captains (by convoy) + the lookouts (by ship).
     pub crew: Vec<CogRow>,
-    pub boatswains: HashMap<TicketKey, String>,
+    pub boatswains: Vec<CogRow>,
+    pub groom_queue: Vec<(TicketKey, String, u64)>,
     pub board: Vec<Ticket>,
     /// Why each held ticket is held (its key → the hold's reason, `""` when none was given).
     pub held_reasons: HashMap<String, String>,
@@ -201,18 +202,14 @@ impl Fleet {
         };
 
         let (mut workers, mut hands, mut crew) = (Vec::new(), Vec::new(), Vec::new());
-        let mut boatswains = HashMap::new();
+        let mut boatswains = Vec::new();
         for session in live {
             match session.kind {
                 CrewKind::Worker => workers.push(cog(session)?),
                 CrewKind::Hand => hands.push(cog(session)?),
                 CrewKind::Captain | CrewKind::Navigator | CrewKind::Lookout => crew.push(cog(session)?),
                 CrewKind::Sailor | CrewKind::Admiral => {}
-                CrewKind::Boatswain => {
-                    if let Some(t) = session.ticket.clone() {
-                        boatswains.insert(t, cog(session)?.state.unwrap_or_else(|| "grooming".into()));
-                    }
-                }
+                CrewKind::Boatswain => boatswains.push(cog(session)?),
             }
         }
         let building: HashSet<&TicketKey> = workers.iter().chain(&hands).filter_map(|c| c.session.ticket.as_ref()).collect();
@@ -327,6 +324,7 @@ impl Fleet {
             landing,
             crew,
             boatswains,
+            groom_queue: db.awaiting_boatswain()?,
             board,
             held_reasons,
             moored,
@@ -390,6 +388,8 @@ impl Fleet {
         self.landing.retain(|r| on(r.ship.ticket.as_ref()));
         self.armada.retain(|r| on(r.ship.ticket.as_ref()));
         self.held.retain(|t| on(Some(&t.key)));
+        self.boatswains.retain(|c| on(c.session.ticket.as_ref()));
+        self.groom_queue.retain(|(t, _, _)| on(Some(t)));
         let ships: HashSet<_> = self.armada.iter().map(|r| &r.ship.id).collect();
         self.crew.retain(|c| c.session.kind != CrewKind::Lookout || c.session.ship.as_ref().is_some_and(|s| ships.contains(s)));
     }
@@ -410,6 +410,10 @@ impl Fleet {
 
     fn convoy_cog(&self, kind: CrewKind, convoy: &domain::ConvoyKey) -> Option<&CogRow> {
         self.crew.iter().find(|c| c.session.kind == kind && c.session.convoy.as_ref() == Some(convoy))
+    }
+
+    pub fn boatswain_on(&self, ticket: &TicketKey) -> Option<&CogRow> {
+        self.boatswains.iter().find(|c| c.session.ticket.as_ref() == Some(ticket))
     }
 
     /// The live lookouts.
