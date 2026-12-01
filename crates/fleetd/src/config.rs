@@ -199,10 +199,27 @@ impl Effort {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct GrafanaConfig {
     pub source_user: String,
     pub repo: String,
+    pub endpoint: String,
+    pub connect_to: Option<String>,
+    pub tenant: String,
+    pub export_secs: u64,
+}
+
+impl Default for GrafanaConfig {
+    fn default() -> Self {
+        Self {
+            source_user: String::new(),
+            repo: String::new(),
+            endpoint: "https://otel-gateway.example.internal".into(),
+            connect_to: None,
+            tenant: "agent-factory".into(),
+            export_secs: 60,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +350,9 @@ impl Config {
         if let Some(g) = &self.grafana {
             ensure!(!g.source_user.is_empty() && g.source_user == g.source_user.to_lowercase(), "{path}: [grafana] source_user must be the lowercase GitLab username, got {:?}", g.source_user);
             ensure!(!g.repo.is_empty(), "{path}: [grafana] repo must name the project's short slug (e.g. \"mady\")");
+            ensure!(g.endpoint.starts_with("https://") && !g.endpoint.ends_with('/'), "{path}: [grafana] endpoint must be the gateway's https:// URL, no trailing slash, got {:?}", g.endpoint);
+            ensure!(g.connect_to.as_deref().is_none_or(|a| a.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())), "{path}: [grafana] connect_to must be <host>:<port>, got {:?}", g.connect_to);
+            ensure!(g.export_secs > 0, "{path}: [grafana] export_secs must be positive");
         }
         for kind in self.efforts.keys() {
             ensure!(domain::CrewKind::parse(kind).is_some(), "{path}: [efforts] {kind:?} is not a cog kind");
@@ -558,6 +578,12 @@ mod tests {
         assert!(c.validate().is_ok());
         let c: Config = toml::from_str(&format!("{FORGE}{TRACKER}[grafana]\nsource_user = \"Me\"\nrepo = \"mady\"\n")).unwrap();
         assert!(c.validate().is_err(), "Grafana's labels are case-sensitive: one user, one spelling");
+        let c: Config = toml::from_str(&format!("{FORGE}{TRACKER}[grafana]\nsource_user = \"me\"\nrepo = \"mady\"\nconnect_to = \"127.0.0.1\"\n")).unwrap();
+        assert!(c.validate().is_err(), "connect_to needs its port");
+        let c: Config = toml::from_str(&format!("{FORGE}{TRACKER}[grafana]\nsource_user = \"me\"\nrepo = \"mady\"\nconnect_to = \"127.0.0.1:47796\"\n")).unwrap();
+        let g = c.grafana.as_ref().unwrap();
+        assert_eq!((g.endpoint.as_str(), g.tenant.as_str(), g.export_secs), ("https://otel-gateway.example.internal", "agent-factory", 60));
+        assert!(c.validate().is_ok());
     }
 
     #[test]

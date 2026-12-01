@@ -27,6 +27,19 @@ CREATE TABLE IF NOT EXISTS telemetry (
 -- Access path: SUM(cost_usd) GROUP BY role[, ticket] over a time window (the rollup query).
 CREATE INDEX IF NOT EXISTS telemetry_by_role_ticket ON telemetry(role, ticket);
 CREATE INDEX IF NOT EXISTS telemetry_by_ts ON telemetry(ts);
+CREATE TABLE IF NOT EXISTS grafana_receipts (
+    segment_id          TEXT PRIMARY KEY,
+    metrics_exported_at TEXT,
+    logs_exported_at    TEXT,
+    CHECK (metrics_exported_at IS NOT NULL OR logs_exported_at IS NOT NULL)
+);
+CREATE TABLE IF NOT EXISTS grafana_counters (
+    series_key      TEXT PRIMARY KEY,
+    start_unix_nano TEXT NOT NULL,
+    value           REAL NOT NULL,
+    count           INTEGER NOT NULL DEFAULT 0,
+    buckets_json    TEXT NOT NULL DEFAULT '[]'
+);
 ";
 
 /// One ingested telemetry record (logs-first — a Claude Code log event).
@@ -103,6 +116,71 @@ impl TelemetryStore {
         )?;
         let rows = stmt.query_map(params![since], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Receipt {
+    pub metrics: bool,
+    pub logs: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Counter {
+    pub start_unix_nano: String,
+    pub value: f64,
+    pub count: i64,
+    pub buckets: Vec<i64>,
+}
+
+impl TelemetryStore {
+    pub fn receipts(&self, since: &str) -> Result<std::collections::HashMap<String, Receipt>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT segment_id, metrics_exported_at IS NOT NULL, logs_exported_at IS NOT NULL FROM grafana_receipts
+             WHERE metrics_exported_at >= ?1 OR logs_exported_at >= ?1",
+        )?;
+        let rows = stmt.query_map(params![since], |r| Ok((r.get(0)?, Receipt { metrics: r.get(1)?, logs: r.get(2)? })))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn counters(&self) -> Result<std::collections::HashMap<String, Counter>> {
+        let mut stmt = self.conn.prepare("SELECT series_key, start_unix_nano, value, count, buckets_json FROM grafana_counters")?;
+        let rows = stmt.query_map([], |r| {
+            let buckets: String = r.get(4)?;
+            Ok((r.get(0)?, Counter { start_unix_nano: r.get(1)?, value: r.get(2)?, count: r.get(3)?, buckets: serde_json::from_str(&buckets).unwrap_or_default() }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn commit_metrics(&self, counters: &[(String, Counter)], segments: &[String], at: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (key, c) in counters {
+            tx.execute(
+                "INSERT INTO grafana_counters (series_key, start_unix_nano, value, count, buckets_json) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(series_key) DO UPDATE SET value = excluded.value, count = excluded.count, buckets_json = excluded.buckets_json",
+                params![key, c.start_unix_nano, c.value, c.count, serde_json::to_string(&c.buckets)?],
+            )?;
+        }
+        for id in segments {
+            tx.execute(
+                "INSERT INTO grafana_receipts (segment_id, metrics_exported_at) VALUES (?1, ?2)
+                 ON CONFLICT(segment_id) DO UPDATE SET metrics_exported_at = excluded.metrics_exported_at",
+                params![id, at],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn commit_logs(&self, segments: &[String], at: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for id in segments {
+            tx.execute(
+                "INSERT INTO grafana_receipts (segment_id, logs_exported_at) VALUES (?1, ?2)
+                 ON CONFLICT(segment_id) DO UPDATE SET logs_exported_at = excluded.logs_exported_at",
+                params![id, at],
+            )?;
+        }
+        Ok(tx.commit()?)
     }
 }
 
@@ -304,5 +382,20 @@ mod tests {
         let recent = work_segments(&tdb, &ldb, "2026-12-01T10:30:00Z").unwrap();
         assert_eq!(recent.iter().map(|s| (s.session_id.as_str(), s.cost_usd)).collect::<Vec<_>>(), [("cog", 3.0)], "a segment ending after `since` keeps all its spend");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn receipts_and_counters_persist_per_signal() {
+        let db = TelemetryStore::in_memory().unwrap();
+        let c = Counter { start_unix_nano: "1".into(), value: 2.5, count: 1, buckets: vec![0, 1] };
+        db.commit_metrics(&[("k".into(), c.clone())], &["a".into(), "b".into()], "2026-12-01T10:00:00Z").unwrap();
+        db.commit_logs(&["a".into()], "2026-12-01T10:01:00Z").unwrap();
+        let r = db.receipts("2026-12-01T00:00:00Z").unwrap();
+        assert_eq!((r["a"], r["b"]), (Receipt { metrics: true, logs: true }, Receipt { metrics: true, logs: false }));
+        assert!(db.receipts("2026-12-02T00:00:00Z").unwrap().is_empty(), "older receipts aren't read");
+        let grown = Counter { start_unix_nano: "9".into(), value: 4.0, count: 2, buckets: vec![1, 1] };
+        db.commit_metrics(&[("k".into(), grown)], &[], "2026-12-01T10:02:00Z").unwrap();
+        let k = &db.counters().unwrap()["k"];
+        assert_eq!((k.start_unix_nano.as_str(), k.value, k.count, &k.buckets), ("1", 4.0, 2, &vec![1, 1]), "a series keeps its first start");
     }
 }

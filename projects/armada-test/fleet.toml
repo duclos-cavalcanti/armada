@@ -34,6 +34,10 @@ tender = "ARMT-6"
 # [grafana]
 # source_user = "<your lowercase GitLab username>"
 # repo        = "<the project's short slug>"
+# endpoint    = "https://otel-gateway.example.internal"   # the gateway's URL: the name its TLS and routing answer to
+# connect_to  = "127.0.0.1:47796"   # where to reach it, when not by that name (the host's export port: REMOTE.md)
+# tenant      = "agent-factory"
+# export_secs = 60   # fleetd sends what finished since its last export; an unreachable gateway skips the tick
 
 # --- the product's checkout, relative to this folder ---
 [project]
