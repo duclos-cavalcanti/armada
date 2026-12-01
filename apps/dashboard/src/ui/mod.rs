@@ -39,7 +39,7 @@ const HELP: &[(&str, &str)] = &[
     ("Tab / S-Tab", "next / previous tab"),
     ("↑↓ ^n^p 1-6", "focus a pane"),
     ("j / k", "row down / up"),
-    ("h / l", "swap a pane for its alternate: proposals ↔ anchored, workers ↔ hands"),
+    ("h / l", "swap a pane for its alternate: workers ↔ hands"),
     ("space", "zoom the focused pane"),
     ("c", "show only the critical paths' work"),
     ("u", "hide the anchored convoys and their work"),
@@ -51,7 +51,8 @@ const HELP: &[(&str, &str)] = &[
 const PANE_KEYS: &[(&str, &str)] = &[
     ("Convoys", "enter its captain · n its navigator · t its epic · a admiral"),
     ("Proposals", "enter read it · a accept · d drop"),
-    ("Anchored", "enter its boatswain · t its ticket · w weigh it"),
+    ("Held", "enter its boatswain · t its ticket · w weigh it"),
+    ("Boatswains", "enter its pane · t its ticket"),
     ("Dispatch", "t its ticket"),
     ("Workers/Hands", "enter its cog · t ticket · m MR · v verdict · a admiral"),
     ("Merge", "enter its sailor · t ticket · m MR · v verdict · a admiral"),
@@ -249,24 +250,19 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
             f.convoys.iter().map(|c| convoy_row(c, f)).collect(),
         ),
         Pane::Proposals => (
-            format!(" Proposals · {} open {}", app.count(pane), peek(app, pane)),
+            format!(" Proposals · {} open ", app.count(pane)),
             Some(header(&[("Id", 5), ("Ticket", 12), ("From", 12), ("Convoy", 16), ("Age", 6), ("Detail", 0)])),
             f.proposals.iter().map(|p| proposal_row(p, f.convoy_no(p.proposed.convoy()))).collect(),
         ),
-        Pane::Anchored => (
-            format!(" Anchored · {} tickets {}", app.count(pane), peek(app, pane)),
-            Some(header(&[("Ticket", 12), ("Convoy", 16), ("Boatswain", 11), ("Why", 0)])),
-            f.held.iter().map(|t| held_row(t, &f.held_reasons, f.convoy_no(t.convoy.as_ref()), f.boatswain_on(&t.key).map(|c| c.state.clone().unwrap_or_else(|| "grooming".into())).as_ref())).collect(),
+        Pane::Held => (
+            format!(" Held · {} tickets ", app.count(pane)),
+            Some(header(&[("Ticket", 12), ("Convoy", 16), ("Path", 5), ("Next", 13), ("Why held", 0)])),
+            f.held.iter().map(|t| held_row(t, f)).collect(),
         ),
-        Pane::Grooming => (
+        Pane::Boatswains => (
             format!(" Boatswains · {} grooming ", app.count(pane)),
             Some(header(&[("Ticket", 12), ("Convoy", 16), ("Path", 5), ("State", 10), ("Live", 7), ("Report", 7), ("Up", 7), ("Why held", 0)])),
             f.boatswains.iter().map(|c| boatswain_row(c, f)).collect(),
-        ),
-        Pane::GroomQueue => (
-            format!(" Waiting for a boatswain · {} ", app.count(pane)),
-            Some(header(&[("#", 4), ("Ticket", 12), ("Convoy", 16), ("Path", 5), ("Waiting", 8), ("Round", 6), ("Why held", 0)])),
-            f.groom_queue.iter().enumerate().map(|(i, q)| groom_queue_row(i, q, f)).collect(),
         ),
         Pane::Health => (health_title(f), None, health_rows(f)),
         Pane::Log => (
@@ -617,14 +613,23 @@ fn proposal_row(p: &Proposal, convoy_no: Option<i64>) -> Line<'static> {
     ])
 }
 
-/// Proposals · a convoy ticket a captain anchored (not Ready): its boatswain grooms it and weighs it.
-fn held_row(t: &Ticket, reasons: &HashMap<String, String>, convoy_no: Option<i64>, boatswain: Option<&String>) -> Line<'static> {
-    let reason = reasons.get(&t.key.0).map(String::as_str).filter(|r| !r.is_empty()).unwrap_or("(no reason given)");
+/// Held · a convoy ticket held off the line, and who moves it next: its boatswain (`grooming`), the
+/// queue reconcile seats boatswains from (`queued #n`), or the operator (`yours`: past its groom
+/// rounds, or held for another reason).
+fn held_row(t: &Ticket, f: &crate::source::Fleet) -> Line<'static> {
+    let queued = f.groom_queue.iter().position(|(k, _, _)| k == &t.key);
+    let (next, style) = match (f.boatswain_on(&t.key), queued) {
+        (Some(_), _) => ("grooming".to_string(), green()),
+        (None, Some(i)) => (format!("queued #{}", i + 1), yellow()),
+        (None, None) => ("yours".to_string(), Style::default().fg(Color::Red)),
+    };
+    let reason = f.held_reasons.get(&t.key.0).map(String::as_str).filter(|r| !r.is_empty()).unwrap_or("(no reason given)");
     cells(vec![
         (t.key.0.clone(), 12, Style::default()),
-        convoy_cell(convoy_no, t.convoy.as_ref().map(|c| c.0.as_str()), 16),
-        state_cell(boatswain.map(String::as_str)),
-        (format!("⚓ {reason}"), 0, yellow()),
+        convoy_cell(f.convoy_no(t.convoy.as_ref()), t.convoy.as_ref().map(|c| c.0.as_str()), 16),
+        path_cell(f, Some(&t.key)),
+        (next, 13, style),
+        (format!("⚓ {reason}"), 0, dim()),
     ])
 }
 
@@ -655,18 +660,6 @@ fn boatswain_row(c: &CogRow, f: &crate::source::Fleet) -> Line<'static> {
         (fmt_age(c.age_secs), 7, dim()),
         (fmt_age(age_of(&c.session.created_at)), 7, dim()),
         why_held(f, ticket),
-    ])
-}
-
-fn groom_queue_row(i: usize, (ticket, at, rounds): &(domain::TicketKey, String, u64), f: &crate::source::Fleet) -> Line<'static> {
-    cells(vec![
-        (format!("{}", i + 1), 4, dim()),
-        (ticket.0.clone(), 12, Style::default()),
-        ticket_convoy(f, Some(ticket)),
-        path_cell(f, Some(ticket)),
-        (fmt_age(age_of(at)), 8, yellow()),
-        (format!("{rounds}/{}", domain::GROOM_ROUNDS), 6, dim()),
-        why_held(f, Some(ticket)),
     ])
 }
 

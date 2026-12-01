@@ -28,29 +28,29 @@ struct Cli {
 }
 
 /// Top-level tabs, cycled by `Tab` / `S-Tab`. Fleet (the line, top-down by phase),
-/// Ships (every open MR, ours + allies), Board (the tickets), Boatswains (the live ones, and the
-/// held tickets waiting for one, in the order reconcile seats them), Health (the health check, check
-/// by check), Log (fleetd's log).
+/// Ships (every open MR, ours + allies), Board (the tickets), Readiness (what isn't Ready yet: the
+/// proposals, the held tickets and who moves each next, the boatswains grooming them), Health (the
+/// health check, check by check), Log (fleetd's log).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TabId {
     Fleet,
     Ships,
     Board,
-    Boatswains,
+    Readiness,
     Health,
     Log,
 }
 
 impl TabId {
     pub fn all() -> [TabId; 6] {
-        [TabId::Fleet, TabId::Ships, TabId::Board, TabId::Boatswains, TabId::Health, TabId::Log]
+        [TabId::Fleet, TabId::Ships, TabId::Board, TabId::Readiness, TabId::Health, TabId::Log]
     }
     pub fn label(self) -> &'static str {
         match self {
             TabId::Fleet => "Fleet",
             TabId::Ships => "Ships",
             TabId::Board => "Board",
-            TabId::Boatswains => "Boatswains",
+            TabId::Readiness => "Readiness",
             TabId::Health => "Health",
             TabId::Log => "Log",
         }
@@ -63,10 +63,10 @@ impl TabId {
     /// opens on the open convoys, then what waits on the operator before it can enter the line.
     pub fn panes(self) -> &'static [Pane] {
         match self {
-            TabId::Fleet => &[Pane::Convoys, Pane::Proposals, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
+            TabId::Fleet => &[Pane::Convoys, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
             TabId::Ships => &[Pane::Ships],
             TabId::Board => &[Pane::Tickets],
-            TabId::Boatswains => &[Pane::Grooming, Pane::GroomQueue],
+            TabId::Readiness => &[Pane::Proposals, Pane::Held, Pane::Boatswains],
             TabId::Health => &[Pane::Health],
             TabId::Log => &[Pane::Log],
         }
@@ -88,15 +88,14 @@ pub enum Pane {
     Tickets,
     Convoys,
     Proposals,
-    Anchored,
-    Grooming,
-    GroomQueue,
+    Held,
+    Boatswains,
     Health,
     Log,
 }
 
 impl Pane {
-    const COUNT: usize = 15;
+    const COUNT: usize = 14;
     const ALL: [Pane; Pane::COUNT] = [
         Pane::Dispatched,
         Pane::HandOrders,
@@ -108,9 +107,8 @@ impl Pane {
         Pane::Tickets,
         Pane::Convoys,
         Pane::Proposals,
-        Pane::Anchored,
-        Pane::Grooming,
-        Pane::GroomQueue,
+        Pane::Held,
+        Pane::Boatswains,
         Pane::Health,
         Pane::Log,
     ];
@@ -118,13 +116,13 @@ impl Pane {
     fn coordinate(self) -> &'static str {
         match self {
             Pane::Dispatched | Pane::HandOrders => "fleet/dispatched", // one row shape: an order
-            Pane::Impl | Pane::Hands | Pane::Grooming => "fleet/impl", // one row shape: a cog on a ticket
+            Pane::Impl | Pane::Hands | Pane::Boatswains => "fleet/impl", // one row shape: a cog on a ticket
             Pane::Merge => "fleet/merge",
             Pane::Reviews => "fleet/reviews",
             Pane::Ships => "ships/list",
-            Pane::Tickets | Pane::GroomQueue => "board/tickets",
+            Pane::Tickets => "board/tickets",
             Pane::Convoys => "fleet/convoys",
-            Pane::Proposals | Pane::Anchored => "fleet/proposals", // the row's kind tells them apart
+            Pane::Proposals | Pane::Held => "readiness/proposals", // the row's kind tells them apart
             Pane::Health => "health/checks",
             Pane::Log => "log/fleetd",
         }
@@ -136,8 +134,6 @@ impl Pane {
             Pane::HandOrders => Some(Pane::Dispatched),
             Pane::Impl => Some(Pane::Hands),
             Pane::Hands => Some(Pane::Impl),
-            Pane::Proposals => Some(Pane::Anchored),
-            Pane::Anchored => Some(Pane::Proposals),
             _ => None,
         }
     }
@@ -149,8 +145,6 @@ impl Pane {
             Pane::HandOrders => "Hands",
             Pane::Impl => "Workers",
             Pane::Hands => "Hands",
-            Pane::Proposals => "Proposals",
-            Pane::Anchored => "Anchored",
             _ => "",
         }
     }
@@ -263,9 +257,8 @@ impl App {
             Pane::Tickets => f.board.len(),
             Pane::Convoys => f.convoys.len(),
             Pane::Proposals => f.proposals.len(),
-            Pane::Anchored => f.held.len(),
-            Pane::Grooming => f.boatswains.len(),
-            Pane::GroomQueue => f.groom_queue.len(),
+            Pane::Held => f.held.len(),
+            Pane::Boatswains => f.boatswains.len(),
             Pane::Health => ui::health_rows(f).len(),
             Pane::Log => f.log.len(),
         }
@@ -283,7 +276,7 @@ impl App {
     ///   ships/list         iid  ticket  pilot  url  lookout_tmux
     ///   board/tickets      key  status  convoy
     ///   fleet/convoys      key  title  captain_tmux  navigator_tmux
-    ///   fleet/proposals    kind(proposal|anchored)  ref(proposal id | ticket key)
+    ///   readiness/proposals  kind(proposal|anchored)  ref(proposal id | ticket key)
     fn focused_action(&self) -> Option<(String, Vec<String>)> {
         let pane = self.pane();
         let i = self.cursor(pane);
@@ -338,13 +331,9 @@ impl App {
                 vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), tmux(f.captain_of(&c.key)), tmux(f.navigator_of(&c.key))]
             }),
             Pane::Proposals => f.proposals.get(i).map(|p| vec!["proposal".into(), p.id.0.to_string()]),
-            Pane::Anchored => f.held.get(i).map(|t| vec!["anchored".into(), t.key.0.clone()]),
-            Pane::Grooming => f.boatswains.get(i).map(|c| {
+            Pane::Held => f.held.get(i).map(|t| vec!["anchored".into(), t.key.0.clone()]),
+            Pane::Boatswains => f.boatswains.get(i).map(|c| {
                 vec![key(c.session.ticket.as_ref()), c.session.kind.as_str().into(), c.session.tmux_session.clone(), c.state.clone().unwrap_or_default(), String::new()]
-            }),
-            Pane::GroomQueue => f.groom_queue.get(i).map(|(t, _, _)| {
-                let convoy = f.board.iter().find(|b| &b.key == t).and_then(|b| b.convoy.as_ref()).map(|c| c.0.clone());
-                vec![t.0.clone(), "todo".into(), convoy.unwrap_or_default()]
             }),
             Pane::Health | Pane::Log => None, // no row actions; `y` yanks
         }?;
