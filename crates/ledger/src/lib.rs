@@ -80,8 +80,8 @@ impl Ledger {
         Ok(self
             .conn
             .query_row(
-                "SELECT created_at FROM events WHERE kind = ?1 AND entity_ref = 'sync' ORDER BY seq DESC LIMIT 1",
-                params![EventKind::TickRan.as_str()],
+                "SELECT created_at FROM events WHERE entity_kind = ?2 AND entity_ref = 'sync' AND kind = ?1 ORDER BY seq DESC LIMIT 1",
+                params![EventKind::TickRan.as_str(), EntityKind::Ticker.as_str()],
                 |r| r.get(0),
             )
             .optional()?)
@@ -193,13 +193,13 @@ impl Ledger {
         Ok(self
             .conn
             .query_row(
-                "SELECT e.created_at, (SELECT count(*) FROM events WHERE kind = ?2 AND entity_ref = ?1)
+                "SELECT e.created_at, (SELECT count(*) FROM events WHERE entity_kind = ?4 AND entity_ref = ?1 AND kind = ?2)
                  FROM events e
-                 WHERE e.kind = ?2 AND e.entity_ref = ?1
-                   AND e.seq > COALESCE((SELECT max(seq) FROM events WHERE kind = ?3 AND entity_ref = ?1), 0)
+                 WHERE e.entity_kind = ?4 AND e.entity_ref = ?1 AND e.kind = ?2
+                   AND e.seq > COALESCE((SELECT max(seq) FROM events WHERE entity_kind = ?4 AND entity_ref = ?1 AND kind = ?3), 0)
                    AND EXISTS (SELECT 1 FROM tickets WHERE key = ?1 AND held = 1)
                  ORDER BY e.seq DESC LIMIT 1",
-                params![key.0, EventKind::TicketNotReady.as_str(), EventKind::TicketReleased.as_str()],
+                params![key.0, EventKind::TicketNotReady.as_str(), EventKind::TicketReleased.as_str(), EntityKind::Ticket.as_str()],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
             )
             .optional()?)
@@ -228,8 +228,8 @@ impl Ledger {
         let payload: Option<String> = self
             .conn
             .query_row(
-                "SELECT payload_json FROM events WHERE kind = ?1 AND entity_ref = ?2 ORDER BY seq DESC LIMIT 1",
-                params![EventKind::TicketHeld.as_str(), key.0],
+                "SELECT payload_json FROM events WHERE entity_kind = ?3 AND entity_ref = ?2 AND kind = ?1 ORDER BY seq DESC LIMIT 1",
+                params![EventKind::TicketHeld.as_str(), key.0, EntityKind::Ticket.as_str()],
                 |r| r.get(0),
             )
             .optional()?;
