@@ -305,6 +305,10 @@ pub struct ProposalCmd {
     pub convoy: Option<String>,
     #[serde(default)]
     pub captain: Option<String>,
+    #[serde(default)]
+    pub navigator: bool,
+    #[serde(default)]
+    pub why: Option<String>,
 }
 
 /// Withdraw a ticket from the fleet for good (`POST /decommission`, `fleetc decommission`): close

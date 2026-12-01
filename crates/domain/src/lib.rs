@@ -218,6 +218,7 @@ pub enum EventKind {
     SessionAnchored, SessionWeighed,
     ConvoyAnchored, ConvoyWeighed,
     LookoutAnchored, LookoutWeighed,
+    ProposalSettled,
     TickRan,
     HealthChecked,
     CogRefloated, // fleetd nudged a cog its last turn's API error left aground
@@ -1590,6 +1591,7 @@ impl EventKind {
             EventKind::ConvoyWeighed => "convoy_weighed",
             EventKind::LookoutAnchored => "lookout_anchored",
             EventKind::LookoutWeighed => "lookout_weighed",
+            EventKind::ProposalSettled => "proposal_settled",
             EventKind::TickRan => "tick_ran",
             EventKind::HealthChecked => "health_checked",
             EventKind::CogRefloated => "cog_refloated",
@@ -1631,6 +1633,7 @@ impl EventKind {
             "convoy_weighed" => Some(Self::ConvoyWeighed),
             "lookout_anchored" => Some(Self::LookoutAnchored),
             "lookout_weighed" => Some(Self::LookoutWeighed),
+            "proposal_settled" => Some(Self::ProposalSettled),
             "tick_ran" => Some(Self::TickRan),
             "health_checked" => Some(Self::HealthChecked),
             "cog_refloated" => Some(Self::CogRefloated),

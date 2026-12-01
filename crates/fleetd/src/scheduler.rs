@@ -74,8 +74,8 @@ pub enum Command {
     SettleAmendment { id: AmendmentId, refer: bool, applied: bool, why: String, captain: Option<ConvoyKey>, reply: UrlReply },
     SetEpic { ticket: TicketKey, epic: ConvoyKey, reply: Reply }, // an action: move it under an epic (tracker, + ledger)
     Propose { from: Option<TicketKey>, proposed: Proposed, reply: UrlReply }, // hold a cog's proposal → its id
-    AcceptProposal { id: ProposalId, convoy: Option<ConvoyKey>, captain: Option<ConvoyKey>, reply: UrlReply }, // an action: accept it → its key (a new one is filed)
-    DropProposal { id: ProposalId, captain: Option<ConvoyKey>, reply: UrlReply },
+    AcceptProposal { id: ProposalId, convoy: Option<ConvoyKey>, lane: Option<Lane>, reply: UrlReply }, // an action: accept it → its key (a new one is filed)
+    DropProposal { id: ProposalId, lane: Option<Lane>, reply: UrlReply },
     AddToConvoy { convoy: ConvoyKey, ticket: TicketKey, hand: bool, reply: UrlReply }, // → what it says (and what it left)
     RemoveFromConvoy { convoy: ConvoyKey, ticket: TicketKey, reply: UrlReply },
     Decommission { ticket: TicketKey, reason: String, reply: UrlReply }, // an action: close MR, cancel, reap → what it did
@@ -397,10 +397,10 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
                 .map(|(id, key)| format!("proposal {}: {} — held for the operator (fleetc proposal {})", id.0, key.0, id.0));
             let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
-        Command::AcceptProposal { id, convoy, captain, reply } => {
-            let res = settles(ledger, captain.as_ref(), &id, convoy.as_ref())
+        Command::AcceptProposal { id, convoy, lane, reply } => {
+            let res = settles(ledger, lane.as_ref(), &id, convoy.as_ref())
                 .and_then(|()| accept_proposal(ledger, tracker, &id, convoy))
-                .map(|k| k.0)
+                .and_then(|k| settled(ledger, &id, lane.as_ref(), Some(&k)).map(|()| k.0))
                 .map_err(|e| format!("{e:#}"));
             let _ = reply.send(res);
         }
@@ -423,8 +423,10 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
             let res = recall(ledger, forge, tracker, host, &cfg.project.path, &ticket, &reason, weigh);
             let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
-        Command::DropProposal { id, captain, reply } => {
-            let res = settles(ledger, captain.as_ref(), &id, None).and_then(|()| drop_proposal(ledger, tracker, &id));
+        Command::DropProposal { id, lane, reply } => {
+            let res = settles(ledger, lane.as_ref(), &id, None)
+                .and_then(|()| drop_proposal(ledger, tracker, &id))
+                .and_then(|said| settled(ledger, &id, lane.as_ref(), None).map(|()| said));
             let _ = reply.send(res.map_err(|e| format!("{e:#}")));
         }
         Command::SetSetting { key, value, reply } => {
@@ -841,15 +843,37 @@ fn standing_holds(ledger: &Ledger, ticket: &TicketKey) -> Result<bool> {
     Ok(ConvoyRepo::active(ledger)?.iter().any(|c| c.standing && Some(&c.key) == theirs.as_ref()))
 }
 
-fn settles(ledger: &Ledger, captain: Option<&ConvoyKey>, id: &ProposalId, into: Option<&ConvoyKey>) -> Result<()> {
-    let Some(c) = captain else { return Ok(()) };
-    delegated(ledger, c)?;
+fn settles(ledger: &Ledger, lane: Option<&Lane>, id: &ProposalId, into: Option<&ConvoyKey>) -> Result<()> {
+    let Some(l) = lane else { return Ok(()) };
+    let c = &l.convoy;
     let p = open_proposal(ledger, id)?;
+    if l.by == CrewKind::Navigator {
+        let on = ConvoyRepo::active(ledger)?.iter().any(|v| &v.key == c && v.navigation);
+        anyhow::ensure!(on, "convoy {} isn't navigated: its proposals are the operator's", c.0);
+        let raised_here = p.from_ticket.as_ref().is_some_and(|f| in_convoy(ledger, c, f).is_ok());
+        anyhow::ensure!(raised_here || p.proposed.convoy() == Some(c), "proposal {} isn't convoy {}'s: neither raised from its tickets nor bound for it", id.0, c.0);
+        let target = into.or(p.proposed.convoy()).unwrap_or(c);
+        anyhow::ensure!(target == c, "a navigator accepts into its own convoy {}, not {}", c.0, target.0);
+        return Ok(());
+    }
+    delegated(ledger, c)?;
     let from = p.from_ticket.as_ref().ok_or_else(|| anyhow!("proposal {} came from no ticket: the operator settles it", id.0))?;
     in_convoy(ledger, c, from)?;
     let Some(target) = into.or(p.proposed.convoy()) else { return Ok(()) };
     let standing = ConvoyRepo::active(ledger)?.iter().any(|s| s.standing && &s.key == target);
     anyhow::ensure!(target == c || standing, "a captain accepts into its own convoy {} or a standing one, not {}", c.0, target.0);
+    Ok(())
+}
+
+fn settled(ledger: &Ledger, id: &ProposalId, lane: Option<&Lane>, accepted_as: Option<&TicketKey>) -> Result<()> {
+    let Some(l) = lane else { return Ok(()) };
+    ledger.append(
+        &now_rfc3339(),
+        EventKind::ProposalSettled,
+        EntityKind::Convoy,
+        &l.convoy.0,
+        &serde_json::json!({ "proposal": id.0, "accepted_as": accepted_as.map(|k| &k.0), "cog": l.by.as_str(), "why": l.why }),
+    )?;
     Ok(())
 }
 
@@ -2143,6 +2167,34 @@ mod tests {
     }
 
     #[test]
+    fn a_navigator_settles_its_navigated_convoys_proposals_into_it_and_says_why() {
+        let db = Ledger::in_memory().unwrap();
+        let (c9, c8) = (ConvoyKey("PROJ-9".into()), ConvoyKey("PROJ-8".into()));
+        db.open(&c9, None, false, "t1").unwrap();
+        db.open(&c8, None, false, "t1").unwrap();
+        let in_ = |key: &str, convoy: &ConvoyKey| TrackerTicket { convoy: Some(convoy.clone()), ..tt(key, TicketStatus::InProgress) };
+        let tracker = FakeTracker::new(vec![in_("PROJ-1", &c9), in_("PROJ-2", &c8), tt("PROJ-7", TicketStatus::Todo)]);
+        sync::sync_board(&db, &tracker, "now").unwrap();
+        let existing = |c: Option<&ConvoyKey>| Proposed::Existing { ticket: TicketKey("PROJ-7".into()), why: "w".into(), convoy: c.cloned() };
+        let raised = propose(&db, &tracker, Some(TicketKey("PROJ-1".into())), existing(None)).unwrap().0;
+        let bound = propose(&db, &tracker, Some(TicketKey("PROJ-2".into())), existing(Some(&c9))).unwrap().0;
+        let elsewhere = propose(&db, &tracker, Some(TicketKey("PROJ-2".into())), existing(None)).unwrap().0;
+        let nav = Lane { convoy: c9.clone(), why: "side work, off the path".into(), by: CrewKind::Navigator };
+
+        assert!(settles(&db, Some(&nav), &raised, Some(&c9)).unwrap_err().to_string().contains("isn't navigated"), "navigation is its mandate");
+        db.set_navigation(&c9, true, "t2").unwrap();
+        assert!(settles(&db, Some(&nav), &raised, Some(&c9)).is_ok(), "raised from its ticket, undelegated too");
+        assert!(settles(&db, Some(&nav), &bound, Some(&c9)).is_ok(), "bound for it");
+        assert!(settles(&db, Some(&nav), &elsewhere, Some(&c9)).is_err(), "another convoy's");
+        assert!(settles(&db, Some(&nav), &raised, Some(&c8)).is_err(), "into its own convoy only");
+
+        let key = accept_proposal(&db, &tracker, &raised, Some(c9.clone())).unwrap();
+        settled(&db, &raised, Some(&nav), Some(&key)).unwrap();
+        let e = &db.events_of(EventKind::ProposalSettled).unwrap()[0];
+        assert_eq!((e.entity_ref.as_str(), &e.payload["cog"], &e.payload["why"], &e.payload["accepted_as"]), ("PROJ-9", &serde_json::json!("navigator"), &serde_json::json!("side work, off the path"), &serde_json::json!("PROJ-7")));
+    }
+
+    #[test]
     fn a_delegated_captain_rules_settles_and_recommends_only_within_its_convoy() {
         let db = Ledger::in_memory().unwrap();
         let (c9, tender) = (ConvoyKey("PROJ-9".into()), ConvoyKey("PROJ-50".into()));
@@ -2162,11 +2214,12 @@ mod tests {
 
         let draft = TicketDraft { title: "Fix CI".into(), kind: "bug".into(), description: "…".into(), convoy: None, blocked_by: vec![], labels: vec![], components: vec![], points: None, priority: None, fix_versions: vec![] };
         let ours = propose(&db, &tracker, Some(one.clone()), Proposed::New(draft.clone())).unwrap().0;
-        assert!(settles(&db, Some(&c9), &ours, None).is_ok(), "into its own convoy");
-        assert!(settles(&db, Some(&c9), &ours, Some(&tender)).is_ok(), "into a standing one");
-        assert!(settles(&db, Some(&c9), &ours, Some(&ConvoyKey("PROJ-77".into()))).is_err(), "never another convoy");
+        let captain = Lane { convoy: c9.clone(), why: String::new(), by: CrewKind::Captain };
+        assert!(settles(&db, Some(&captain), &ours, None).is_ok(), "into its own convoy");
+        assert!(settles(&db, Some(&captain), &ours, Some(&tender)).is_ok(), "into a standing one");
+        assert!(settles(&db, Some(&captain), &ours, Some(&ConvoyKey("PROJ-77".into()))).is_err(), "never another convoy");
         let theirs = propose(&db, &tracker, Some(three.clone()), Proposed::New(draft)).unwrap().0;
-        assert!(settles(&db, Some(&c9), &theirs, None).is_err(), "another convoy's cog's");
+        assert!(settles(&db, Some(&captain), &theirs, None).is_err(), "another convoy's cog's");
 
         let worker = Session {
             id: SessionId(0),

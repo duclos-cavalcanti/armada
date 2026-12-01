@@ -82,7 +82,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc propose  --amend <KEY-N> --threads <id>[,<id>…] --body <text|->   (a sailor: ask its convoy's captain to edit another ticket for a reviewer's threads, the exact edit in the body; a newer ask replaces the open one)\n  \
      fleetc amendments [--ticket <KEY-N> | --convoy <KEY> | --all]   (the amendments asked from a ticket, or from a convoy's tickets: open, referred, applied, refused; a cog's own by default)\n  \
      fleetc amendment refuse|refer|applied <N> --why <text>   (a captain: refuse one, its why sent back to the threads, or refer it to the operator; the operator refuses; apply one with ticket edit --amendment, or mark it applied with no description edit: an edge, or a ticket at the tracker's size cap)\n  \
-     fleetc proposal [<id> | --convoy <KEY> | accept <id> [--convoy <KEY>] | drop <id>]   (the open proposals; --convoy: those bound for it or raised from its tickets; one in full; accept — official, into --convoy; drop — a proposed ticket is cancelled)\n  \
+     fleetc proposal [<id> | --convoy <KEY> | accept <id> [--convoy <KEY>] | drop <id>] [--why <text>]   (the open proposals; --convoy: those bound for it or raised from its tickets; one in full; a navigator settles its convoy's, with why; accept — official, into --convoy; drop — a proposed ticket is cancelled)\n  \
      fleetc launch   --title <t> --body <text> [--ticket <KEY-N>] [--target <branch>] [--draft] [--worktree <path>]   (open the MR for the worktree's branch; prints its URL)\n  \
      fleetc settings [list | set <key> <value> | env <kind>]   (live config levers, no restart; each cog's provider, read-only; env: the env a cog kind launches with)\n  \
      fleetc project                   (the project checkout's path, from fleet.toml)\n  \
@@ -1899,9 +1899,20 @@ fn amendment(args: &[String]) -> Result<()> {
 /// Reads are off the ledger. Settled by the operator, or a delegated convoy's captain for its own
 /// cogs' proposals; never another cog.
 fn proposal(args: &[String]) -> Result<()> {
-    if below_captain() && args.first().is_some_and(|a| a == "accept" || a == "drop") {
+    let settling = args.first().is_some_and(|a| a == "accept" || a == "drop");
+    if settling && below_captain() && !is_navigator() {
         bail!("a cog doesn't settle proposals — the operator does");
     }
+    let (args, why) = match args.iter().position(|a| a == "--why") {
+        Some(i) => (args.iter().enumerate().filter(|(j, _)| *j != i && *j != i + 1).map(|(_, a)| a.clone()).collect::<Vec<_>>(), args.get(i + 1).cloned()),
+        None => (args.to_vec(), None),
+    };
+    let args = args.as_slice();
+    let navigator = is_navigator();
+    if settling && navigator && why.as_deref().is_none_or(|w| w.trim().is_empty()) {
+        bail!("a navigator's settle says why (--why): the path it serves, or the ticket that covers it");
+    }
+    let lane = if navigator { lane_convoy() } else { captain_convoy() };
     let id = |s: Option<&String>| -> Result<i64> {
         let s = s.ok_or_else(|| anyhow!("needs a proposal <id>"))?;
         s.parse().map_err(|_| anyhow!("a proposal id is a number, got {s:?}"))
@@ -1921,9 +1932,10 @@ fn proposal(args: &[String]) -> Result<()> {
                 [flag, c] if flag == "--convoy" => Some(convoy_key(c, "proposal accept")?),
                 _ => bail!("usage: fleetc proposal accept <id> [--convoy <KEY>]"),
             };
-            post_and_print("/proposal-accept", &wire::ProposalCmd { id: id(args.get(1))?, convoy, captain: captain_convoy() })?;
+            let convoy = if navigator { convoy.or_else(|| lane.clone()) } else { convoy };
+            post_and_print("/proposal-accept", &wire::ProposalCmd { id: id(args.get(1))?, convoy, captain: lane.clone(), navigator, why: why.clone() })?;
         }
-        Some("drop") => post_and_print("/proposal-drop", &wire::ProposalCmd { id: id(args.get(1))?, convoy: None, captain: captain_convoy() })?,
+        Some("drop") => post_and_print("/proposal-drop", &wire::ProposalCmd { id: id(args.get(1))?, convoy: None, captain: lane.clone(), navigator, why: why.clone() })?,
         Some(_) => {
             let want = id(args.first())?;
             let p = pending_proposals()?.into_iter().find(|p| p.id.0 == want).ok_or_else(|| anyhow!("no open proposal {want}"))?;

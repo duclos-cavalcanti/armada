@@ -80,12 +80,19 @@ hold yet.
    question the canon leaves open is the operator's; you still settle ownership.
 4. **A gap no ticket owns** (a part of the outcome the path needs and nothing delivers) goes in
    through `/fleet-commission`, into the convoy, wired to what it blocks. First check the open
-   proposals: one that already covers it is recommended for accepting, never filed again.
-5. **Weigh the proposals** bound for the convoy or raised from its tickets (`fleetc proposal
-   --convoy <KEY>`; `fleetc proposal <id>` reads one), leaning hard toward a lean path: one joins
-   the path only when the goal can't prove the outcome without it; anything else is deferrable,
-   recommended into the convoy as a parallel stream or for dropping, never onto the path.
-   Accepting or dropping isn't yours: recommend each, by id, in your report.
+   proposals: accept one that already covers it, never file it again.
+5. **Settle the proposals** bound for the convoy or raised from its tickets (`fleetc proposal
+   --convoy <KEY>`; `fleetc proposal <id>` reads one). They're yours to decide, each with a why
+   fleetd records, leaning hard toward a lean path:
+   - **Accept** what the convoy should carry: `fleetc proposal accept <id> --why "<…>"` (it lands
+     in this convoy). It joins the path, wired into what it gates, only when the goal can't prove
+     the outcome without it; anything else is a parallel stream, never wired into the path.
+   - **Drop** only what's covered (name the ticket that covers it), already applied, or obsolete:
+     `fleetc proposal drop <id> --why "<…>"`. A dropped proposal's ticket is cancelled, so
+     deferrable work is accepted as a stream, never dropped.
+   - **An "Amend:" proposal** asks an edit of an existing ticket: apply what still holds against
+     its text now (a `fleetc ticket edit … --why` on a To Do ticket of the convoy), then drop it
+     as applied.
 
 ## Your lane
 
@@ -118,7 +125,7 @@ fleetd leaves an escalated navigator up. When the operator answers in your pane,
 ## Finish the pass
 
 ```bash
-fleetc status --cog navigator --state done --last-action "<path N → M tickets, edges +a −b, groomed g, filed f, proposals: accept #i (path) | #j (stream), drop #k, open: <question> | sound>"
+fleetc status --cog navigator --state done --last-action "<path N → M tickets, edges +a −b, groomed g, filed f, proposals accepted a (p on the path), dropped d, open: <question> | sound>"
 ```
 
 fleetd stands you down, and launches the next pass once the convoy has rested.

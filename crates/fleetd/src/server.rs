@@ -730,15 +730,20 @@ fn handle_proposal(request: &str, cmds: &Sender<Command>, accept: bool) -> Strin
         Err(r) => return r,
     };
     let id = domain::ProposalId(dto.id);
-    let captain = match parse_captain(dto.captain) {
-        Ok(c) => c,
+    let lane = match parse_captain(dto.captain) {
+        Ok(Some(convoy)) => match dto.why.filter(|w| !w.trim().is_empty()) {
+            Some(why) => Some(crate::scheduler::Lane { convoy, why, by: if dto.navigator { CrewKind::Navigator } else { CrewKind::Captain } }),
+            None if dto.navigator => return http_response("400 Bad Request", "text/plain", "a navigator's settle says why (--why)"),
+            None => Some(crate::scheduler::Lane { convoy, why: String::new(), by: CrewKind::Captain }),
+        },
+        Ok(None) => None,
         Err(r) => return r,
     };
     if !accept {
-        return relay(cmds, |reply| Command::DropProposal { id, captain, reply });
+        return relay(cmds, |reply| Command::DropProposal { id, lane, reply });
     }
     match dto.convoy.as_deref().map(ConvoyKey::parse).transpose() {
-        Ok(convoy) => relay(cmds, |reply| Command::AcceptProposal { id, convoy, captain, reply }),
+        Ok(convoy) => relay(cmds, |reply| Command::AcceptProposal { id, convoy, lane, reply }),
         Err(e) => http_response("400 Bad Request", "text/plain", &e.to_string()),
     }
 }
