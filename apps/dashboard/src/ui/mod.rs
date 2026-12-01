@@ -49,7 +49,7 @@ const HELP: &[(&str, &str)] = &[
 
 /// Each pane's keys, acting on its focused row (`handler.sh` maps them). The pane titles name none.
 const PANE_KEYS: &[(&str, &str)] = &[
-    ("Convoys", "enter its captain · t its epic · a admiral"),
+    ("Convoys", "enter its captain · n its navigator · t its epic · a admiral"),
     ("Proposals", "enter read it · a accept · d drop"),
     ("Anchored", "enter its boatswain · t its ticket · w weigh it"),
     ("Dispatch", "t its ticket"),
@@ -245,7 +245,7 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
         ),
         Pane::Convoys => (
             format!(" Convoys · {} open ", app.count(pane)),
-            Some(header(&[("Convoy", 16), ("Captain", 10), ("Live", 7), ("Launched", 9), ("Open", 6), ("Path", 6), ("Ref/Conf", 9), ("Title", 0)])),
+            Some(header(&[("Convoy", 16), ("Captain", 10), ("Live", 7), ("Launched", 9), ("Navigator", 10), ("Live", 7), ("Launched", 9), ("Open", 6), ("Path", 6), ("Ref/Conf", 9), ("Title", 0)])),
             f.convoys.iter().map(|c| convoy_row(c, f)).collect(),
         ),
         Pane::Proposals => (
@@ -509,21 +509,29 @@ fn convoy_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
         .copied()
         .filter(|t| f.critical.contains(&t.key) && t.status != Some(domain::TicketStatus::Cancelled))
         .collect();
-    let (captain, live) = match f.captain_of(&c.key) {
-        Some(cap) => {
-            let state = cap.state.clone().unwrap_or_else(|| "·".into());
+    let cog = |row: Option<&CogRow>| match row {
+        Some(r) => {
+            let state = r.state.clone().unwrap_or_else(|| "·".into());
             let style = state_style(&state);
-            ((state, 10, style), live_cell(cap.liveness.as_deref(), f.is_up(cap)))
+            ((state, 10, style), live_cell(r.liveness.as_deref(), f.is_up(r)))
         }
         None => (("—".into(), 10, dim()), ("off".into(), 7, dim())),
     };
+    let launched = |at: &std::collections::HashMap<String, String>| (fmt_age(at.get(&c.key.0).and_then(|at| age_of(at))), 9, dim());
+    let (captain, captain_live) = cog(f.captain_of(&c.key));
+    let navigator = match (c.navigation, f.navigator_of(&c.key)) {
+        (false, None) => (("—".into(), 10, dim()), ("off".into(), 7, dim())),
+        (_, row) => cog(row),
+    };
     let anchor = if c.anchored_at.is_some() { "⚓ " } else { "" };
-    let launched = fmt_age(f.captain_launched.get(&c.key.0).and_then(|at| age_of(at)));
     cells(vec![
         convoy_cell(Some(c.no).filter(|n| *n > 0), Some(&c.key.0), 16),
         captain,
-        live,
-        (launched, 9, dim()),
+        captain_live,
+        launched(&f.captain_launched),
+        navigator.0,
+        navigator.1,
+        launched(&f.navigator_launched),
         (format!("{open}/{}", members.len()), 6, Style::default()),
         match c.goal {
             Some(_) => (format!("{}/{}", path.iter().filter(|t| is_open(t)).count(), path.len()), 6, Style::default()),

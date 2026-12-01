@@ -24,7 +24,7 @@
 #   fleet/reviews      $1=mr_iid  $2=url  $3=lookout_tmux
 #   ships/list         $1=iid  $2=ticket  $3=pilot  $4=url  $5=lookout_tmux
 #   board/tickets      $1=key  $2=status  $3=convoy
-#   fleet/convoys      $1=key  $2=title  $3=captain_tmux
+#   fleet/convoys      $1=key  $2=title  $3=captain_tmux  $4=navigator_tmux
 #   fleet/proposals    $1=kind(proposal|anchored)  $2=ref(proposal id | ticket key)
 #
 # Forge- and tracker-neutral: links come from the fleet itself (`fleetc -C "$FLEET_PROJECT_DIR"`,
@@ -93,6 +93,7 @@ main() {
     case "$coord/$key" in
         # ---- Fleet · convoys ----------------------------------------------
         fleet/convoys/enter) launch_tmux "${3:-}" "convoy ${1:-} has no captain" ;;
+        fleet/convoys/n) launch_tmux "${4:-}" "convoy ${1:-} has no navigator" ;;
         fleet/convoys/t) launch_ticket "${1:-}" ;;
         fleet/convoys/a) [ -n "${1:-}" ] || fail "no convoy on this row"; convene "$1" "Let's take a look at convoy $1." ;;
 

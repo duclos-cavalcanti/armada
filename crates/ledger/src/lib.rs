@@ -149,6 +149,10 @@ impl Ledger {
         self.latest_captain("ended_at", convoy)
     }
 
+    pub fn last_navigator_launch(&self, convoy: &ConvoyKey) -> Result<Option<String>> {
+        self.latest_of(CrewKind::Navigator, "created_at", convoy)
+    }
+
     pub fn last_navigator_finish(&self, convoy: &ConvoyKey) -> Result<Option<String>> {
         self.latest_of(CrewKind::Navigator, "ended_at", convoy)
     }
@@ -1269,6 +1273,9 @@ mod tests {
         db.start(&Session { created_at: "2026-01-02T00:00:00Z".into(), ..captain_on("PROJ-100") }).unwrap().unwrap();
         assert_eq!(db.last_captain_launch(&convoy).unwrap().as_deref(), Some("2026-01-02T00:00:00Z"));
         assert_eq!(db.last_captain_finish(&convoy).unwrap().as_deref(), Some("2026-01-01T00:05:00Z"), "the live one hasn't finished");
+        assert_eq!(db.last_navigator_launch(&convoy).unwrap(), None, "a captain's launch isn't a navigator's");
+        db.start(&Session { kind: CrewKind::Navigator, created_at: "2026-01-03T00:00:00Z".into(), ..captain_on("PROJ-100") }).unwrap().unwrap();
+        assert_eq!(db.last_navigator_launch(&convoy).unwrap().as_deref(), Some("2026-01-03T00:00:00Z"));
     }
 
     #[test]

@@ -136,6 +136,7 @@ pub struct Fleet {
     pub critical: HashSet<TicketKey>,
     /// Each open convoy's latest captain launch (its key → when), if it ever had one.
     pub captain_launched: HashMap<String, String>,
+    pub navigator_launched: HashMap<String, String>,
     /// Each convoy's inspection verdicts: `(refuted, confirmed)`.
     pub verdicts: HashMap<String, (i64, i64)>,
     /// Work cogs found mid-ticket, waiting on the operator to accept or drop it.
@@ -297,10 +298,13 @@ impl Fleet {
 
         let convoys = ConvoyRepo::active(&db)?;
         let critical = domain::critical_paths(&convoys, &board);
-        let mut captain_launched = HashMap::new();
+        let (mut captain_launched, mut navigator_launched) = (HashMap::new(), HashMap::new());
         for c in &convoys {
             if let Some(at) = db.last_captain_launch(&c.key)? {
                 captain_launched.insert(c.key.0.clone(), at);
+            }
+            if let Some(at) = db.last_navigator_launch(&c.key)? {
+                navigator_launched.insert(c.key.0.clone(), at);
             }
         }
         // Held with no order, still open, in an open convoy: a captain's not-Ready ticket, or a
@@ -330,6 +334,7 @@ impl Fleet {
             convoys,
             critical,
             captain_launched,
+            navigator_launched,
             verdicts: db.verdicts()?.into_iter().map(|(c, r, k)| (c.0, (r, k))).collect(),
             held,
             // A ledger older than the proposals table has none — fleetd adds it on its next start.
@@ -396,7 +401,15 @@ impl Fleet {
 
     /// The live captain commanding a convoy, if one is.
     pub fn captain_of(&self, convoy: &domain::ConvoyKey) -> Option<&CogRow> {
-        self.crew.iter().find(|c| c.session.convoy.as_ref() == Some(convoy))
+        self.convoy_cog(CrewKind::Captain, convoy)
+    }
+
+    pub fn navigator_of(&self, convoy: &domain::ConvoyKey) -> Option<&CogRow> {
+        self.convoy_cog(CrewKind::Navigator, convoy)
+    }
+
+    fn convoy_cog(&self, kind: CrewKind, convoy: &domain::ConvoyKey) -> Option<&CogRow> {
+        self.crew.iter().find(|c| c.session.kind == kind && c.session.convoy.as_ref() == Some(convoy))
     }
 
     /// The live lookouts.

@@ -272,7 +272,7 @@ impl App {
     ///   fleet/reviews      mr_iid  url  lookout_tmux
     ///   ships/list         iid  ticket  pilot  url  lookout_tmux
     ///   board/tickets      key  status  convoy
-    ///   fleet/convoys      key  title  captain_tmux
+    ///   fleet/convoys      key  title  captain_tmux  navigator_tmux
     ///   fleet/proposals    kind(proposal|anchored)  ref(proposal id | ticket key)
     fn focused_action(&self) -> Option<(String, Vec<String>)> {
         let pane = self.pane();
@@ -324,8 +324,8 @@ impl App {
                 ]
             }),
             Pane::Convoys => f.convoys.get(i).map(|c| {
-                let captain = f.captain_of(&c.key).map(|s| s.session.tmux_session.clone());
-                vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), captain.unwrap_or_default()]
+                let tmux = |cog: Option<&crate::source::CogRow>| cog.map(|s| s.session.tmux_session.clone()).unwrap_or_default();
+                vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), tmux(f.captain_of(&c.key)), tmux(f.navigator_of(&c.key))]
             }),
             Pane::Proposals => f.proposals.get(i).map(|p| vec!["proposal".into(), p.id.0.to_string()]),
             Pane::Anchored => f.held.get(i).map(|t| vec!["anchored".into(), t.key.0.clone()]),
