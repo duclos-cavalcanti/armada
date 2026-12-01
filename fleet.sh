@@ -57,7 +57,11 @@ restart() {
     cargo build -q -p fleetd
     ./install.sh --fleetc
     stop
-    nohup target/debug/fleetd -C "projects/$PROJECT" </dev/null >/dev/null 2>&1 &
+    # Its own session where setsid exists (Linux; macOS has none), so the shell that ran this
+    # (a harness's tool call included) can't take fleetd down with its process group.
+    local detach=()
+    if command -v setsid >/dev/null; then detach=(setsid); fi
+    "${detach[@]+"${detach[@]}"}" nohup target/debug/fleetd -C "projects/$PROJECT" </dev/null >/dev/null 2>&1 &
 }
 
 dashboard() { cargo run --release -p dashboard -- -C "projects/$PROJECT"; }
