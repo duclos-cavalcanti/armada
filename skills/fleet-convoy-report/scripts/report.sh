@@ -10,7 +10,7 @@ die() { echo "report.sh: $*" >&2; exit 1; }
 main() {
   [[ $# -ge 2 ]] || die "usage: report.sh <project-dir> <convoy KEY|#N> [<out.html>]"
   local proj=$1 convoy=$2 out=${3:-}
-  local here ledger ctx key first led url now spend data name
+  local here ledger ctx key first led url now spend data name tmp
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   name=$(basename "$(cd "$proj" && pwd)")
   ledger="$proj/.fleet/ledger.db"
@@ -32,8 +32,14 @@ main() {
             | jq --arg key "$key" '[.by_convoy[] | select(.convoy == $key) | {role, usd}]')
   fi
 
-  data=$(jq -n --argjson ctx "$ctx" --argjson led "$led" --argjson spend "$spend" --arg url "$url" --arg now "$now" \
-           --arg project "$name" -f "$here/summary.jq")
+  # Through files, not argv: one argument (or environment string) is capped at 128 KiB on Linux.
+  tmp=$(mktemp -d)
+  trap "rm -rf '$tmp'" EXIT
+  printf '%s' "$ctx" > "$tmp/ctx.json"
+  printf '%s' "$led" > "$tmp/led.json"
+  printf '%s' "$spend" > "$tmp/spend.json"
+  data=$(jq -n --slurpfile ctx "$tmp/ctx.json" --slurpfile led "$tmp/led.json" --slurpfile spend "$tmp/spend.json" \
+           --arg url "$url" --arg now "$now" --arg project "$name" -f "$here/summary.jq")
 
   if [[ -z $out ]]; then
     # The repo's reports/, beside projects/: <convoy title>_<UTC date>.html, the title made a file
@@ -43,8 +49,9 @@ main() {
     out="$out/$(jq -r '.convoy.title // .convoy.key' <<<"$data" | tr '[:upper:]' '[:lower:]' \
           | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')_$(date -u +%Y-%m-%d).html"
   fi
-  # `</` escaped so no ticket text can close the data's <script>; ENVIRON, as `awk -v` unescapes.
-  DATA=${data//<\//<\\/} awk '$0 == "__DATA__" { print ENVIRON["DATA"]; next } { print }' \
+  # `</` escaped so no ticket text can close the data's <script>.
+  printf '%s\n' "${data//<\//<\\/}" > "$tmp/data.json"
+  awk -v data="$tmp/data.json" '$0 == "__DATA__" { while ((getline l < data) > 0) print l; next } { print }' \
     "$here/../template.html" > "$out"
 
   echo "$out"

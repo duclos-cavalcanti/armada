@@ -10,7 +10,8 @@ def weight: {todo: 0, progress: 1, qa: 2, done: 3}[.];
 # How far a set of tickets has moved, in %.
 def grade: if length == 0 then 0 else (map(.stage | weight) | add) * 100 / (3 * length) | round end;
 
-($led.manual) as $manual
+$ctx[0] as $ctx | $led[0] as $led | $spend[0] as $spend
+| ($led.manual) as $manual
 | ($ctx.tickets | map(select(.status != "cancelled"))) as $live
 | ($live | map(
     .key as $k
