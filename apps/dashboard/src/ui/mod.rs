@@ -3,7 +3,7 @@
 //! focused row highlighted. A plain `Paragraph` per pane, scrolled just enough to keep the
 //! cursor row in view (the Log pane is the long one).
 
-use crate::source::{open_blockers, CogRow, LandingRow, OrderRow, Phase, ShipRow};
+use crate::source::{CogRow, LandingRow, OrderRow, Phase, ShipRow};
 use crate::{App, Pane, TabId};
 use domain::{Convoy, Event, HealthCheck, HealthStatus, PipelineStatus, Proposal, Proposed, ShipSnapshot, Ticket};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -11,7 +11,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
 use ratatui::Frame;
-use std::collections::{HashMap, HashSet};
 
 /// How long a notice stays up.
 const NOTICE_SECS: u64 = 5;
@@ -58,8 +57,6 @@ const PANE_KEYS: &[(&str, &str)] = &[
     ("Workers/Hands", "enter its cog · t ticket · m MR · v verdict · a admiral"),
     ("Merge", "enter its sailor · t ticket · m MR · v verdict · a admiral"),
     ("Reviews", "enter its lookout · m MR"),
-    ("Ships", "m MR · t ticket · l its lookout"),
-    ("Board", "t its ticket"),
 ];
 
 fn render_help(f: &mut Frame) {
@@ -238,12 +235,6 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
             format!(" Reviews · {} on watch ", app.count(pane)),
             Some(header(&[("MR", 7), ("On", 11), ("Pilot", 14), ("Lookout", 10), ("Live", 7), ("Age", 6), ("Title", 0)])),
             f.lookouts().map(|c| review_row(c, f.is_up(c), f.ship_on(c))).collect(),
-        ),
-        Pane::Ships => (ships_title(app), None, ship_rows(app)),
-        Pane::Tickets => (
-            format!(" board · {} tickets ", app.count(pane)),
-            None,
-            ticket_rows(&f.board, &f.held_reasons, &f.moored),
         ),
         Pane::Convoys => (
             format!(" Convoys · {} open ", app.count(pane)),
@@ -431,82 +422,6 @@ fn review_row(c: &CogRow, up: bool, ship: Option<&ShipRow>) -> Line<'static> {
         (fmt_age(c.age_secs), 6, dim()),
         (title, 0, Style::default()),
     ])
-}
-
-// ── ships · board ────────────────────────────────────────────────────────────────
-
-/// The Ships pane title counts the lookouts on watch, each reviewing one of these ships.
-fn ships_title(app: &App) -> String {
-    let lookouts = match app.fleet.lookouts().count() {
-        0 => "no lookout on watch".into(),
-        n => format!("{} lookout{} on watch", app.count(Pane::Reviews), if n == 1 { "" } else { "s" }),
-    };
-    format!(" ships · {} open · {} ", app.count(Pane::Ships), lookouts)
-}
-
-/// One line per ship; the last column is its review: `◎` a lookout is on it, `✓` reviewed at its
-/// head, `·` not yet.
-fn ship_rows(app: &App) -> Vec<Line<'static>> {
-    app.fleet
-        .armada
-        .iter()
-        .map(|r| {
-            let watched = app.fleet.lookout_on(&r.ship.id).is_some();
-            let owner = r.ship.ticket.as_ref().map(|t| t.0.clone()).unwrap_or_else(|| format!("@{}", r.ship.pilot));
-            let (state, pipe, appr, reviewed) = match &r.snapshot {
-                Some(s) => (
-                    format!("{:?}", s.state).to_lowercase(),
-                    s.pipeline.map(|p| format!("{:?}", p).to_lowercase()).unwrap_or_else(|| "—".into()),
-                    format!("{}/{}", s.approvals.current, s.approvals.required),
-                    if watched {
-                        "◎"
-                    } else if r.ship.reviewed.as_deref() == Some(s.head_sha.as_str()) {
-                        "✓"
-                    } else {
-                        "·"
-                    },
-                ),
-                None => ("—".into(), "—".into(), "—".into(), "·"),
-            };
-            let sailor = &r.sailor;
-            Line::from(format!(
-                "!{:<6} {:<14} {:<7} {:<8} {:>5} {:<9} {}",
-                r.ship.iid, owner, state, pipe, appr, sailor, reviewed,
-            ))
-        })
-        .collect()
-}
-
-/// One line per ticket; a moored one shows `🪢`, one waiting on open blockers `⛔ <keys>`, an
-/// anchored one `⚓ <reason>`.
-fn ticket_rows(board: &[Ticket], held_reasons: &HashMap<String, String>, moored: &HashSet<String>) -> Vec<Line<'static>> {
-    board
-        .iter()
-        .map(|t| {
-            let status = t.status.map(|s| s.as_str().to_string()).unwrap_or_else(|| "—".into());
-            let convoy = t.convoy.as_ref().map(|c| c.0.clone()).unwrap_or_default();
-            let mut gate = String::new();
-            if moored.contains(&t.key.0) {
-                gate += " 🪢";
-            }
-            let waiting = open_blockers(t, board);
-            if !waiting.is_empty() {
-                gate += &format!(" ⛔ {}", waiting.join(", "));
-            }
-            if t.held {
-                let reason = held_reasons.get(&t.key.0).map(String::as_str).unwrap_or("");
-                gate += &format!(" ⚓ {reason}"); // last: the screen clips it, a yank keeps it whole
-            }
-            Line::from(format!(
-                "{:<12} {:<12} {:<10} {}{}",
-                t.key.0,
-                status,
-                convoy,
-                short(t.title.as_deref().unwrap_or(""), 40),
-                gate.trim_end(),
-            ))
-        })
-        .collect()
 }
 
 /// An open convoy: its captain (the cog that dispatches it) while one is live — `enter` switches

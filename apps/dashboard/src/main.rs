@@ -27,29 +27,24 @@ struct Cli {
     dir: Option<PathBuf>,
 }
 
-/// Top-level tabs, cycled by `Tab` / `S-Tab`. Fleet (the line, top-down by phase),
-/// Ships (every open MR, ours + allies), Board (the tickets), Readiness (what isn't Ready yet: the
-/// navigators keeping each path Ready, the proposals, the held tickets and who moves each next, the
+/// Top-level tabs, cycled by `Tab` / `S-Tab`. Fleet (the line, top-down by phase), Readiness
+/// (what isn't Ready yet: the navigators keeping each path Ready, the proposals, the held tickets and who moves each next, the
 /// boatswains grooming them), Health (the health check, check by check), Log (fleetd's log).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TabId {
     Fleet,
-    Ships,
-    Board,
     Readiness,
     Health,
     Log,
 }
 
 impl TabId {
-    pub fn all() -> [TabId; 6] {
-        [TabId::Fleet, TabId::Ships, TabId::Board, TabId::Readiness, TabId::Health, TabId::Log]
+    pub fn all() -> [TabId; 4] {
+        [TabId::Fleet, TabId::Readiness, TabId::Health, TabId::Log]
     }
     pub fn label(self) -> &'static str {
         match self {
             TabId::Fleet => "Fleet",
-            TabId::Ships => "Ships",
-            TabId::Board => "Board",
             TabId::Readiness => "Readiness",
             TabId::Health => "Health",
             TabId::Log => "Log",
@@ -64,8 +59,6 @@ impl TabId {
     pub fn panes(self) -> &'static [Pane] {
         match self {
             TabId::Fleet => &[Pane::Convoys, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
-            TabId::Ships => &[Pane::Ships],
-            TabId::Board => &[Pane::Tickets],
             TabId::Readiness => &[Pane::Navigators, Pane::Proposals, Pane::Held, Pane::Boatswains],
             TabId::Health => &[Pane::Health],
             TabId::Log => &[Pane::Log],
@@ -84,8 +77,6 @@ pub enum Pane {
     Hands,
     Merge,
     Reviews,
-    Ships,
-    Tickets,
     Convoys,
     Navigators,
     Proposals,
@@ -96,7 +87,7 @@ pub enum Pane {
 }
 
 impl Pane {
-    const COUNT: usize = 15;
+    const COUNT: usize = 13;
     const ALL: [Pane; Pane::COUNT] = [
         Pane::Dispatched,
         Pane::HandOrders,
@@ -104,8 +95,6 @@ impl Pane {
         Pane::Hands,
         Pane::Merge,
         Pane::Reviews,
-        Pane::Ships,
-        Pane::Tickets,
         Pane::Convoys,
         Pane::Navigators,
         Pane::Proposals,
@@ -121,8 +110,6 @@ impl Pane {
             Pane::Impl | Pane::Hands | Pane::Boatswains => "fleet/impl", // one row shape: a cog on a ticket
             Pane::Merge => "fleet/merge",
             Pane::Reviews => "fleet/reviews",
-            Pane::Ships => "ships/list",
-            Pane::Tickets => "board/tickets",
             Pane::Convoys => "fleet/convoys",
             Pane::Navigators => "readiness/navigators",
             Pane::Proposals | Pane::Held => "readiness/proposals", // the row's kind tells them apart
@@ -164,7 +151,7 @@ pub enum YankScope {
 pub struct App {
     pub tab: TabId,
     /// The focused pane on each tab (indexed by `TabId`).
-    focus: [Pane; 6],
+    focus: [Pane; 4],
     /// The row cursor of each pane (indexed by `Pane`).
     cursors: [usize; Pane::COUNT],
     /// The slots showing their alternate pane (indexed by the slot's `Pane`).
@@ -256,8 +243,6 @@ impl App {
             Pane::Hands => f.hands.len(),
             Pane::Merge => f.landing.len(),
             Pane::Reviews => f.lookouts().count(),
-            Pane::Ships => f.armada.len(),
-            Pane::Tickets => f.board.len(),
             Pane::Convoys => f.convoys.len(),
             Pane::Proposals => f.proposals.len(),
             Pane::Navigators => f.navigated().count(),
@@ -277,8 +262,6 @@ impl App {
     ///   fleet/impl         ticket  kind  tmux_session  state  mr_iid
     ///   fleet/merge        ticket  mr_iid  url  sailor_tmux  sailor_state
     ///   fleet/reviews      mr_iid  url  lookout_tmux
-    ///   ships/list         iid  ticket  pilot  url  lookout_tmux
-    ///   board/tickets      key  status  convoy
     ///   fleet/convoys      key  title  captain_tmux  navigator_tmux
     ///   readiness/navigators key  title  navigator_tmux
     ///   readiness/proposals  kind(proposal|anchored)  ref(proposal id | ticket key)
@@ -318,17 +301,6 @@ impl App {
                     ship.map(|r| r.ship.iid.to_string()).unwrap_or_default(),
                     ship.map(|r| r.ship.url.clone()).unwrap_or_default(),
                     c.session.tmux_session.clone(),
-                ]
-            }),
-            Pane::Ships => f.armada.get(i).map(|r| {
-                let lookout = f.lookout_on(&r.ship.id).map(|c| c.session.tmux_session.clone()).unwrap_or_default();
-                vec![r.ship.iid.to_string(), key(r.ship.ticket.as_ref()), r.ship.pilot.clone(), r.ship.url.clone(), lookout]
-            }),
-            Pane::Tickets => f.board.get(i).map(|t| {
-                vec![
-                    t.key.0.clone(),
-                    t.status.map(|s| s.as_str().to_string()).unwrap_or_default(),
-                    t.convoy.as_ref().map(|c| c.0.clone()).unwrap_or_default(),
                 ]
             }),
             Pane::Convoys => f.convoys.get(i).map(|c| {
