@@ -145,10 +145,6 @@ impl Gateway for Curl<'_> {
         curl.args(["-sS", "--max-time", &POST_TIMEOUT_SECS.to_string(), "-X", "POST", &url])
             .args(["-H", &format!("x-tenant-id: {}", cfg.tenant), "-H", "Content-Type: application/json"])
             .args(["--data-binary", "@-", "-w", "\n%{http_code}"]);
-        if let Some(addr) = &cfg.connect_to {
-            let host = url.trim_start_matches("https://").split(['/', ':']).next().unwrap_or_default();
-            curl.args(["--connect-to", &format!("{host}:443:{addr}"), "--noproxy", host]);
-        }
         let out = crate::proc::run(&mut curl, Some(body), std::time::Duration::from_secs(POST_TIMEOUT_SECS + 5)).context("curl")?;
         let text = String::from_utf8_lossy(&out.stdout);
         let (reply, status) = text.rsplit_once('\n').unwrap_or(("", &text));
