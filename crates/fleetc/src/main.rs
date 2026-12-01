@@ -82,7 +82,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc propose  --amend <KEY-N> --threads <id>[,<id>…] --body <text|->   (a sailor: ask its convoy's captain to edit another ticket for a reviewer's threads, the exact edit in the body; a newer ask replaces the open one)\n  \
      fleetc amendments [--ticket <KEY-N> | --convoy <KEY> | --all]   (the amendments asked from a ticket, or from a convoy's tickets: open, referred, applied, refused; a cog's own by default)\n  \
      fleetc amendment refuse|refer <N> --why <text>   (a captain: refuse one, its why sent back to the threads, or refer it to the operator; the operator refuses; apply one with ticket edit --amendment)\n  \
-     fleetc proposal [<id> | accept <id> [--convoy <KEY>] | drop <id>]   (the open proposals; one in full; accept — official, into --convoy; drop — a proposed ticket is cancelled)\n  \
+     fleetc proposal [<id> | --convoy <KEY> | accept <id> [--convoy <KEY>] | drop <id>]   (the open proposals; --convoy: those bound for it or raised from its tickets; one in full; accept — official, into --convoy; drop — a proposed ticket is cancelled)\n  \
      fleetc launch   --title <t> --body <text> [--ticket <KEY-N>] [--target <branch>] [--draft] [--worktree <path>]   (open the MR for the worktree's branch; prints its URL)\n  \
      fleetc settings [list | set <key> <value> | env <kind>]   (live config levers, no restart; each cog's provider, read-only; env: the env a cog kind launches with)\n  \
      fleetc project                   (the project checkout's path, from fleet.toml)\n  \
@@ -1907,6 +1907,13 @@ fn proposal(args: &[String]) -> Result<()> {
     };
     match args.first().map(String::as_str) {
         None => print!("{}", render_proposals(&pending_proposals()?)),
+        Some("--convoy") => {
+            let c = args.get(1).ok_or_else(|| anyhow!("usage: fleetc proposal --convoy <KEY>"))?;
+            let convoy = domain::ConvoyKey(convoy_key(c, "proposal --convoy")?);
+            let ledger = ledger::Ledger::open_readonly(&project_dir().ledger())?;
+            let board = domain::ports::TicketRepo::board(&ledger)?;
+            print!("{}", render_proposals(&bound_for(pending_proposals()?, &board, &convoy)));
+        }
         Some("accept") => {
             let convoy = match args.get(2..).unwrap_or_default() {
                 [] => None,
@@ -1929,6 +1936,11 @@ fn pending_proposals() -> Result<Vec<domain::Proposal>> {
     let db = project_dir().ledger();
     let ledger = ledger::Ledger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
     domain::ports::ProposalRepo::pending(&ledger)
+}
+
+fn bound_for(ps: Vec<domain::Proposal>, board: &[domain::Ticket], convoy: &domain::ConvoyKey) -> Vec<domain::Proposal> {
+    let ours = |k: &domain::TicketKey| board.iter().any(|t| &t.key == k && t.convoy.as_ref() == Some(convoy));
+    ps.into_iter().filter(|p| p.proposed.convoy() == Some(convoy) || p.from_ticket.as_ref().is_some_and(ours)).collect()
 }
 
 fn render_proposals(ps: &[domain::Proposal]) -> String {
@@ -2313,6 +2325,34 @@ mod tests {
             "3    PROJ-1       PROJ-9       bug    Retry the flaky upload\n4    PROJ-1       PROJ-9       exists PROJ-7 · blocks the merge\n"
         );
         assert_eq!(render_proposals(&[]), "no open proposals\n");
+    }
+
+    #[test]
+    fn a_convoys_proposals_are_those_bound_for_it_or_raised_from_its_tickets() {
+        let (nine, eight) = (domain::ConvoyKey("PROJ-9".into()), domain::ConvoyKey("PROJ-8".into()));
+        let proposal = |id, from: &str, convoy: Option<&domain::ConvoyKey>| domain::Proposal {
+            id: domain::ProposalId(id),
+            from_ticket: Some(domain::TicketKey(from.into())),
+            proposed: domain::Proposed::Existing { ticket: domain::TicketKey("PROJ-7".into()), why: "w".into(), convoy: convoy.cloned() },
+            created_at: "t".into(),
+            ended_at: None,
+            accepted_as: None,
+        };
+        let ticket = |key: &str, convoy: Option<&domain::ConvoyKey>| domain::Ticket {
+            key: domain::TicketKey(key.into()),
+            convoy: convoy.cloned(),
+            held: false,
+            created_at: "t".into(),
+            blocked_by: vec![],
+            title: None,
+            assignee: None,
+            status: None,
+            synced_at: None,
+        };
+        let board = [ticket("PROJ-1", Some(&nine)), ticket("PROJ-2", Some(&eight))];
+        let ps = vec![proposal(1, "PROJ-1", None), proposal(2, "PROJ-2", Some(&nine)), proposal(3, "PROJ-2", None), proposal(4, "PROJ-3", Some(&eight))];
+        let ids: Vec<i64> = bound_for(ps, &board, &nine).iter().map(|p| p.id.0).collect();
+        assert_eq!(ids, [1, 2], "raised from its ticket, or bound for it");
     }
 
     /// The import tests run one at a time: they bind sockets and spawn `sqlite3`, and on macOS a

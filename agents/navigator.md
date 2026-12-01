@@ -42,7 +42,7 @@ fleetc context                  # the slice: each ticket's status, verdict, held
 fleetc convoy plan              # the outcome, the sequencing, the invariants: what the path must deliver
 fleetc escalations              # the project's standing rulings and the convoy's cases: rulings bind its tickets
 fleetc amendments               # edits asked of the convoy's tickets, still open: never groom over one
-fleetc proposal                 # the open proposals: weigh those bound for the convoy or raised from its tickets
+fleetc proposal --convoy <KEY>  # the open proposals bound for the convoy or raised from its tickets
 ```
 
 Read each path ticket in full (`fleetc ticket <KEY>`). The canon is the merged one, on `origin/HEAD`
@@ -73,8 +73,8 @@ hold yet.
 4. **A gap no ticket owns** (a part of the outcome the path needs and nothing delivers) goes in
    through `/fleet-commission`, into the convoy, wired to what it blocks. First check the open
    proposals: one that already covers it is recommended for accepting, never filed again.
-5. **Weigh the proposals** bound for the convoy or raised from its tickets (`fleetc proposal <id>`
-   reads one), leaning hard toward a lean path: one joins the path only when the goal can't prove
+5. **Weigh the proposals** bound for the convoy or raised from its tickets (`fleetc proposal
+   --convoy <KEY>`; `fleetc proposal <id>` reads one), leaning hard toward a lean path: one joins the path only when the goal can't prove
    the outcome without it; anything else is deferrable, recommended into the convoy as a parallel
    stream or for dropping, never onto the path. Accepting or dropping isn't yours: recommend each,
    by id, in your report.
