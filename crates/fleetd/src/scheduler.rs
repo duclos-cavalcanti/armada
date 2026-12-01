@@ -119,6 +119,7 @@ pub fn run(
     cfg: Config,
     cmds: Receiver<Command>,
     pulse: Pulse,
+    backlog: Option<std::sync::Arc<std::sync::Mutex<crate::grafana::Backlog>>>,
 ) {
     let (mut next_poll, mut next_sync, mut next_reconcile, mut next_prune) =
         (Instant::now(), Instant::now(), Instant::now(), Instant::now());
@@ -142,7 +143,7 @@ pub fn run(
                 tracing::error!("sync tick error: {e:#}");
             }
             pulse.on("health check");
-            if let Err(e) = tick_health(&ledger, &cfg, &reach, &mut health) {
+            if let Err(e) = tick_health(&ledger, &cfg, &reach, backlog.as_deref(), &mut health) {
                 tracing::error!("health check error: {e:#}");
             }
             next_sync = now + Duration::from_secs(settings::sync_secs(&cfg, &ledger));
@@ -1745,9 +1746,16 @@ fn prune(cmd: &str, checkout: &str) -> std::thread::JoinHandle<()> {
 /// Re-run the health check after a sync. A change (or the first run) is recorded as a
 /// `health_checked` event, every named check in it, which the dashboard's `fleet:` light and Health
 /// tab read, and logged: a failure loudly, as it holds the lookouts until it passes.
-fn tick_health(ledger: &Ledger, cfg: &Config, reach: &crate::health::Reach, last: &mut Option<Vec<domain::HealthCheck>>) -> Result<()> {
+fn tick_health(
+    ledger: &Ledger,
+    cfg: &Config,
+    reach: &crate::health::Reach,
+    backlog: Option<&std::sync::Mutex<crate::grafana::Backlog>>,
+    last: &mut Option<Vec<domain::HealthCheck>>,
+) -> Result<()> {
     let mut checks = crate::health::checks(cfg);
     checks.extend(reach.checks());
+    checks.extend(backlog.map(|b| crate::grafana::health(&b.lock().unwrap(), time::OffsetDateTime::now_utc())));
     checks.push(crate::refloat::health(ledger, settings::refloats(cfg, ledger))?);
     if last.as_ref() == Some(&checks) {
         return Ok(());
@@ -2546,15 +2554,15 @@ mod tests {
         let mut last = None;
         let checks = |db: &Ledger| db.events_of(EventKind::HealthChecked).unwrap();
         let ref_guard = |e: &Event| e.payload["checks"].as_array().unwrap().iter().find(|c| c["name"] == "ref-guard").unwrap()["status"].clone();
-        tick_health(&db, &cfg, &crate::health::Reach::default(), &mut last).unwrap();
-        tick_health(&db, &cfg, &crate::health::Reach::default(), &mut last).unwrap();
+        tick_health(&db, &cfg, &crate::health::Reach::default(), None, &mut last).unwrap();
+        tick_health(&db, &cfg, &crate::health::Reach::default(), None, &mut last).unwrap();
         assert_eq!(checks(&db).len(), 1, "unguarded, once");
         assert_eq!(checks(&db)[0].payload["ok"], false);
         assert_eq!(ref_guard(&checks(&db)[0]), "fail", "every check named in it");
 
         let link = std::path::Path::new(&checkout).join(".git/hooks/reference-transaction");
         std::os::unix::fs::symlink(crate::health::kit_hooks().join(crate::health::REF_GUARD), link).unwrap();
-        tick_health(&db, &cfg, &crate::health::Reach::default(), &mut last).unwrap();
+        tick_health(&db, &cfg, &crate::health::Reach::default(), None, &mut last).unwrap();
         assert_eq!(checks(&db).len(), 2);
         assert_eq!(ref_guard(&checks(&db)[1]), "ok", "guarded: recorded as it changes");
         let _ = std::fs::remove_dir_all(&dir);

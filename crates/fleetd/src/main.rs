@@ -98,20 +98,30 @@ fn main() -> Result<()> {
         }
         Some("segments") => segments(&project, &load()?, &args[1..]),
         None => run_daemon(&project),
-        Some(other) => anyhow::bail!("unknown command {other:?} — usage: fleetd [-C <dir>] [sync | preflight | segments [--since <RFC3339> | --otlp]]"),
+        Some(other) => anyhow::bail!("unknown command {other:?} — usage: fleetd [-C <dir>] [sync | preflight | segments [--since <RFC3339>] [--csv] | segments --otlp]"),
     }
 }
 
 fn segments(project: &wire::Project, cfg: &config::Config, args: &[String]) -> Result<()> {
     let grafana = cfg.grafana.as_ref().ok_or_else(|| anyhow::anyhow!("fleet.toml has no [grafana] table"))?;
-    let since = match args {
-        [] => "",
-        [flag] if flag == "--otlp" => return grafana::dry_run(project, grafana),
-        [flag, since] if flag == "--since" => since.as_str(),
-        _ => anyhow::bail!("usage: fleetd segments [--since <RFC3339> | --otlp]"),
-    };
+    let usage = "usage: fleetd segments [--since <RFC3339>] [--csv] | --otlp";
+    let (mut since, mut csv) = ("", false);
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--otlp" if args.len() == 1 => return grafana::dry_run(project, grafana),
+            "--since" => since = it.next().ok_or_else(|| anyhow::anyhow!("{usage}"))?,
+            "--csv" => csv = true,
+            _ => anyhow::bail!("{usage}"),
+        }
+    }
     let work = ledger::telemetry::work_segments(&project.telemetry_db(), &project.ledger(), since)?;
-    for s in grafana::segments(work, grafana, time::OffsetDateTime::now_utc()) {
+    let segments = grafana::segments(work, grafana, time::OffsetDateTime::now_utc());
+    if csv {
+        print!("{}", grafana::csv(&segments)?);
+        return Ok(());
+    }
+    for s in segments {
         println!("{}", serde_json::to_string(&s)?);
     }
     Ok(())
@@ -227,10 +237,12 @@ fn boot(project: &wire::Project, cfg: config::Config) -> Result<()> {
     // receiver on its own thread, so cog + one-off claude spend lands in telemetry.db.
     let telemetry = Arc::new(Mutex::new(ledger::telemetry::TelemetryStore::open(&project.telemetry_db())?));
     let otel_addr = cfg.otel_addr.clone();
-    if let Some(g) = cfg.grafana.clone() {
-        let (project, telemetry) = (project.clone(), telemetry.clone());
-        std::thread::spawn(move || grafana::run(project, g, telemetry));
-    }
+    let backlog = cfg.grafana.clone().map(|g| {
+        let backlog = Arc::new(Mutex::new(grafana::Backlog::default()));
+        let (project, telemetry, shared) = (project.clone(), telemetry.clone(), backlog.clone());
+        std::thread::spawn(move || grafana::run(project, g, telemetry, shared));
+        backlog
+    });
     std::thread::spawn(move || {
         if let Err(e) = collector::serve(&otel_addr, telemetry) {
             tracing::error!("otlp collector exited: {e}");
@@ -268,7 +280,7 @@ fn boot(project: &wire::Project, cfg: config::Config) -> Result<()> {
         cfg.forge.project,
         cfg.tracker.project,
     );
-    std::thread::spawn(move || scheduler::run(ledger, host, forge, tracker, sched_snapshot, cfg, cmd_rx, sched_pulse));
+    std::thread::spawn(move || scheduler::run(ledger, host, forge, tracker, sched_snapshot, cfg, cmd_rx, sched_pulse, backlog));
 
     tracing::info!("serving context on {socket}");
     server::serve(&socket, snapshot, cmd_tx, deployment, reader, pulse) // blocks forever

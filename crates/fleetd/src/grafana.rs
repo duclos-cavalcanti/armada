@@ -18,6 +18,13 @@ const REGIONS: [&str; 4] = ["us.", "eu.", "ap.", "global."];
 const LIVE_HORIZON: Duration = Duration::hours(24);
 const BATCH: usize = 200;
 const POST_TIMEOUT_SECS: u64 = 30;
+const UNSENT_WARN: Duration = Duration::minutes(15);
+const CSV_COLUMNS: [&str; 30] = [
+    "repo", "iid", "segment_id", "source_user", "category", "reviewer_lane", "provider", "model", "effort", "started_at",
+    "finished_at", "input_tokens", "cached_tokens", "output_tokens", "cost_usd", "turns", "repair_deliveries", "agent_role",
+    "session_id", "head_sha", "attribution", "cost_basis", "schema_version", "factory", "ticket_key", "epic_key",
+    "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "outcome",
+];
 const DURATION_BOUNDS: [f64; 8] = [15.0, 60.0, 180.0, 600.0, 1800.0, 3600.0, 7200.0, 14400.0];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -158,7 +165,7 @@ pub struct Exported {
     pub logs: usize,
 }
 
-pub fn due(store: &TelemetryStore, segments: Vec<AgentWorkSegment>, now: OffsetDateTime) -> Result<(Vec<AgentWorkSegment>, Vec<AgentWorkSegment>)> {
+pub fn due(store: &TelemetryStore, segments: Vec<AgentWorkSegment>, now: OffsetDateTime) -> Result<Due> {
     let receipts = store.receipts(&rfc3339(now - LIVE_HORIZON))?;
     let (mut metrics, mut logs) = (Vec::new(), Vec::new());
     for s in segments {
@@ -178,8 +185,9 @@ pub fn live(project: &wire::Project, cfg: &GrafanaConfig, now: OffsetDateTime) -
     Ok(segments(work, cfg, now))
 }
 
-pub fn export(store: &Mutex<TelemetryStore>, segments: Vec<AgentWorkSegment>, cfg: &GrafanaConfig, gateway: &dyn Gateway, now: OffsetDateTime) -> Result<Exported> {
-    let (metrics, logs) = due(&store.lock().unwrap(), segments, now)?;
+pub type Due = (Vec<AgentWorkSegment>, Vec<AgentWorkSegment>);
+
+pub fn export(store: &Mutex<TelemetryStore>, (metrics, logs): Due, cfg: &GrafanaConfig, gateway: &dyn Gateway, now: OffsetDateTime) -> Result<Exported> {
     let mut done = Exported::default();
     let at = rfc3339(now);
     for batch in metrics.chunks(BATCH) {
@@ -201,27 +209,74 @@ pub fn export(store: &Mutex<TelemetryStore>, segments: Vec<AgentWorkSegment>, cf
     Ok(done)
 }
 
-pub fn run(project: wire::Project, cfg: GrafanaConfig, store: Arc<Mutex<TelemetryStore>>) {
-    let mut failing = false;
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Backlog {
+    pub oldest_unsent: Option<String>,
+    pub error: Option<String>,
+}
+
+pub fn run(project: wire::Project, cfg: GrafanaConfig, store: Arc<Mutex<TelemetryStore>>, backlog: Arc<Mutex<Backlog>>) {
     loop {
         let now = OffsetDateTime::now_utc();
         let gateway = Curl(&cfg);
-        match live(&project, &cfg, now).and_then(|s| export(&store, s, &cfg, &gateway, now)) {
+        let mut oldest_unsent = None;
+        let tick = live(&project, &cfg, now).and_then(|s| {
+            let due = due(&store.lock().unwrap(), s, now)?;
+            oldest_unsent = due.0.iter().chain(&due.1).map(|s| s.finished_at.clone()).min();
+            export(&store, due, &cfg, &gateway, now)
+        });
+        let failing = backlog.lock().unwrap().error.is_some();
+        let next = match tick {
             Ok(done) => {
                 if failing || done != Exported::default() {
                     tracing::info!("grafana: exported {} segments' metrics, {} segments' logs", done.metrics, done.logs);
                 }
-                failing = false;
+                Backlog::default()
             }
             Err(e) => {
                 if !failing {
                     tracing::warn!("grafana: export skipped until the gateway answers: {e:#}");
                 }
-                failing = true;
+                Backlog { oldest_unsent, error: Some(format!("{e:#}")) }
             }
-        }
+        };
+        *backlog.lock().unwrap() = next;
         std::thread::sleep(std::time::Duration::from_secs(cfg.export_secs));
     }
+}
+
+pub fn health(backlog: &Backlog, now: OffsetDateTime) -> domain::HealthCheck {
+    let stale = backlog.oldest_unsent.as_deref().and_then(instant).filter(|t| now - *t > UNSENT_WARN);
+    let (status, detail) = match (stale, &backlog.oldest_unsent) {
+        (Some(_), Some(since)) => (
+            domain::HealthStatus::Warn,
+            Some(format!(
+                "unsent since {since} ({}): reach the gateway (on the host, tunnel_box.sh on the Mac: REMOTE.md); what stays unsent past 24 h only goes by `fleetd segments --csv`",
+                backlog.error.as_deref().unwrap_or("no reply")
+            )),
+        ),
+        _ => (domain::HealthStatus::Ok, None),
+    };
+    domain::HealthCheck { group: "Telemetry".into(), name: "grafana-export".into(), about: "finished segments reach Grafana within 15 min".into(), status, detail }
+}
+
+pub fn csv(segments: &[AgentWorkSegment]) -> Result<String> {
+    let mut out = CSV_COLUMNS.join(",") + "\n";
+    for s in segments {
+        let row = serde_json::to_value(s)?;
+        let cells: Vec<String> = CSV_COLUMNS
+            .iter()
+            .map(|c| match &row[*c] {
+                Value::Null => String::new(),
+                Value::String(v) if v.contains([',', '"', '\n']) => format!("\"{}\"", v.replace('"', "\"\"")),
+                Value::String(v) => v.clone(),
+                v => v.to_string(),
+            })
+            .collect();
+        out.push_str(&cells.join(","));
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 fn warn_rejected(reply: &Value) {
@@ -542,6 +597,11 @@ mod tests {
         Mutex::new(TelemetryStore::in_memory().unwrap())
     }
 
+    fn send(db: &Mutex<TelemetryStore>, segments: Vec<AgentWorkSegment>, gw: &FakeGateway, now: &str) -> Result<Exported> {
+        let due = due(&db.lock().unwrap(), segments, at(now))?;
+        export(db, due, &cfg(), gw, at(now))
+    }
+
     fn metric<'a>(payload: &'a Value, name: &str) -> &'a Value {
         payload["resourceMetrics"][0]["scopeMetrics"][0]["metrics"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap()
     }
@@ -549,7 +609,7 @@ mod tests {
     #[test]
     fn metrics_carry_only_bounded_labels_and_protobuf_json_types() {
         let (gw, db) = (FakeGateway::new(None), store());
-        export(&db, vec![finished("s1", "sailor")], &cfg(), &gw, at(NOW)).unwrap();
+        send(&db, vec![finished("s1", "sailor")], &gw, NOW).unwrap();
         let [payload] = gw.sent("/v1/metrics").try_into().unwrap();
         let text = payload.to_string();
         for high in ["iid", "ticket_key", "epic_key", "head_sha", "segment_id", "session_id", "workflow_id", "branch"] {
@@ -573,7 +633,7 @@ mod tests {
     #[test]
     fn logs_group_streams_by_category_with_a_json_string_body() {
         let (gw, db) = (FakeGateway::new(None), store());
-        export(&db, vec![finished("s1", "sailor"), finished("s2", "lookout"), finished("s3", "sailor")], &cfg(), &gw, at(NOW)).unwrap();
+        send(&db, vec![finished("s1", "sailor"), finished("s2", "lookout"), finished("s3", "sailor")], &gw, NOW).unwrap();
         let [payload] = gw.sent("/v1/logs").try_into().unwrap();
         let streams = payload["resourceLogs"].as_array().unwrap();
         let shape: Vec<(String, usize)> = streams
@@ -594,13 +654,13 @@ mod tests {
     fn a_rerun_sends_nothing_twice_and_a_failed_signal_alone_is_retried() {
         let db = store();
         let down = FakeGateway::new(Some("/v1/logs"));
-        assert!(export(&db, vec![finished("s1", "sailor")], &cfg(), &down, at(NOW)).is_err());
+        assert!(send(&db, vec![finished("s1", "sailor")], &down, NOW).is_err());
         assert_eq!((down.sent("/v1/metrics").len(), down.sent("/v1/logs").len()), (1, 0));
         let up = FakeGateway::new(None);
-        let done = export(&db, vec![finished("s1", "sailor")], &cfg(), &up, at(NOW)).unwrap();
+        let done = send(&db, vec![finished("s1", "sailor")], &up, NOW).unwrap();
         assert_eq!((done, up.sent("/v1/metrics").len(), up.sent("/v1/logs").len()), (Exported { metrics: 0, logs: 1 }, 0, 1), "only the logs go again");
         let again = FakeGateway::new(None);
-        assert_eq!(export(&db, vec![finished("s1", "sailor")], &cfg(), &again, at(NOW)).unwrap(), Exported::default());
+        assert_eq!(send(&db, vec![finished("s1", "sailor")], &again, NOW).unwrap(), Exported::default());
         assert!(again.posts.borrow().is_empty());
     }
 
@@ -608,9 +668,9 @@ mod tests {
     fn counters_keep_their_start_and_total_across_exports() {
         let db = store();
         let first = FakeGateway::new(None);
-        export(&db, vec![finished("s1", "sailor")], &cfg(), &first, at(NOW)).unwrap();
+        send(&db, vec![finished("s1", "sailor")], &first, NOW).unwrap();
         let later = FakeGateway::new(None);
-        export(&db, vec![finished("s2", "sailor")], &cfg(), &later, at("2026-12-01T12:01:00Z")).unwrap();
+        send(&db, vec![finished("s2", "sailor")], &later, "2026-12-01T12:01:00Z").unwrap();
         let cost = |gw: &FakeGateway| metric(&gw.sent("/v1/metrics")[0], "agent_work_cost_usd_total")["sum"]["dataPoints"][0].clone();
         let (a, b) = (cost(&first), cost(&later));
         assert_eq!((a["asDouble"].as_f64(), b["asDouble"].as_f64()), (Some(1.5), Some(3.0)), "cumulative");
@@ -621,8 +681,31 @@ mod tests {
     #[test]
     fn an_unreachable_gateway_records_nothing() {
         let db = store();
-        assert!(export(&db, vec![finished("s1", "sailor")], &cfg(), &FakeGateway::new(Some("/v1/metrics")), at(NOW)).is_err());
+        assert!(send(&db, vec![finished("s1", "sailor")], &FakeGateway::new(Some("/v1/metrics")), NOW).is_err());
         let store = db.lock().unwrap();
         assert!(store.receipts("").unwrap().is_empty() && store.counters().unwrap().is_empty());
+    }
+
+    #[test]
+    fn health_warns_once_a_finished_segment_sits_unsent_past_15_minutes() {
+        let ok = health(&Backlog::default(), at(NOW));
+        assert_eq!((ok.status, ok.detail), (domain::HealthStatus::Ok, None));
+        let down = Backlog { oldest_unsent: Some("2026-12-01T11:50:00Z".into()), error: Some("HTTP 000".into()) };
+        assert_eq!(health(&down, at(NOW)).status, domain::HealthStatus::Ok, "a 10-minute blip is no news");
+        let long = Backlog { oldest_unsent: Some("2026-12-01T11:40:00Z".into()), ..down };
+        let warn = health(&long, at(NOW));
+        assert_eq!(warn.status, domain::HealthStatus::Warn, "never a Fail: telemetry never holds the line");
+        assert!(warn.detail.unwrap().contains("unsent since 2026-12-01T11:40:00Z (HTTP 000)"));
+    }
+
+    #[test]
+    fn csv_rows_follow_the_backfill_header() {
+        let text = csv(&[finished("s1", "lookout")]).unwrap();
+        let [header, row] = text.lines().collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(header.split(',').count(), 30);
+        assert!(header.starts_with("repo,iid,segment_id,source_user,category,reviewer_lane"));
+        let cells: Vec<&str> = row.split(',').collect();
+        assert_eq!(cells.len(), 30);
+        assert_eq!((cells[0], cells[1], cells[4], cells[5], cells[14]), ("fleet", "7", "mr_review", "armada_lookout", "1.5"));
     }
 }
