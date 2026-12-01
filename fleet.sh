@@ -30,13 +30,23 @@ check() {
 }
 
 stop() {
-    local match="/fleetd -C projects/$PROJECT\$" _
-    if ! pkill -f "$match"; then
+    local match="/fleetd -C projects/$PROJECT\$" pids _
+    pids="$(pgrep -f "$match" || true)"
+    if [[ -z "$pids" ]]; then
         echo "fleetd not running ($PROJECT)"
         return
     fi
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null || true
+    # Wait on the pids, not the pattern: a dying fleetd drops its command line before its threads,
+    # and its socket, are gone, so a pattern reads it gone while a new one would still be refused.
+    local pid alive
     for _ in $(seq 25); do
-        if ! pgrep -f "$match" >/dev/null; then
+        alive=""
+        for pid in $pids; do
+            if kill -0 "$pid" 2>/dev/null; then alive=1; fi
+        done
+        if [[ -z "$alive" ]]; then
             echo "fleetd stopped ($PROJECT)"
             return
         fi
