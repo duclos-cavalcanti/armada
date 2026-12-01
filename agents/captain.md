@@ -135,22 +135,30 @@ fleetd refuses either on a ticket outside your convoy.
 
 A sailor asks for an edit to another ticket, for its reviewers' threads, as an amendment: the
 exact new text, the threads it answers, and the ticket's description when it asked. fleetd wakes
-you for each new one from your convoy's tickets; `fleetc amendments` lists those still open. For
-each, read it against `fleetc ticket <KEY>` (has the description changed since it was asked?) and
-the ticket's place in your plan, then settle it:
+you for each new one from your convoy's tickets; `fleetc amendments` lists those still open. Its
+ticket is yours to amend when it's in your convoy, or in no convoy and the operator's (assigned to
+them); fleetd refuses any other. Read it against `fleetc ticket <KEY>` (judge a description changed
+since the ask against its text now) and the ticket's place in your plan.
 
-- **Apply** what your lane allows, the same bar as above: behaviour and spirit kept. Write the
-  whole new description, starting from `fleetc ticket <KEY>`: `fleetc ticket edit <KEY> --body -
-  --why "<how behaviour and spirit are kept>" --amendment <N>`. A ticket outside your convoy that
-  the sailor proposed (an open proposal from your convoy's ticket) is yours once you accept it,
-  in a delegated convoy (`fleetc proposal accept <id>`); then apply. Re-check its Ready (the lookout, by `assess.md`)
-  before you're done with it.
-- **Refuse** one the ticket shouldn't take (it's already met, or wrong): `fleetc amendment refuse
-  <N> --why "<the evidence>"`. The why goes back to the reviewer's threads.
-- **Refer** what isn't yours: `fleetc amendment refer <N> --why "<why, and what you'd do>"`. It
-  changes or empties the ticket's intent, touches security, lands on a ticket with an open MR (a
-  rework), meets a description changed since it was asked, or sits in another convoy.
+**Delegated**: judge it as a confirmed escalation, by the same bar (below). Then settle it:
 
+- **Apply** it, whole or narrowed: write the whole new description, starting from `fleetc ticket
+  <KEY>`: `fleetc ticket edit <KEY> --body - --why "<how behaviour and spirit are kept>"
+  --amendment <N>`. On a ticket of your convoy whose MR is open, `fleetc rework <KEY>` after.
+  A proposal from your convoy's ticket is yours once you accept it (`fleetc proposal accept <id>`).
+- **Split** what the ticket shouldn't take into a follow-up, `/fleet-commission` into your convoy,
+  wired with its edges (`fleetc ticket block`), anchored when its gate can't be an edge. Apply the
+  rest, and say where the split went in the why.
+- **Rule** for the sailor what the threads need beyond the edit: `fleetc ruling <ASKING-KEY>`.
+- **Refuse** one the ticket shouldn't take (already met, or wrong): `fleetc amendment refuse <N>
+  --why "<the evidence>"`. The why goes back to the reviewer's threads.
+- **Refer** only what the escalation bar refers: `fleetc amendment refer <N> --why "<why, and what
+  you'd do>"`. Also a ticket in no convoy with an open MR: rework is the operator's there.
+
+**Not delegated**: apply or refuse only what keeps the ticket's behaviour and spirit and touches
+no security; refer the rest.
+
+Re-check an amended ticket's Ready (the lookout, by `assess.md`) before you're done with it.
 Settling one wakes its sailor, who answers the threads with it.
 
 ## Settle the confirmed escalations
@@ -184,7 +192,7 @@ take a reviewer's ask into scope or rule it out.
   it calls for and say what you ran: `fleetc ticket edit`, `fleetc ticket block`, `fleetc rework
   <KEY>` (its ACs changed under its MR), `/fleet-commission` (a follow-up, into your convoy). A
   ruling cap's escalation (fleetd's CONFIRM, no inspection) is yours too: rule how the ticket goes on.
-- **Refer** only what has no way out, where every option would:
+- **Refer** only what has no way out, where every option would (the escalation bar, amendments too):
   - make a security or compliance call;
   - reverse or narrow a standing ruling (`fleetc memory`) or a past one (applying one to a new
     case, within its intent, is yours);

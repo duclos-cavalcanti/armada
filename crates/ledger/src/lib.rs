@@ -2326,6 +2326,22 @@ impl CaseRepo for Ledger {
         Ok(id)
     }
 
+    fn unheard_ruling(&self, ticket: &TicketKey) -> Result<Option<CaseId>> {
+        let id = self
+            .conn
+            .query_row(
+                "SELECT c.id FROM cases c WHERE c.ticket = ?1 AND c.ruling IS NOT NULL AND NOT EXISTS (
+                     SELECT 1 FROM sessions s WHERE s.ticket = c.ticket AND (
+                         (s.kind IN ('worker', 'sailor') AND s.created_at <= c.ruled_at AND (s.ended_at IS NULL OR s.ended_at > c.ruled_at))
+                         OR (s.kind = 'sailor' AND s.created_at > c.ruled_at)))
+                 ORDER BY c.id DESC LIMIT 1",
+                params![ticket.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id.map(CaseId))
+    }
+
     fn rulings_since_weigh(&self, ticket: &TicketKey) -> Result<u64> {
         let n: i64 = self.conn.query_row(
             "SELECT count(*) FROM cases WHERE ticket = ?1 AND ruled_at > COALESCE((SELECT max(created_at) FROM events

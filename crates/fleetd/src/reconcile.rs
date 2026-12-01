@@ -159,7 +159,8 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
             let changed = Some(ship_fingerprint(&snap, blocked, settled_amendments(ledger, tkey)?)) != ship.swept;
             let urgent = conflicted(&snap) || snap.pipeline == Some(PipelineStatus::Failed);
             let settled = urgent || rested(ledger.threads_changed_at(&ship.id)?.as_deref(), review_settle_secs);
-            if auto && !held && !todo && !live_sailor && !live_builder && settled && (needs_work(&snap, blocked) || changed) {
+            let unheard = ledger.unheard_ruling(tkey)?.is_some();
+            if auto && !held && !todo && !live_sailor && !live_builder && settled && (needs_work(&snap, blocked) || changed || unheard) {
                 let rulings = ledger.rulings_since_weigh(tkey)?;
                 actions.push(if rulings >= max_rulings {
                     Action::Capped { ticket: tkey.0.clone(), rulings }
@@ -1675,6 +1676,15 @@ fn launch_sailor<H: SessionHost, F: Forge + ?Sized>(
         forge.set_draft(ship.iid, false).with_context(|| format!("launch_sailor {ticket}: marking !{} ready", ship.iid))?;
         tracing::info!("launch_sailor {ticket}: !{} was a draft, marked ready", ship.iid);
     }
+
+    let ruling = ledger.unheard_ruling(&tkey)?.map(|c| {
+        format!("⚖ A ruling on your ticket (case #{}) was recorded while no cog was on it: read it first (fleetc escalations --case {}) and carry it out in this sweep.", c.0, c.0)
+    });
+    let brief = match (brief, ruling.as_deref()) {
+        (Some(b), Some(r)) => Some(format!("{b} {r}")),
+        (b, r) => b.map(str::to_string).or(r.map(str::to_string)),
+    };
+    let brief = brief.as_deref();
 
     let snap = fresh_snapshot(ledger, forge, &ship)?;
     ShipRepo::set_swept(ledger, &ship.id, Some(&ship_fingerprint(&snap, has_open_blocker(ledger, &tkey)?, settled_amendments(ledger, &tkey)?)))?;
@@ -4549,6 +4559,61 @@ mod tests {
         assert!(plan(&db, &[], true, &levers).unwrap().is_empty(), "its own ask, filed mid-sweep, wakes no one");
         db.settle_amendment(&asked, domain::AmendmentOutcome::Applied, "AC4 added", "t2").unwrap();
         assert_eq!(plan(&db, &[], true, &levers).unwrap(), vec![Action::LaunchSailor { ticket: "PROJ-1".into() }]);
+    }
+
+    #[test]
+    fn a_ruling_with_no_cog_on_its_ticket_brings_a_sailor_that_reads_it() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
+        order_wt(&db, "PROJ-1", true, Some("/wt/PROJ-1"));
+        ship(&db, 10, "PROJ-1", ShipState::Open);
+        let key = TicketKey("PROJ-1".into());
+        let s = db.armada().unwrap().into_iter().find(|s| s.iid == 10).unwrap();
+        let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
+        db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false, 0))).unwrap();
+        let levers = Levers { review_settle_secs: 0, ..LIVE };
+        assert!(plan(&db, &[], true, &levers).unwrap().is_empty(), "nothing changed");
+
+        let case = db.rule_alone(&key, &Ruling { question: "q".into(), answer: "a".into(), ruled_at: now_rfc3339(), by: domain::Ruler::Operator }).unwrap();
+        assert_eq!(db.unheard_ruling(&key).unwrap(), Some(case.clone()));
+        assert_eq!(plan(&db, &[], true, &levers).unwrap(), vec![Action::LaunchSailor { ticket: "PROJ-1".into() }], "unheard: a sweep");
+
+        let (forge, host) = (FakeForge::new(), FakeHost::new());
+        *forge.snapshot.borrow_mut() = Some(ForgeShip {
+            iid: 10,
+            url: "u".into(),
+            target: "master".into(),
+            source: String::new(),
+            pilot: "me".into(),
+            ticket: Some(key.clone()),
+            title: "T".into(),
+            state: ShipState::Open,
+            head_sha: snap.head_sha.clone(),
+            has_conflicts: false,
+            open_threads: 0,
+            total_threads: 0,
+            notes: 0,
+            approvals: Approvals { current: 0, required: 0 },
+            armed: false,
+            on_merge_train: false,
+            blocked_by: vec![],
+            pipeline: None,
+            merge_status: None,
+        });
+        launch_sailor(&db, &forge, &host, "PROJ-1", None, "").unwrap();
+        let cmd = host.spawned.borrow()[0].2.clone();
+        assert!(cmd.contains(&format!("fleetc escalations --case {}", case.0)), "its first prompt names the case: {cmd}");
+        assert_eq!(db.unheard_ruling(&key).unwrap(), None, "heard by the sailor it brought");
+    }
+
+    #[test]
+    fn a_ruling_sent_to_a_live_cog_is_heard() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
+        let key = TicketKey("PROJ-1".into());
+        session(&db, CrewKind::Worker, "PROJ-1", false);
+        db.rule_alone(&key, &Ruling { question: "q".into(), answer: "a".into(), ruled_at: "u".into(), by: domain::Ruler::Operator }).unwrap();
+        assert_eq!(db.unheard_ruling(&key).unwrap(), None, "its worker had it");
     }
 
     #[test]

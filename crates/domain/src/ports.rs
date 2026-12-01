@@ -185,6 +185,7 @@ pub trait CaseRepo {
     fn recommend(&self, id: &CaseId, recommendation: &Recommendation) -> Result<()>;
     /// Record a ruling with no escalation behind it, on `ticket`: a new case, settled at once.
     fn rule_alone(&self, ticket: &TicketKey, ruling: &Ruling) -> Result<CaseId>;
+    fn unheard_ruling(&self, ticket: &TicketKey) -> Result<Option<CaseId>>;
     /// The rulings the operator made on `ticket` since it was last weighed: how often it needed them.
     fn rulings_since_weigh(&self, ticket: &TicketKey) -> Result<u64>;
 }

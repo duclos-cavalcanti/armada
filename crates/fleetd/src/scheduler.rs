@@ -879,7 +879,6 @@ pub(crate) fn in_convoy(ledger: &Ledger, convoy: &ConvoyKey, ticket: &TicketKey)
 /// ticket as a comment (the diff, why, the case it settles) and in the ledger, so the operator can
 /// review it afterwards and reverse it with a ruling.
 fn amend_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, description: &str, a: &Amend) -> Result<()> {
-    in_convoy(ledger, &a.captain, ticket)?;
     let before = tracker.read(ticket)?.description;
     tracker.edit(ticket, description)?;
     let diff = similar::TextDiff::from_lines(before.trim_end(), description.trim_end()).unified_diff().context_radius(2).to_string();
@@ -923,13 +922,29 @@ fn file_amendment(ledger: &Ledger, tracker: &dyn Tracker, from: TicketKey, ticke
 fn edit_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, description: &str, amend: Option<&Amend>, amendment: Option<&AmendmentId>) -> Result<()> {
     let applying = amendment.map(|id| open_amendment_on(ledger, id, ticket)).transpose()?;
     match amend {
-        Some(a) => amend_ticket(ledger, tracker, ticket, description, a)?,
+        Some(a) => {
+            match &applying {
+                Some(asked) => amendable(ledger, tracker, &a.captain, asked)?,
+                None => in_convoy(ledger, &a.captain, ticket)?,
+            }
+            amend_ticket(ledger, tracker, ticket, description, a)?
+        }
         None => tracker.edit(ticket, description)?,
     }
     match applying {
         Some(a) => ledger.settle_amendment(&a.id, AmendmentOutcome::Applied, amend.map_or("applied by the operator", |m| m.why.as_str()), &now_rfc3339()),
         None => Ok(()),
     }
+}
+
+fn amendable(ledger: &Ledger, tracker: &dyn Tracker, captain: &ConvoyKey, asked: &Amendment) -> Result<()> {
+    in_convoy(ledger, captain, &asked.from_ticket)?;
+    own(ledger, tracker, &asked.ticket, false)?;
+    let convoyless_ours = TicketRepo::get(ledger, &asked.ticket)?.is_some_and(|t| t.convoy.is_none() && t.assignee.is_some());
+    if convoyless_ours {
+        return Ok(());
+    }
+    in_convoy(ledger, captain, &asked.ticket)
 }
 
 fn open_amendment_on(ledger: &Ledger, id: &AmendmentId, ticket: &TicketKey) -> Result<Amendment> {
@@ -1089,7 +1104,7 @@ fn rule<H: SessionHost>(ledger: &Ledger, host: &H, ticket: TicketKey, question: 
     };
     let cog = live_cogs_on(ledger, &ticket)?.into_iter().find(|s| matches!(s.kind, CrewKind::Worker | CrewKind::Sailor));
     let Some(cog) = cog else {
-        return Ok(format!("case #{}: ruled; no worker or sailor is on {}, so it's recorded only", id.0, ticket.0));
+        return Ok(format!("case #{}: ruled; no worker or sailor is on {}, so its next sailor gets it", id.0, ticket.0));
     };
     // One line: the pane takes a newline as Enter. The ruling in full is on the case, and so is the
     // verdict's prepared part, which goes with it: the cog gets the whole solution at once.
@@ -2051,7 +2066,7 @@ mod tests {
         assert!(note.starts_with("Amended by the captain of convoy PROJ-9, case #12: AC2 points at"), "{note}");
         assert!(note.contains("```diff") && note.contains("+- AC2: as PROJ-2 delivers it"), "the diff rides along: {note}");
         assert_eq!(db.events_of(EventKind::TicketAmended).unwrap().len(), 1);
-        assert!(amend_ticket(&db, &tracker, &three, "x", &amend).is_err(), "outside its convoy: refused");
+        assert!(edit_ticket(&db, &tracker, &three, "x", Some(&amend), None).is_err(), "outside its convoy: refused");
         assert_eq!(tracker.comments.borrow().len(), 1, "…before anything is written");
     }
 
@@ -2186,6 +2201,33 @@ mod tests {
 
         file(&p2, "add AC5").unwrap();
         assert!(settle_amendment(&db, &AmendmentId(3), false, "AC5 changes the outcome", None).unwrap().contains("refused"));
+    }
+
+    #[test]
+    fn a_captain_applies_an_amendment_on_the_operators_ticket_in_no_convoy() {
+        let db = Ledger::in_memory().unwrap();
+        let nine = ConvoyKey("PROJ-9".into());
+        let from = TrackerTicket { convoy: Some(nine.clone()), ..tt("PROJ-1", TicketStatus::InQa) };
+        let mine = TrackerTicket { assignee: Some("me".into()), ..tt("PROJ-2", TicketStatus::Todo) };
+        let theirs = TrackerTicket { assignee: Some("ana".into()), ..tt("PROJ-4", TicketStatus::Todo) };
+        let elsewhere = TrackerTicket { assignee: Some("me".into()), convoy: Some(ConvoyKey("PROJ-8".into())), ..tt("PROJ-5", TicketStatus::Todo) };
+        let tracker = FakeTracker::new(vec![from, mine, tt("PROJ-3", TicketStatus::Todo), theirs, elsewhere]);
+        sync::sync_board(&db, &tracker, "now").unwrap();
+        let p1 = TicketKey("PROJ-1".into());
+        let amend = Amend { captain: nine, why: "AC1 names preprod, behaviour kept".into(), case: None, by: CrewKind::Captain };
+        let apply = |key: &str, n: i64| {
+            let t = TicketKey(key.into());
+            file_amendment(&db, &tracker, p1.clone(), t.clone(), "AC1 + preprod".into(), vec![]).unwrap();
+            edit_ticket(&db, &tracker, &t, "## ACs\n- AC1, preprod", Some(&amend), Some(&AmendmentId(n)))
+        };
+
+        apply("PROJ-2", 1).unwrap();
+        assert_eq!(db.amendment(&AmendmentId(1)).unwrap().unwrap().outcome, Some(AmendmentOutcome::Applied), "the operator's, in no convoy");
+        let e = apply("PROJ-3", 2).unwrap_err().to_string();
+        assert!(e.contains("isn't in convoy PROJ-9"), "nobody's, in no convoy: the operator's call: {e}");
+        assert!(file_amendment(&db, &tracker, p1.clone(), TicketKey("PROJ-4".into()), "x".into(), vec![]).is_err(), "a teammate's: never asked");
+        assert!(apply("PROJ-5", 3).is_err(), "the operator's, in another convoy");
+        assert!(edit_ticket(&db, &tracker, &TicketKey("PROJ-2".into()), "x", Some(&amend), None).is_err(), "a plain edit stays in the convoy");
     }
 
     #[test]
@@ -3331,13 +3373,13 @@ mod tests {
         let said = host.said.borrow()[1].clone();
         assert!(said.contains("The seat's.") && said.contains("the verdict's prepared steps"), "{said}");
 
-        // Its escalation answered, the next ruling stands alone and still reaches the worker; with none, it's recorded only.
+        // Its escalation answered, the next ruling stands alone and still reaches the worker; with none, its next sailor gets it.
         let alone = ruling("A.").unwrap();
         assert!(alone.contains("sent to worker-PROJ-1"), "{alone}");
         assert!(host.said.borrow()[2].starts_with("⚖ Ruling on your ticket (case #"), "{}", host.said.borrow()[2]);
         SessionRepo::end(&db, &id, "t4").unwrap();
         let alone = ruling("A.").unwrap();
-        assert!(alone.contains("no worker or sailor is on PROJ-1, so it's recorded only"), "{alone}");
+        assert!(alone.contains("no worker or sailor is on PROJ-1, so its next sailor gets it"), "{alone}");
         assert_eq!(host.sent.borrow().len(), 3);
         assert!(ruling(" ").is_err(), "a ruling has an answer");
     }
