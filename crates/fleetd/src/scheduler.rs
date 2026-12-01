@@ -879,9 +879,6 @@ fn amend_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, desc
     let before = tracker.read(ticket)?.description;
     tracker.edit(ticket, description)?;
     let diff = similar::TextDiff::from_lines(before.trim_end(), description.trim_end()).unified_diff().context_radius(2).to_string();
-    let case = a.case.as_ref().map(|c| format!(", case #{}", c.0)).unwrap_or_default();
-    let note = format!("Amended by the {} of convoy {}{case}: {}\n\n```diff\n{}```", a.by.as_str(), a.captain.0, a.why.trim(), diff);
-    tracker.comment(ticket, &note)?;
     ledger.append(
         &now_rfc3339(),
         EventKind::TicketAmended,
@@ -889,7 +886,23 @@ fn amend_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, desc
         &ticket.0,
         &serde_json::json!({ "captain": a.captain.0, "by": a.by.as_str(), "case": a.case.as_ref().map(|c| c.0), "why": a.why, "diff": diff }),
     )?;
-    Ok(())
+    let case = a.case.as_ref().map(|c| format!(", case #{}", c.0)).unwrap_or_default();
+    let head = format!("Amended by the {} of convoy {}{case}: {}", a.by.as_str(), a.captain.0, a.why.trim());
+    tracker.comment(ticket, &amended_note(&head, &diff)).with_context(|| format!("{} edited and its diff recorded in the ledger, but its comment failed", ticket.0))
+}
+
+const COMMENT_CHARS: usize = 30_000;
+
+fn amended_note(head: &str, diff: &str) -> String {
+    let whole = format!("{head}\n\n```diff\n{diff}```");
+    if whole.chars().count() <= COMMENT_CHARS {
+        return whole;
+    }
+    let tail = "```\n(diff cut short: the whole of it is in the ledger's ticket_amended event)";
+    let room = COMMENT_CHARS.saturating_sub(head.chars().count() + tail.chars().count() + 16);
+    let cut: String = diff.chars().take(room).collect();
+    let cut = cut.rsplit_once('\n').map_or(cut.as_str(), |(kept, _)| kept);
+    format!("{head}\n\n```diff\n{cut}\n{tail}")
 }
 
 fn file_amendment(ledger: &Ledger, tracker: &dyn Tracker, from: TicketKey, ticket: TicketKey, edit: String, threads: Vec<String>) -> Result<String> {
@@ -994,8 +1007,6 @@ fn lane_link(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, other: 
     if !blocks {
         return Ok(());
     }
-    let verb = if on { "blocked by" } else { "no longer blocked by" };
-    tracker.comment(ticket, &format!("Edge by the {} of convoy {}: {verb} {}. {}", l.by.as_str(), l.convoy.0, other.0, l.why.trim()))?;
     let kind = if on { EventKind::TicketBlocked } else { EventKind::TicketUnblocked };
     ledger.append(
         &now_rfc3339(),
@@ -1004,7 +1015,9 @@ fn lane_link(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, other: 
         &ticket.0,
         &serde_json::json!({ "by_ticket": other.0, "convoy": l.convoy.0, "cog": l.by.as_str(), "why": l.why }),
     )?;
-    Ok(())
+    let verb = if on { "blocked by" } else { "no longer blocked by" };
+    let note = format!("Edge by the {} of convoy {}: {verb} {}. {}", l.by.as_str(), l.convoy.0, other.0, l.why.trim());
+    tracker.comment(ticket, &note).with_context(|| format!("{}'s edge set and recorded in the ledger, but its comment failed", ticket.0))
 }
 
 /// Add or remove a link between two tickets in the tracker. A blocking edge goes into the ledger
@@ -2107,6 +2120,26 @@ mod tests {
         assert_eq!(db.events_of(EventKind::TicketAmended).unwrap().len(), 1);
         assert!(edit_ticket(&db, &tracker, &three, "x", Some(&amend), None).is_err(), "outside its convoy: refused");
         assert_eq!(tracker.comments.borrow().len(), 1, "…before anything is written");
+    }
+
+    #[test]
+    fn an_amendment_records_its_whole_diff_and_comments_one_that_fits() {
+        let db = Ledger::in_memory().unwrap();
+        let c9 = ConvoyKey("PROJ-9".into());
+        let tracker = FakeTracker::new(vec![TrackerTicket { convoy: Some(c9.clone()), ..tt("PROJ-1", TicketStatus::Todo) }]);
+        sync::sync_board(&db, &tracker, "now").unwrap();
+        let one = TicketKey("PROJ-1".into());
+        let amend = Amend { captain: c9, why: "AC4 narrowed to live mode".into(), case: None, by: CrewKind::Navigator };
+        let long: String = (0..4000).map(|i| format!("- AC line {i}\n")).collect();
+        amend_ticket(&db, &tracker, &one, &long, &amend).unwrap();
+
+        let (_, note) = tracker.comments.borrow()[0].clone();
+        assert!(note.chars().count() <= COMMENT_CHARS, "fits one comment: {}", note.chars().count());
+        assert!(note.starts_with("Amended by the navigator of convoy PROJ-9: AC4 narrowed") && note.ends_with("ticket_amended event)"), "{}", &note[note.len() - 80..]);
+        let events = db.events_of(EventKind::TicketAmended).unwrap();
+        let diff = events[0].payload["diff"].as_str().unwrap();
+        assert!(diff.contains("+- AC line 3999"), "the ledger keeps it whole");
+        assert_eq!(amended_note("h", "+x\n"), "h\n\n```diff\n+x\n```", "a short one, whole");
     }
 
     #[test]
