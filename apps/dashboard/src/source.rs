@@ -251,13 +251,13 @@ impl Fleet {
                 sailor: sailor_label(sailor.as_ref()),
                 ours: ship.ticket.as_ref().is_some_and(|t| ordered.contains(t)),
             });
-            let Some(ticket) = &ship.ticket else { continue }; // an ally: Ships tab only
+            let Some(ticket) = &ship.ticket else { continue }; // an ally: not on our line
             if building.contains(ticket) || due.contains(ticket) {
                 continue; // its builder is at work or due: it shows in phase 1 or 2
             }
             let live = sailor.as_ref().is_some_and(|s| s.session.ended_at.is_none());
             if !live && !ordered.contains(ticket) {
-                continue; // a ticketed MR the fleet doesn't hold (a teammate's, or one it ceded): Ships tab only
+                continue; // a ticketed MR the fleet doesn't hold (a teammate's, or one it ceded): not on our line
             }
             let mut blocked_on: Vec<String> = ships
                 .iter()
