@@ -13,6 +13,7 @@ mod filesystem;
 mod git;
 mod github;
 mod gitlab;
+mod grafana;
 mod health;
 mod jira;
 mod logbook;
@@ -95,9 +96,24 @@ fn main() -> Result<()> {
             let cfg = load()?;
             preflight::report(&checks(&project, &cfg, forge(&cfg).as_ref(), tracker(&cfg).as_ref(), &TmuxHost::new()))
         }
+        Some("segments") => segments(&project, &load()?, &args[1..]),
         None => run_daemon(&project),
-        Some(other) => anyhow::bail!("unknown command {other:?} — usage: fleetd [-C <dir>] [sync | preflight]"),
+        Some(other) => anyhow::bail!("unknown command {other:?} — usage: fleetd [-C <dir>] [sync | preflight | segments [--since <RFC3339>]]"),
     }
+}
+
+fn segments(project: &wire::Project, cfg: &config::Config, args: &[String]) -> Result<()> {
+    let grafana = cfg.grafana.as_ref().ok_or_else(|| anyhow::anyhow!("fleet.toml has no [grafana] table"))?;
+    let since = match args {
+        [] => "",
+        [flag, since] if flag == "--since" => since.as_str(),
+        _ => anyhow::bail!("usage: fleetd segments [--since <RFC3339>]"),
+    };
+    let work = ledger::telemetry::work_segments(&project.telemetry_db(), &project.ledger(), since)?;
+    for s in grafana::segments(work, grafana, time::OffsetDateTime::now_utc()) {
+        println!("{}", serde_json::to_string(&s)?);
+    }
+    Ok(())
 }
 
 /// The deployment's forge + tracker, built from fleet.toml (`[forge] kind` picks the adapter;

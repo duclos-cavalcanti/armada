@@ -110,6 +110,7 @@ pub struct Config {
     pub providers: BTreeMap<String, BTreeMap<String, String>>,
     pub effort: Option<Effort>,
     pub efforts: BTreeMap<String, Effort>,
+    pub grafana: Option<GrafanaConfig>,
     /// `[project]` — the product's main checkout, which owns the ticket worktrees and the lookouts'
     /// review worktrees (`review/`, beside it). Captains carry no worktree, so they launch here.
     pub project: ProjectConfig,
@@ -197,6 +198,13 @@ impl Effort {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrafanaConfig {
+    pub source_user: String,
+    pub repo: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rig {
     pub env: String,
@@ -247,6 +255,7 @@ impl Default for Config {
             providers: BTreeMap::new(),
             effort: None,
             efforts: BTreeMap::new(),
+            grafana: None,
             project: ProjectConfig::default(),
         }
     }
@@ -320,6 +329,10 @@ impl Config {
                 name == "local" || self.providers.contains_key(name),
                 "{path}: provider {name:?} has no [providers.{name}] table"
             );
+        }
+        if let Some(g) = &self.grafana {
+            ensure!(!g.source_user.is_empty() && g.source_user == g.source_user.to_lowercase(), "{path}: [grafana] source_user must be the lowercase GitLab username, got {:?}", g.source_user);
+            ensure!(!g.repo.is_empty(), "{path}: [grafana] repo must name the project's short slug (e.g. \"mady\")");
         }
         for kind in self.efforts.keys() {
             ensure!(domain::CrewKind::parse(kind).is_some(), "{path}: [efforts] {kind:?} is not a cog kind");
@@ -536,6 +549,15 @@ mod tests {
         assert!(c.validate().is_err(), "bedrock named but no [providers.bedrock] table");
         let c: Config = toml::from_str(&format!("{FORGE}{TRACKER}[cogs]\nworker = \"bedrock\"\n")).unwrap();
         assert!(c.validate().is_err(), "same, via a [cogs] override");
+    }
+
+    #[test]
+    fn grafana_is_off_unless_its_table_is_there_and_names_a_lowercase_user() {
+        assert!(Config::default().grafana.is_none());
+        let c: Config = toml::from_str(&format!("{FORGE}{TRACKER}[grafana]\nsource_user = \"me\"\nrepo = \"mady\"\n")).unwrap();
+        assert!(c.validate().is_ok());
+        let c: Config = toml::from_str(&format!("{FORGE}{TRACKER}[grafana]\nsource_user = \"Me\"\nrepo = \"mady\"\n")).unwrap();
+        assert!(c.validate().is_err(), "Grafana's labels are case-sensitive: one user, one spelling");
     }
 
     #[test]

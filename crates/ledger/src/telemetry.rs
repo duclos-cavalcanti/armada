@@ -106,6 +106,107 @@ impl TelemetryStore {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkSegment {
+    pub session_id: String,
+    pub role: String,
+    pub ticket: Option<String>,
+    pub convoy: Option<String>,
+    pub iid: Option<i64>,
+    pub head_sha: Option<String>,
+    pub model: String,
+    pub effort: Option<String>,
+    pub provider: Option<String>,
+    pub window: Option<String>,
+    pub ended_at: Option<String>,
+    pub started_at: String,
+    pub finished_at: String,
+    pub requests: i64,
+    pub turns: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+}
+
+const WORK_SEGMENTS: &str = r#"
+WITH cogs AS (
+  SELECT harness_session_id AS sid, max(id) AS cog FROM l.sessions WHERE harness_session_id IS NOT NULL GROUP BY 1
+),
+req AS (
+  SELECT t.session_id AS sid, t.ts, t.role AS t_role, t.ticket AS t_ticket, t.cost_usd AS usd,
+         coalesce(t.model, '?') AS model,
+         json_extract(t.attrs_json, '$.effort') AS effort,
+         json_extract(t.attrs_json, '$."anthropic.provider"') AS provider,
+         json_extract(t.attrs_json, '$."prompt.id"') AS prompt,
+         coalesce(json_extract(t.attrs_json, '$.input_tokens'), 0) AS input,
+         coalesce(json_extract(t.attrs_json, '$.cache_read_tokens'), 0) AS cache_read,
+         coalesce(json_extract(t.attrs_json, '$.cache_creation_tokens'), 0) AS cache_write,
+         coalesce(json_extract(t.attrs_json, '$.output_tokens'), 0) AS output,
+         cogs.cog
+  FROM telemetry t LEFT JOIN cogs ON cogs.sid = t.session_id
+  WHERE t.event = 'claude_code.api_request' AND t.cost_usd IS NOT NULL
+    AND t.session_id IS NOT NULL AND t.ts IS NOT NULL
+),
+seg AS (
+  SELECT sid, cog, t_role, t_ticket, model, effort,
+         CASE WHEN cog IS NULL THEN substr(ts, 1, 14) || printf('%02d', (CAST(substr(ts, 15, 2) AS INTEGER) / 15) * 15) || ':00Z' END AS win,
+         max(provider) AS provider, min(ts) AS first, max(ts) AS last, count(*) AS requests,
+         count(DISTINCT prompt) AS turns, sum(input) AS input, sum(cache_read) AS cache_read,
+         sum(cache_write) AS cache_write, sum(output) AS output, sum(usd) AS usd
+  FROM req GROUP BY sid, cog, t_role, t_ticket, model, effort, win
+  HAVING max(ts) >= ?1
+),
+attributed AS (
+  SELECT seg.*, coalesce(s.kind, seg.t_role, 'interactive') AS role, coalesce(s.ticket, seg.t_ticket) AS ticket,
+         s.ended_at, s.convoy AS cog_convoy, s.ship AS cog_ship
+  FROM seg LEFT JOIN l.sessions s ON s.id = seg.cog
+),
+shipped AS (
+  SELECT a.*, coalesce(a.cog_ship, (SELECT id FROM l.ships WHERE ticket = a.ticket ORDER BY created_at DESC LIMIT 1)) AS ship
+  FROM attributed a
+)
+SELECT sh.sid, sh.role, sh.ticket,
+       coalesce(sh.cog_convoy, (SELECT convoy FROM l.convoy_members WHERE ticket = sh.ticket), (SELECT convoy FROM l.tickets WHERE key = sh.ticket)),
+       (SELECT iid FROM l.ships WHERE id = sh.ship), (SELECT head_sha FROM l.ship_snapshots WHERE ship_id = sh.ship),
+       sh.model, sh.effort, sh.provider, sh.win, sh.ended_at, sh.first, sh.last, sh.requests, sh.turns,
+       sh.input, sh.cache_read, sh.cache_write, sh.output, sh.usd
+FROM shipped sh ORDER BY sh.last
+"#;
+
+pub fn work_segments(telemetry_db: &str, ledger_db: &str, since: &str) -> Result<Vec<WorkSegment>> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(format!("file:{telemetry_db}?mode=ro"), flags)?;
+    conn.execute("ATTACH DATABASE ?1 AS l", params![format!("file:{ledger_db}?mode=ro")])?;
+    let mut stmt = conn.prepare(WORK_SEGMENTS)?;
+    let rows = stmt.query_map(params![since], |r| {
+        Ok(WorkSegment {
+            session_id: r.get(0)?,
+            role: r.get(1)?,
+            ticket: r.get(2)?,
+            convoy: r.get(3)?,
+            iid: r.get(4)?,
+            head_sha: r.get(5)?,
+            model: r.get(6)?,
+            effort: r.get(7)?,
+            provider: r.get(8)?,
+            window: r.get(9)?,
+            ended_at: r.get(10)?,
+            started_at: r.get(11)?,
+            finished_at: r.get(12)?,
+            requests: r.get(13)?,
+            turns: r.get(14)?,
+            input_tokens: r.get(15)?,
+            cache_read_tokens: r.get(16)?,
+            cache_write_tokens: r.get(17)?,
+            output_tokens: r.get(18)?,
+            cost_usd: r.get(19)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +257,52 @@ mod tests {
 
         let got = db.cost_by_role("2026-10-14T00:00:00Z").unwrap();
         assert_eq!(got, vec![("interactive".to_string(), 2.0), ("worker".to_string(), 1.0)]);
+    }
+
+    #[test]
+    fn work_segments_join_a_cogs_session_and_window_the_rest() {
+        use domain::ports::SessionRepo;
+        let dir = std::env::temp_dir().join(format!("telemetry-segments-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tdb, ldb) = (dir.join("t.db").to_string_lossy().into_owned(), dir.join("l.db").to_string_lossy().into_owned());
+        let ledger = crate::Ledger::open(&ldb).unwrap();
+        let hand = domain::Session {
+            id: domain::SessionId(0),
+            kind: domain::CrewKind::Hand,
+            ticket: None,
+            convoy: None,
+            worktree_path: "/wt".into(),
+            tmux_session: "hand-x".into(),
+            harness_session_id: Some("cog".into()),
+            created_at: "2026-12-01T09:00:00Z".into(),
+            ended_at: None,
+            anchored_at: None,
+            ship: None,
+        };
+        let id = ledger.start(&hand).unwrap().unwrap();
+        ledger.end(&id, "2026-12-01T11:00:00Z").unwrap();
+        let store = TelemetryStore::open(&tdb).unwrap();
+        let req = |sid: &str, ts: &str, cost: f64| TelemetryRow {
+            session_id: Some(sid.into()),
+            role: None,
+            ticket: None,
+            attrs_json: r#"{"cache_read_tokens":4,"cache_creation_tokens":1,"prompt.id":"p"}"#.into(),
+            ..row("x", "PROJ-1", ts, cost)
+        };
+        store.record(&req("cog", "2026-12-01T09:05:00Z", 1.0)).unwrap();
+        store.record(&req("cog", "2026-12-01T10:55:00Z", 2.0)).unwrap();
+        store.record(&req("me", "2026-12-01T10:01:00Z", 0.5)).unwrap();
+        store.record(&req("me", "2026-12-01T10:16:00Z", 0.25)).unwrap();
+
+        let all = work_segments(&tdb, &ldb, "").unwrap();
+        let cog = all.iter().find(|s| s.session_id == "cog").unwrap();
+        assert_eq!((cog.role.as_str(), cog.window.as_deref(), cog.ended_at.as_deref()), ("hand", None, Some("2026-12-01T11:00:00Z")));
+        assert_eq!((cog.cost_usd, cog.requests, cog.turns, cog.cache_read_tokens, cog.cache_write_tokens), (3.0, 2, 1, 8, 2));
+        let windows: Vec<_> = all.iter().filter(|s| s.session_id == "me").map(|s| (s.role.as_str(), s.window.as_deref().unwrap())).collect();
+        assert_eq!(windows, [("interactive", "2026-12-01T10:00:00Z"), ("interactive", "2026-12-01T10:15:00Z")]);
+
+        let recent = work_segments(&tdb, &ldb, "2026-12-01T10:30:00Z").unwrap();
+        assert_eq!(recent.iter().map(|s| (s.session_id.as_str(), s.cost_usd)).collect::<Vec<_>>(), [("cog", 3.0)], "a segment ending after `since` keeps all its spend");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

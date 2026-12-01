@@ -30,6 +30,11 @@ tender = "ARMT-6"
 # [efforts]
 # lookout = "xhigh"
 
+# --- grafana — the team's Grafana (agent_work_segment v2); absent (as here) = no export ---
+# [grafana]
+# source_user = "<your lowercase GitLab username>"
+# repo        = "<the project's short slug>"
+
 # --- the product's checkout, relative to this folder ---
 [project]
 path = "main"
