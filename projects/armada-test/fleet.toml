@@ -24,6 +24,12 @@ dry_run = false
 # at boot, seated first. Cogs name it `tender` wherever a convoy goes.
 tender = "ARMT-6"
 
+# --- effort — the `claude --effort` each cog launches at: low | medium | high | xhigh | max ---
+# Unset (as here) = no flag: claude's own default. [efforts] overrides it per cog kind:
+# effort = "high"
+# [efforts]
+# lookout = "xhigh"
+
 # --- the product's checkout, relative to this folder ---
 [project]
 path = "main"

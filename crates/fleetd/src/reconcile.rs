@@ -27,6 +27,7 @@
 //! - captain:   one cold captain per ACTIVE convoy — launched once the convoy has rested
 //!   `captain_sleep_secs` since its last captain finished, stood down when it reports `done`.
 
+use crate::config::{Effort, Rig};
 use crate::now_rfc3339;
 use crate::Cog;
 use anyhow::{anyhow, Context, Result};
@@ -895,12 +896,13 @@ pub struct Levers {
     pub cogs: std::collections::BTreeMap<String, String>,
     /// `cfg.providers` — each provider's env vars.
     pub providers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    pub effort: Option<Effort>,
+    pub efforts: std::collections::BTreeMap<String, Effort>,
 }
 
 impl Levers {
-    /// The env-var prefix a cog of `kind` launches with — see `config::provider_env`.
-    fn provider_env(&self, kind: &str) -> String {
-        crate::config::provider_env(&self.provider, &self.cogs, &self.providers, kind)
+    fn rig(&self, kind: &str) -> Rig {
+        crate::config::rig(&self.provider, &self.cogs, &self.providers, self.effort, &self.efforts, kind)
     }
 }
 
@@ -963,10 +965,10 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
     levers: &Levers,
 ) -> Result<()> {
     match action {
-        Action::Spawn { ticket, kind } => spawn(ledger, tracker, host, ticket, kind, &levers.provider_env(kind)),
+        Action::Spawn { ticket, kind } => spawn(ledger, tracker, host, ticket, kind, &levers.rig(kind)),
         Action::Handoff { ticket } => handoff(ledger, tracker, host, forge, ticket),
         Action::Reap { ticket } => reap(ledger, tracker, host, project, ticket),
-        Action::Heal { ticket, kind } => heal(ledger, host, ticket, kind, &levers.provider_env(kind)),
+        Action::Heal { ticket, kind } => heal(ledger, host, ticket, kind, &levers.rig(kind)),
         Action::Wake { ticket } => wake(ledger, host, ticket),
         Action::TrialsWake { ticket } => trials_wake(ledger, forge, host, ticket, levers.trial_rounds),
         Action::ReviewWake { ticket } => review_wake(ledger, forge, host, ticket, levers.review_rounds),
@@ -977,7 +979,7 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
             project,
             convoy,
             &[("FLEET_ASSESS_SKILL", levers.assess_skill.as_deref()), ("FLEET_CREATE_SKILL", levers.create_skill.as_deref())],
-            &levers.provider_env("captain"),
+            &levers.rig("captain"),
         ),
         Action::StandDownCaptain { convoy } => stand_down_captain(ledger, host, convoy),
         Action::LaunchNavigator { convoy } => launch_convoy_cog(
@@ -992,13 +994,13 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
                 ("FLEET_GROOM_SKILL", levers.groom_skill.as_deref()),
                 ("FLEET_CREATE_SKILL", levers.create_skill.as_deref()),
             ],
-            &levers.provider_env("navigator"),
+            &levers.rig("navigator"),
         ),
         Action::StandDownNavigator { convoy } => stand_down_convoy_cog(ledger, host, CrewKind::Navigator, convoy),
-        Action::LaunchSailor { ticket } => launch_sailor(ledger, forge, host, ticket, None, &levers.provider_env("sailor")).map(drop),
+        Action::LaunchSailor { ticket } => launch_sailor(ledger, forge, host, ticket, None, &levers.rig("sailor")).map(drop),
         Action::Cede { ticket } => clear(ledger, host, project, ticket, false),
-        Action::Capped { ticket, rulings } => capped(ledger, forge, host, ticket, *rulings, &levers.provider_env("sailor")),
-        Action::LaunchLookout { iid } => launch_lookout(ledger, forge, host, project, *iid, levers.review_skill.as_deref(), &levers.provider_env("lookout")),
+        Action::Capped { ticket, rulings } => capped(ledger, forge, host, ticket, *rulings, &levers.rig("sailor")),
+        Action::LaunchLookout { iid } => launch_lookout(ledger, forge, host, project, *iid, levers.review_skill.as_deref(), &levers.rig("lookout")),
         Action::StandDownLookout { session } => stand_down_lookout(ledger, host, project, &SessionId(*session)),
         Action::LaunchBoatswain { ticket } => launch_boatswain(
             ledger,
@@ -1010,7 +1012,7 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
                 ("FLEET_ASSESS_SKILL", levers.assess_skill.as_deref()),
                 ("FLEET_CREATE_SKILL", levers.create_skill.as_deref()),
             ],
-            &levers.provider_env("boatswain"),
+            &levers.rig("boatswain"),
         ),
     }
 }
@@ -1026,7 +1028,7 @@ fn spawn<T: Tracker + ?Sized, H: SessionHost>(
     host: &H,
     ticket: &str,
     kind: &str,
-    provider_env: &str,
+    rig: &Rig,
 ) -> Result<()> {
     let tkey = TicketKey(ticket.to_string());
     let order = OrderRepo::get(ledger, &tkey)?
@@ -1082,7 +1084,7 @@ fn spawn<T: Tracker + ?Sized, H: SessionHost>(
         None => return Ok(()),
     };
 
-    let cmd = format!("{provider_env}{}", ticket_launch_cmd(kind, ticket, Launch::Fresh(&hid)));
+    let cmd = format!("{}{}", rig.env, ticket_launch_cmd(kind, ticket, Launch::Fresh(&hid), rig.effort));
     host.spawn(&tmux_session, Path::new(&worktree), &cmd)?;
 
     ledger.append(
@@ -1100,7 +1102,7 @@ fn spawn<T: Tracker + ?Sized, H: SessionHost>(
 /// and launches `claude --agent hand`. reconcile leaves ticketless cogs alone, so the operator owns
 /// its lifecycle. The tmux name is the worktree's basename (`hand-<dir>`) — one hand per worktree;
 /// a dup is refused up front so we never leave an orphan session row behind a failed tmux spawn.
-pub(crate) fn spawn_ticketless_hand<H: SessionHost>(ledger: &Ledger, host: &H, worktree: &str, provider_env: &str) -> Result<()> {
+pub(crate) fn spawn_ticketless_hand<H: SessionHost>(ledger: &Ledger, host: &H, worktree: &str, rig: &Rig) -> Result<()> {
     let base = Path::new(worktree).file_name().and_then(|s| s.to_str()).unwrap_or("hand");
     let tmux_session = format!("hand-{base}");
     if host.alive(&tmux_session)? {
@@ -1125,7 +1127,7 @@ pub(crate) fn spawn_ticketless_hand<H: SessionHost>(ledger: &Ledger, host: &H, w
     )?
     .ok_or_else(|| anyhow!("spawn_ticketless_hand: session not recorded"))?;
 
-    let cmd = format!("{provider_env}{}", launch_cmd("hand", Launch::Fresh(&hid)));
+    let cmd = format!("{}{}", rig.env, launch_cmd("hand", Launch::Fresh(&hid), rig.effort));
     host.spawn(&tmux_session, Path::new(worktree), &cmd)?;
 
     ledger.append(
@@ -1302,7 +1304,7 @@ fn move_ticket<T: Tracker + ?Sized>(ledger: &Ledger, tracker: &T, key: &TicketKe
 /// Awareness). No new session row, so no `SessionStarted` — the `TickRan` applied[] records it.
 /// Safe because Dead means the tmux is gone (a stale-but-alive session classifies as Parked,
 /// never Dead), so the respawn can't collide with a live session.
-fn heal<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str, kind: &str, provider_env: &str) -> Result<()> {
+fn heal<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str, kind: &str, rig: &Rig) -> Result<()> {
     let tkey = TicketKey(ticket.to_string());
     let crew = CrewKind::parse(kind).ok_or_else(|| anyhow!("heal {ticket}: unknown crew kind {kind:?}"))?;
     let sessions = SessionRepo::for_ticket(ledger, &tkey)?;
@@ -1311,7 +1313,7 @@ fn heal<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str, kind: &str, pro
         .find(|s| s.kind == crew && s.ended_at.is_none())
         .ok_or_else(|| anyhow!("heal {ticket}: no live {kind} session to respawn"))?;
     // Relaunch on the session's OWN id so the transcript stays one continuous file across the crash.
-    let cmd = format!("{provider_env}{}", ticket_launch_cmd(kind, ticket, Launch::relaunch(session)));
+    let cmd = format!("{}{}", rig.env, ticket_launch_cmd(kind, ticket, Launch::relaunch(session), rig.effort));
     host.spawn(&session.tmux_session, Path::new(&session.worktree_path), &cmd)?;
     Ok(())
 }
@@ -1437,7 +1439,7 @@ pub(crate) const CAP_VERDICT: &str =
 /// once, to rule (delegated) or recommend. The ruling weighs the ticket and goes to that sailor. Its MR is
 /// left as it stands, never disarmed or drafted (unlike `fleetc anchor`): the operator looks into
 /// the churn, then weighs it or rethinks its design.
-fn capped<H: SessionHost, F: Forge + ?Sized>(ledger: &Ledger, forge: &F, host: &H, ticket: &str, rulings: u64, provider_env: &str) -> Result<()> {
+fn capped<H: SessionHost, F: Forge + ?Sized>(ledger: &Ledger, forge: &F, host: &H, ticket: &str, rulings: u64, rig: &Rig) -> Result<()> {
     let tkey = TicketKey(ticket.to_string());
     let reason = format!("needed {rulings} rulings since it was last weighed: escalated for your ruling");
     tracing::warn!("anchor {ticket}: {reason}");
@@ -1445,7 +1447,7 @@ fn capped<H: SessionHost, F: Forge + ?Sized>(ledger: &Ledger, forge: &F, host: &
     let brief = format!(
         "fleetd escalated {ticket} for you: it needed {rulings} of the operator's rulings since it was last weighed. Don't sweep and don't report: wait for the operator's ruling, then carry it out."
     );
-    let Some(session) = launch_sailor(ledger, forge, host, ticket, Some(&brief), provider_env)? else { return Ok(()) };
+    let Some(session) = launch_sailor(ledger, forge, host, ticket, Some(&brief), rig)? else { return Ok(()) };
     let question = format!(
         "{ticket} needed {rulings} of your rulings since it was last weighed (max_rulings): rule how it goes on, and its sailor carries it out; or recall or decommission it."
     );
@@ -1488,8 +1490,8 @@ fn stand_down<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str, kind: &st
 /// adapter-agnostic contract (no tmux/vendor leak into the agent), injected as a cmd-prefix so
 /// `TmuxHost` stays generic. `Ok(None)` from the `one_live_captain_per_convoy` lock means the slot
 /// is already held → a benign skip.
-fn launch_captain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, convoy: &str, skills: &[(&str, Option<&str>)], provider_env: &str) -> Result<()> {
-    launch_convoy_cog(ledger, host, project, CrewKind::Captain, convoy, skills, provider_env)
+fn launch_captain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, convoy: &str, skills: &[(&str, Option<&str>)], rig: &Rig) -> Result<()> {
+    launch_convoy_cog(ledger, host, project, CrewKind::Captain, convoy, skills, rig)
 }
 
 fn launch_convoy_cog<H: SessionHost>(
@@ -1499,7 +1501,7 @@ fn launch_convoy_cog<H: SessionHost>(
     kind: CrewKind,
     convoy: &str,
     skills: &[(&str, Option<&str>)],
-    provider_env: &str,
+    rig: &Rig,
 ) -> Result<()> {
     let tmux_session = format!("{}-{convoy}", kind.as_str());
     let hid = new_session_id();
@@ -1524,7 +1526,7 @@ fn launch_convoy_cog<H: SessionHost>(
     };
 
     let cog = if kind == CrewKind::Captain { String::new() } else { format!("FLEET_COG={} ", kind.as_str()) };
-    let cmd = format!("{provider_env}{}{cog}FLEET_CONVOY={convoy} {}", skill_env(skills), launch_cmd(kind.as_str(), Launch::Fresh(&hid)));
+    let cmd = format!("{}{}{cog}FLEET_CONVOY={convoy} {}", rig.env, skill_env(skills), launch_cmd(kind.as_str(), Launch::Fresh(&hid), rig.effort));
     host.spawn(&tmux_session, Path::new(project), &cmd)?;
 
     ledger.append(
@@ -1660,7 +1662,7 @@ fn launch_sailor<H: SessionHost, F: Forge + ?Sized>(
     host: &H,
     ticket: &str,
     brief: Option<&str>,
-    provider_env: &str,
+    rig: &Rig,
 ) -> Result<Option<SessionId>> {
     let tkey = TicketKey(ticket.to_string());
     let ship = ledger
@@ -1717,7 +1719,7 @@ fn launch_sailor<H: SessionHost, F: Forge + ?Sized>(
     };
 
     // A brief rides in as the session's first prompt, after the agent's own (`initialPrompt`).
-    let cmd = format!("{provider_env}{}", ticket_launch_cmd("sailor", ticket, Launch::Fresh(&hid)));
+    let cmd = format!("{}{}", rig.env, ticket_launch_cmd("sailor", ticket, Launch::Fresh(&hid), rig.effort));
     let cmd = match brief {
         Some(b) => format!("{cmd} '{}'", b.replace('\'', r"'\''")),
         None => cmd,
@@ -1750,7 +1752,7 @@ fn launch_lookout<H: SessionHost, F: Forge + ?Sized>(
     project: &str,
     iid: i64,
     review_skill: Option<&str>,
-    provider_env: &str,
+    rig: &Rig,
 ) -> Result<()> {
     let ship = ledger
         .armada()?
@@ -1801,7 +1803,7 @@ fn launch_lookout<H: SessionHost, F: Forge + ?Sized>(
     }
     // Its command guard rides in as `--settings`, on this launch only: no global config changes.
     let guard = crate::health::lookout_settings().replace('\'', r"'\''");
-    let cmd = format!("{provider_env}{env}FLEET_SHIP={iid} {} --settings '{guard}'", launch_cmd("lookout", Launch::Fresh(&hid)));
+    let cmd = format!("{}{env}FLEET_SHIP={iid} {} --settings '{guard}'", rig.env, launch_cmd("lookout", Launch::Fresh(&hid), rig.effort));
     host.spawn(&tmux_session, Path::new(cwd), &cmd)?;
     ledger.append(
         &now_rfc3339(),
@@ -1843,7 +1845,7 @@ fn stand_down_lookout<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, 
     Ok(())
 }
 
-fn launch_boatswain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, ticket: &str, skills: &[(&str, Option<&str>)], provider_env: &str) -> Result<()> {
+fn launch_boatswain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, ticket: &str, skills: &[(&str, Option<&str>)], rig: &Rig) -> Result<()> {
     let tmux_session = format!("boatswain-{ticket}");
     if host.alive(&tmux_session)? {
         return Ok(());
@@ -1871,7 +1873,7 @@ fn launch_boatswain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, ti
     let why = ledger.held_reason(&TicketKey(ticket.to_string()))?.unwrap_or_default();
     let order = format!("Groom {ticket} to Ready: its captain held it as not Ready ({why}). Fix it, judge it by the captain's bar, then weigh it back.");
     let order = order.replace('\'', r"'\''");
-    let cmd = format!("{provider_env}{}{} -- '{order}'", skill_env(skills), launch_cmd("boatswain", Launch::Fresh(&hid)));
+    let cmd = format!("{}{}{} -- '{order}'", rig.env, skill_env(skills), launch_cmd("boatswain", Launch::Fresh(&hid), rig.effort));
     host.spawn(&tmux_session, Path::new(project), &cmd)?;
     ledger.append(
         &now_rfc3339(),
@@ -1918,19 +1920,20 @@ impl<'a> Launch<'a> {
 
 /// The command a cog runs inside its session — `claude <launch> --agent <kind>`. `TmuxHost` runs
 /// it in a detached tmux session + injects the per-cog OTEL attribution (see tmux.rs).
-fn launch_cmd(kind: &str, launch: Launch) -> String {
+fn launch_cmd(kind: &str, launch: Launch, effort: Option<Effort>) -> String {
+    let effort = effort.map(|e| format!("--effort {} ", e.as_str())).unwrap_or_default();
     match launch {
-        Launch::Fresh(id) => format!("claude --session-id {id} --agent {kind}"),
-        Launch::Resume(id) => format!("claude --resume {id} --agent {kind}"),
-        Launch::Plain => format!("claude --agent {kind}"),
+        Launch::Fresh(id) => format!("claude {effort}--session-id {id} --agent {kind}"),
+        Launch::Resume(id) => format!("claude {effort}--resume {id} --agent {kind}"),
+        Launch::Plain => format!("claude {effort}--agent {kind}"),
     }
 }
 
 /// `launch_cmd` for a ticketed cog (worker / sailor / hand): the ticket rides in as `FLEET_TICKET`
 /// (as a captain's convoy rides in `FLEET_CONVOY`), so the cog never infers it from its branch.
 /// The key is `<PREFIX>-<n>`-validated on the way in, so it is shell-safe here.
-fn ticket_launch_cmd(kind: &str, ticket: &str, launch: Launch) -> String {
-    format!("FLEET_TICKET={ticket} {}", launch_cmd(kind, launch))
+fn ticket_launch_cmd(kind: &str, ticket: &str, launch: Launch, effort: Option<Effort>) -> String {
+    format!("FLEET_TICKET={ticket} {}", launch_cmd(kind, launch, effort))
 }
 
 /// Mint a fresh harness session id — a v4 UUID fleetd hands to `claude --session-id` so the
@@ -1943,6 +1946,8 @@ fn new_session_id() -> String {
 mod tests {
     use super::*;
     use domain::ports::InspectionRepo;
+
+    const BARE: Rig = Rig { env: String::new(), effort: None };
 
     const LIVE: Levers = Levers {
         dry_run: false,
@@ -1968,6 +1973,8 @@ mod tests {
         provider: String::new(),
         cogs: std::collections::BTreeMap::new(),
         providers: std::collections::BTreeMap::new(),
+        effort: None,
+        efforts: std::collections::BTreeMap::new(),
     };
     // Not `Levers { dry_run: true, ..LIVE }`: a `const` can't struct-update off another `const`
     // once a field's type (`BTreeMap`) has drop glue — E0493. A plain literal sidesteps it.
@@ -1995,6 +2002,8 @@ mod tests {
         provider: String::new(),
         cogs: std::collections::BTreeMap::new(),
         providers: std::collections::BTreeMap::new(),
+        effort: None,
+        efforts: std::collections::BTreeMap::new(),
     };
     use domain::ports::EventLog;
     use domain::*;
@@ -2639,9 +2648,10 @@ mod tests {
 
     #[test]
     fn launch_cmd_resumes_or_starts_fresh() {
-        assert_eq!(launch_cmd("hand", Launch::Resume("abc")), "claude --resume abc --agent hand");
-        assert_eq!(launch_cmd("hand", Launch::Fresh("abc")), "claude --session-id abc --agent hand");
-        assert_eq!(launch_cmd("hand", Launch::Plain), "claude --agent hand");
+        assert_eq!(launch_cmd("hand", Launch::Resume("abc"), None), "claude --resume abc --agent hand");
+        assert_eq!(launch_cmd("hand", Launch::Fresh("abc"), None), "claude --session-id abc --agent hand");
+        assert_eq!(launch_cmd("hand", Launch::Plain, None), "claude --agent hand");
+        assert_eq!(launch_cmd("hand", Launch::Fresh("abc"), Some(Effort::High)), "claude --effort high --session-id abc --agent hand");
     }
 
     #[test]
@@ -3021,7 +3031,7 @@ mod tests {
         // launched as hand-<worktree-basename>.
         let db = db();
         let host = FakeHost::new();
-        spawn_ticketless_hand(&db, &host, "/wt/scratch", "").unwrap();
+        spawn_ticketless_hand(&db, &host, "/wt/scratch", &BARE).unwrap();
         let live = SessionRepo::live(&db).unwrap();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].kind, CrewKind::Hand);
@@ -3074,7 +3084,7 @@ mod tests {
         let host = FakeHost::new();
         // Call the executor path directly: plan(, true) would gate this out, but the DB lock is the
         // real guard — a lock hit must be a benign skip, not a failure.
-        spawn(&db, &tracker, &host, "PROJ-1", "worker", "").unwrap();
+        spawn(&db, &tracker, &host, "PROJ-1", "worker", &BARE).unwrap();
 
         // no duplicate session, no second launch.
         assert_eq!(SessionRepo::for_ticket(&db, &TicketKey("PROJ-1".into())).unwrap().len(), 1);
@@ -3090,7 +3100,7 @@ mod tests {
         *tracker.peer.borrow_mut() = true; // a teammate owns it
         let host = FakeHost::new();
 
-        spawn(&db, &tracker, &host, "PROJ-1", "worker", "").unwrap();
+        spawn(&db, &tracker, &host, "PROJ-1", "worker", &BARE).unwrap();
 
         // the peer is respected: nothing moved, nothing claimed, no session, no launch.
         assert!(tracker.moves.borrow().is_empty(), "no transition on a peer's ticket");
@@ -3110,7 +3120,7 @@ mod tests {
         *tracker.fail_claim.borrow_mut() = true;
         let host = FakeHost::new();
 
-        spawn(&db, &tracker, &host, "PROJ-1", "worker", "").unwrap();
+        spawn(&db, &tracker, &host, "PROJ-1", "worker", &BARE).unwrap();
 
         assert_eq!(tracker.moves.borrow().len(), 1, "transitioned despite the partial claim");
         assert_eq!(SessionRepo::for_ticket(&db, &TicketKey("PROJ-1".into())).unwrap().len(), 1);
@@ -3351,7 +3361,7 @@ mod tests {
             pipeline: None,
             merge_status: None,
         });
-        capped(&db, &forge, &host, "PROJ-1", 2, "").unwrap();
+        capped(&db, &forge, &host, "PROJ-1", 2, &BARE).unwrap();
         assert!(TicketRepo::get(&db, &key).unwrap().unwrap().held, "anchored: ⚓");
         let cmd = host.spawned.borrow()[0].2.clone();
         assert!(cmd.contains("--agent sailor 'fleetd escalated PROJ-1 for you") && cmd.contains("Don'\\''t sweep"), "a sailor stands by: {cmd}");
@@ -3542,7 +3552,7 @@ mod tests {
             pipeline: None,
             merge_status: None,
         });
-        launch_sailor(&free, &forge, &FakeHost::new(), "PROJ-1", None, "").unwrap();
+        launch_sailor(&free, &forge, &FakeHost::new(), "PROJ-1", None, &BARE).unwrap();
         assert_eq!(*forge.drafted.borrow(), vec![(10, false)], "marked ready before the sweep");
 
         let anchored = db();
@@ -3551,7 +3561,7 @@ mod tests {
         ship(&anchored, 10, "PROJ-1", ShipState::Draft);
         let held = FakeForge::new();
         *held.snapshot.borrow_mut() = forge.snapshot.borrow().clone();
-        launch_sailor(&anchored, &held, &FakeHost::new(), "PROJ-1", None, "").unwrap();
+        launch_sailor(&anchored, &held, &FakeHost::new(), "PROJ-1", None, &BARE).unwrap();
         assert!(held.drafted.borrow().is_empty(), "an anchor's draft stays");
     }
 
@@ -3907,7 +3917,7 @@ mod tests {
         let host = FakeHost::new();
 
         *forge.snapshot.borrow_mut() = Some(forge_ship(7, &sha));
-        launch_lookout(&db, &forge, &host, &project, 7, Some("mr-review"), "").unwrap();
+        launch_lookout(&db, &forge, &host, &project, 7, Some("mr-review"), &BARE).unwrap();
         let (name, cwd, cmd) = host.spawned.borrow()[0].clone();
         assert_eq!(name, "lookout-PROJ-1");
         assert_eq!(Path::new(&cwd), dir.join("review/7"), "ours too: berthed, not in its worker's worktree");
@@ -3916,7 +3926,7 @@ mod tests {
         *forge.snapshot.borrow_mut() = Some(forge_ship(77, &sha));
         let ally = db.armada().unwrap().into_iter().find(|s| s.iid == 77).unwrap();
         db.set_reviewed(&ally.id, Some("abc123")).unwrap(); // a review finished at an older head
-        launch_lookout(&db, &forge, &host, &project, 77, Some("x; rm -rf /"), "").unwrap();
+        launch_lookout(&db, &forge, &host, &project, 77, Some("x; rm -rf /"), &BARE).unwrap();
         let (_, cwd, cmd) = host.spawned.borrow()[1].clone();
         assert_eq!(Path::new(&cwd), dir.join("review/77"), "an ally's: berthed, not in the checkout");
         assert!(cmd.starts_with("FLEET_REVIEWED_HEAD=abc123 FLEET_SHIP=77 "), "no plain skill name: it never reaches the shell; a re-review knows what it last covered: {cmd}");
@@ -4600,7 +4610,7 @@ mod tests {
             pipeline: None,
             merge_status: None,
         });
-        launch_sailor(&db, &forge, &host, "PROJ-1", None, "").unwrap();
+        launch_sailor(&db, &forge, &host, "PROJ-1", None, &BARE).unwrap();
         let cmd = host.spawned.borrow()[0].2.clone();
         assert!(cmd.contains(&format!("fleetc escalations --case {}", case.0)), "its first prompt names the case: {cmd}");
         assert_eq!(db.unheard_ruling(&key).unwrap(), None, "heard by the sailor it brought");
@@ -4828,7 +4838,7 @@ mod tests {
         not_ready(&db, "PROJ-1", "2026-01-01T00:01:00Z");
         let host = FakeHost::new();
         let skills = [("FLEET_GROOM_SKILL", Some("groom-ticket")), ("FLEET_ASSESS_SKILL", Some("assess-ticket"))];
-        launch_boatswain(&db, &host, "/project", "PROJ-1", &skills, "").unwrap();
+        launch_boatswain(&db, &host, "/project", "PROJ-1", &skills, &BARE).unwrap();
         let (name, cwd, cmd) = host.spawned.borrow()[0].clone();
         assert_eq!((name.as_str(), cwd.as_str()), ("boatswain-PROJ-1", "/project"));
         assert!(cmd.starts_with("FLEET_GROOM_SKILL=groom-ticket FLEET_ASSESS_SKILL=assess-ticket claude "), "the project's skills ride in: {cmd}");
@@ -4874,6 +4884,18 @@ mod tests {
             "cmd was: {cmd}"
         );
         assert!(tracker.moves.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_cog_launches_at_its_kinds_effort_over_the_fleet_wide_one() {
+        let db = db();
+        db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
+        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::Todo);
+        let host = FakeHost::new();
+        let levers = Levers { effort: Some(Effort::High), efforts: [("captain".to_string(), Effort::Xhigh)].into(), ..LIVE };
+        tick(&db, &FakeTracker::new(), &host, &FakeForge::new(), &[], "/project", &levers).unwrap();
+        let spawned = host.spawned.borrow();
+        assert!(spawned[0].2.starts_with("FLEET_CONVOY=PROJ-100 claude --effort xhigh --session-id "), "{}", spawned[0].2);
     }
 
     fn navigated(db: &Ledger, on: bool, goal: bool) -> ConvoyKey {

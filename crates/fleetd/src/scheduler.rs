@@ -184,6 +184,8 @@ pub fn run(
                 provider: cfg.provider.clone(),
                 cogs: cfg.cogs.clone(),
                 providers: cfg.providers.clone(),
+                effort: cfg.effort,
+                efforts: cfg.efforts.clone(),
             };
             let cogs = snapshot.lock().unwrap().clone();
             pulse.on("reconcile");
@@ -286,7 +288,7 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
             let _ = reply.send(res);
         }
         Command::LaunchHand { worktree_path, reply } => {
-            let res = reconcile::spawn_ticketless_hand(ledger, host, &worktree_path, &cfg.provider_env("hand"))
+            let res = reconcile::spawn_ticketless_hand(ledger, host, &worktree_path, &cfg.rig("hand"))
                 .map_err(|e| e.to_string());
             let _ = reply.send(res);
         }
@@ -1801,6 +1803,8 @@ mod tests {
         provider: String::new(),
         cogs: std::collections::BTreeMap::new(),
         providers: std::collections::BTreeMap::new(),
+        effort: None,
+        efforts: std::collections::BTreeMap::new(),
     };
     use domain::ports::EventLog;
     use domain::*;

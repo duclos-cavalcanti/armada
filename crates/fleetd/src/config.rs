@@ -108,6 +108,8 @@ pub struct Config {
     /// `ANTHROPIC_MODEL`. Composed onto the launch line as `KEY=VAL` prefixes, in key order (a
     /// `BTreeMap`), so the composed line is deterministic across runs.
     pub providers: BTreeMap<String, BTreeMap<String, String>>,
+    pub effort: Option<Effort>,
+    pub efforts: BTreeMap<String, Effort>,
     /// `[project]` — the product's main checkout, which owns the ticket worktrees and the lookouts'
     /// review worktrees (`review/`, beside it). Captains carry no worktree, so they launch here.
     pub project: ProjectConfig,
@@ -175,6 +177,34 @@ pub struct TrackerConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rig {
+    pub env: String,
+    pub effort: Option<Effort>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TrackerKind {
     Jira,
     Filesystem,
@@ -215,6 +245,8 @@ impl Default for Config {
             provider: "local".into(),
             cogs: BTreeMap::new(),
             providers: BTreeMap::new(),
+            effort: None,
+            efforts: BTreeMap::new(),
             project: ProjectConfig::default(),
         }
     }
@@ -289,6 +321,9 @@ impl Config {
                 "{path}: provider {name:?} has no [providers.{name}] table"
             );
         }
+        for kind in self.efforts.keys() {
+            ensure!(domain::CrewKind::parse(kind).is_some(), "{path}: [efforts] {kind:?} is not a cog kind");
+        }
         Ok(())
     }
 
@@ -297,6 +332,10 @@ impl Config {
     /// `[providers]` table, so it always resolves to no env.
     pub fn provider_env(&self, kind: &str) -> String {
         provider_env(&self.provider, &self.cogs, &self.providers, kind)
+    }
+
+    pub fn rig(&self, kind: &str) -> Rig {
+        rig(&self.provider, &self.cogs, &self.providers, self.effort, &self.efforts, kind)
     }
 
     /// The provider a cog of `kind` launches under, by name: `[cogs]`'s entry for it, else `provider`.
@@ -325,6 +364,17 @@ fn resolve_project(path: &str, root: &std::path::Path) -> String {
 /// forward from `cfg` so a reconcile pass resolves a cog's launch env without reaching for `Config`.
 pub(crate) fn provider_env(provider: &str, cogs: &BTreeMap<String, String>, providers: &BTreeMap<String, BTreeMap<String, String>>, kind: &str) -> String {
     providers.get(provider_of(provider, cogs, kind)).map(|vars| vars.iter().map(|(k, v)| format!("{k}={v} ")).collect()).unwrap_or_default()
+}
+
+pub(crate) fn rig(
+    provider: &str,
+    cogs: &BTreeMap<String, String>,
+    providers: &BTreeMap<String, BTreeMap<String, String>>,
+    effort: Option<Effort>,
+    efforts: &BTreeMap<String, Effort>,
+    kind: &str,
+) -> Rig {
+    Rig { env: provider_env(provider, cogs, providers, kind), effort: efforts.get(kind).copied().or(effort) }
 }
 
 fn provider_of<'a>(provider: &'a str, cogs: &'a BTreeMap<String, String>, kind: &str) -> &'a str {
@@ -486,5 +536,25 @@ mod tests {
         assert!(c.validate().is_err(), "bedrock named but no [providers.bedrock] table");
         let c: Config = toml::from_str(&format!("{FORGE}{TRACKER}[cogs]\nworker = \"bedrock\"\n")).unwrap();
         assert!(c.validate().is_err(), "same, via a [cogs] override");
+    }
+
+    #[test]
+    fn no_effort_is_set_unless_configured() {
+        assert_eq!(Config::default().rig("worker").effort, None, "claude picks its own");
+    }
+
+    #[test]
+    fn a_cog_effort_wins_over_the_fleet_wide_effort() {
+        let c: Config = toml::from_str(&format!("effort = \"high\"\n{FORGE}{TRACKER}[efforts]\nlookout = \"xhigh\"\n")).unwrap();
+        assert!(c.validate().is_ok());
+        assert_eq!(c.rig("lookout").effort, Some(Effort::Xhigh));
+        assert_eq!(c.rig("sailor").effort, Some(Effort::High), "untouched by [efforts]: the fleet-wide effort");
+    }
+
+    #[test]
+    fn an_unknown_effort_or_cog_kind_is_refused() {
+        assert!(toml::from_str::<Config>("effort = \"extreme\"\n").is_err(), "not a level claude takes");
+        let c: Config = toml::from_str(&format!("{FORGE}{TRACKER}[efforts]\npirate = \"high\"\n")).unwrap();
+        assert!(c.validate().is_err(), "a typo'd kind would silently never apply");
     }
 }
