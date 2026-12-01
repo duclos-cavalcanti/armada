@@ -74,10 +74,10 @@ hold yet.
    through `/fleet-commission`, into the convoy, wired to what it blocks. First check the open
    proposals: one that already covers it is recommended for accepting, never filed again.
 5. **Weigh the proposals** bound for the convoy or raised from its tickets (`fleetc proposal
-   --convoy <KEY>`; `fleetc proposal <id>` reads one), leaning hard toward a lean path: one joins the path only when the goal can't prove
-   the outcome without it; anything else is deferrable, recommended into the convoy as a parallel
-   stream or for dropping, never onto the path. Accepting or dropping isn't yours: recommend each,
-   by id, in your report.
+   --convoy <KEY>`; `fleetc proposal <id>` reads one), leaning hard toward a lean path: one joins
+   the path only when the goal can't prove the outcome without it; anything else is deferrable,
+   recommended into the convoy as a parallel stream or for dropping, never onto the path.
+   Accepting or dropping isn't yours: recommend each, by id, in your report.
 
 ## Your lane
 
