@@ -102,7 +102,7 @@ sailors            = -1                # sailors at once, as workers
 priority           = []                # convoys (by number) seated first, in order, with every ticket their goal waits on
 review_rounds      = 5
 trial_rounds       = 5                 # red pipelines a worker repairs on its MR before it escalates
-review_settle_secs = 300               # how long an MR's review threads hold still before a sailor answers them
+review_settle_secs = 300               # how long an MR holds still before the fleet acts: its threads before a sailor answers, an ally's head before a lookout reviews
 max_rulings        = 6                 # the operator's rulings a ticket may need, since last weighed, before it's anchored + escalated
 refloat_secs       = 300               # a cog aground on an API error, its pane this quiet, gets `Please continue.` (each next try ×3)
 refloats           = 3                 # refloats per aground run before the health check names it; 0 = never

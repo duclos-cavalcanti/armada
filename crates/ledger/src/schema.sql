@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS ship_snapshots (
     merge_status       TEXT,                           -- GitLab detailed_merge_status (open vocab; no CHECK)
     synced_at          TEXT    NOT NULL,
     threads_changed_at TEXT,                           -- the sync that last saw its thread counts move (review settling)
+    head_changed_at    TEXT,                           -- the sync that first saw its head (an ally's review settling)
     approved_at        TEXT                            -- the sync that first saw it fully approved; a reset keeps it
 );
 

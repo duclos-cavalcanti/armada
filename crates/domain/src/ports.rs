@@ -70,6 +70,7 @@ pub trait ShipRepo {
     /// When the ship's review threads last moved (opened or resolved), as the syncs saw it: a sailor
     /// waits for them to hold still. `None` = never moved since its first snapshot.
     fn threads_changed_at(&self, id: &ShipId) -> Result<Option<String>>;
+    fn head_changed_at(&self, id: &ShipId) -> Result<Option<String>>;
     /// When a sync first saw the ship fully approved; a push that resets its approvals keeps it.
     /// `None` = never approved.
     fn approved_at(&self, id: &ShipId) -> Result<Option<String>>;

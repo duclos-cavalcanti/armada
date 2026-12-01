@@ -374,7 +374,8 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
     // cap, 0 = none). STAND DOWN one that reported `reviewed`, died, or whose ship merged or closed —
     // unless the operator anchored it. Then, unless the operator anchored the lookouts, LAUNCH on each
     // ship with no lookout on it whose head isn't reviewed (head_sha ≠ reviewed), oldest MR first: an
-    // ally's open ship, or ours while its worker is in `review`. fleetd marks it reviewed at launch.
+    // ally's open ship once its head has held still `review_settle_secs`, or ours while its worker is in
+    // `review`. fleetd marks it reviewed at launch.
     // A failed health check holds the launches (the guards a lookout relies on are off); stand-downs go on.
     let (mut seated, mut seated_ours, mut watched) = (0, 0, Vec::new());
     for cog in cogs {
@@ -409,7 +410,7 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
             }
             let key = (instant(&ship.created_at), ship.iid);
             if !is_ours(ledger, ship)? {
-                if snap.state == ShipState::Open {
+                if snap.state == ShipState::Open && rested(ledger.head_changed_at(&ship.id)?.as_deref(), review_settle_secs) {
                     due.push(key);
                 }
             } else if ship.ticket.as_ref().map(|t| in_review(ledger, t)).transpose()?.unwrap_or(false) {
@@ -3628,6 +3629,30 @@ mod tests {
         let db = db();
         allied_ship(&db, 77, ShipState::Open); // an allied MR, reviewed = None → review it
         assert_eq!(plan(&db, &[], true, &LIVE).unwrap(), vec![Action::LaunchLookout { iid: 77 }]);
+    }
+
+    #[test]
+    fn a_lookout_waits_for_an_allys_head_to_hold_still() {
+        let db = db();
+        allied_ship(&db, 77, ShipState::Open);
+        let s = db.armada().unwrap().into_iter().find(|s| s.iid == 77).unwrap();
+        let push = |sha: &str, at: &str| {
+            let mut snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
+            snap.head_sha = sha.into();
+            snap.synced_at = at.into();
+            db.sync_snapshot(&snap).unwrap();
+        };
+        let settling = Levers { review_settle_secs: 300, ..LIVE };
+        let launch = vec![Action::LaunchLookout { iid: 77 }];
+        let long_ago = "2000-01-01T00:00:00Z";
+        push("aaa", long_ago);
+        assert_eq!(plan(&db, &[], true, &settling).unwrap(), launch, "its head held still: review it");
+        push("bbb", &now_rfc3339());
+        assert!(plan(&db, &[], true, &settling).unwrap().is_empty(), "a fresh push: its author may push again, wait");
+        assert_eq!(plan(&db, &[], true, &LIVE).unwrap(), launch, "review_settle_secs 0: review at once");
+        let synced_again = now_rfc3339();
+        push("bbb", &synced_again);
+        assert_ne!(db.head_changed_at(&s.id).unwrap().as_deref(), Some(synced_again.as_str()), "only a head move restamps it");
     }
 
     #[test]

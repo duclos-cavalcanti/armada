@@ -47,8 +47,9 @@ pub struct Config {
     pub review_rounds: u64,
     /// Red pipelines a worker gets on its MR: at that many, it escalates instead of repairing.
     pub trial_rounds: u64,
-    /// How long an MR's review threads must hold still before a sailor answers them, so a reviewer
-    /// mid-review isn't answered (and the head moved) under them. 0 = answer at once.
+    /// How long an MR must hold still before the fleet acts on it: its review threads, before a
+    /// sailor answers them (a reviewer may be mid-review); an ally's head, before a lookout reviews it
+    /// (its author may push again). 0 = at once.
     pub review_settle_secs: u64,
     /// Rulings a ticket may need from the operator, since it was last weighed, before its sailors
     /// stop: at that many, reconcile anchors it and escalates it to the operator instead of a sweep.
