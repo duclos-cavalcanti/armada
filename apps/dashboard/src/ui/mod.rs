@@ -50,6 +50,7 @@ const HELP: &[(&str, &str)] = &[
 /// Each pane's keys, acting on its focused row (`handler.sh` maps them). The pane titles name none.
 const PANE_KEYS: &[(&str, &str)] = &[
     ("Convoys", "enter its captain · n its navigator · t its epic · a admiral"),
+    ("Navigators", "enter its pane · t its epic"),
     ("Proposals", "enter read it · a accept · d drop"),
     ("Held", "enter its boatswain · t its ticket · w weigh it"),
     ("Boatswains", "enter its pane · t its ticket"),
@@ -246,8 +247,13 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
         ),
         Pane::Convoys => (
             format!(" Convoys · {} open ", app.count(pane)),
-            Some(header(&[("Convoy", 16), ("Captain", 10), ("Live", 7), ("Launched", 9), ("Navigator", 10), ("Live", 7), ("Launched", 9), ("Open", 6), ("Path", 6), ("Ref/Conf", 9), ("Title", 0)])),
+            Some(header(&[("Convoy", 16), ("Captain", 10), ("Live", 7), ("Launched", 9), ("Open", 6), ("Path", 6), ("Ref/Conf", 9), ("Title", 0)])),
             f.convoys.iter().map(|c| convoy_row(c, f)).collect(),
+        ),
+        Pane::Navigators => (
+            format!(" Navigators · {} convoys ", app.count(pane)),
+            Some(header(&[("Convoy", 16), ("Navigator", 10), ("Live", 7), ("Report", 7), ("Launched", 9), ("Path", 6), ("Held", 5), ("Prop", 5), ("Title", 0)])),
+            f.navigated().map(|c| navigator_row(c, f)).collect(),
         ),
         Pane::Proposals => (
             format!(" Proposals · {} open ", app.count(pane)),
@@ -509,12 +515,7 @@ fn convoy_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
     let members: Vec<&Ticket> = f.board.iter().filter(|t| t.convoy.as_ref() == Some(&c.key)).collect();
     let is_open = |t: &Ticket| !matches!(t.status, Some(domain::TicketStatus::Done) | Some(domain::TicketStatus::Cancelled));
     let open = members.iter().filter(|t| is_open(t)).count();
-    // The critical path, as `open/total` like Open; Cancelled ones prove nothing and aren't counted.
-    let path: Vec<&Ticket> = members
-        .iter()
-        .copied()
-        .filter(|t| f.critical.contains(&t.key) && t.status != Some(domain::TicketStatus::Cancelled))
-        .collect();
+    let path = f.path_of(&c.key);
     let cog = |row: Option<&CogRow>| match row {
         Some(r) => {
             let state = r.state.clone().unwrap_or_else(|| "·".into());
@@ -525,19 +526,12 @@ fn convoy_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
     };
     let launched = |at: &std::collections::HashMap<String, String>| (fmt_age(at.get(&c.key.0).and_then(|at| age_of(at))), 9, dim());
     let (captain, captain_live) = cog(f.captain_of(&c.key));
-    let navigator = match (c.navigation, f.navigator_of(&c.key)) {
-        (false, None) => (("—".into(), 10, dim()), ("off".into(), 7, dim())),
-        (_, row) => cog(row),
-    };
     let anchor = if c.anchored_at.is_some() { "⚓ " } else { "" };
     cells(vec![
         convoy_cell(Some(c.no).filter(|n| *n > 0), Some(&c.key.0), 16),
         captain,
         captain_live,
         launched(&f.captain_launched),
-        navigator.0,
-        navigator.1,
-        launched(&f.navigator_launched),
         (format!("{open}/{}", members.len()), 6, Style::default()),
         match c.goal {
             Some(_) => (format!("{}/{}", path.iter().filter(|t| is_open(t)).count(), path.len()), 6, Style::default()),
@@ -548,6 +542,36 @@ fn convoy_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
             None => ("—".into(), 9, dim()),
         },
         (format!("{anchor}{}", c.title.as_deref().unwrap_or("")), 0, Style::default()),
+    ])
+}
+
+/// Navigators · a navigated convoy: its navigator, when its last pass launched, and its critical
+/// path (`open/total`), how many path tickets are held, and the proposals naming it.
+fn navigator_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
+    let is_open = |t: &&&Ticket| !matches!(t.status, Some(domain::TicketStatus::Done) | Some(domain::TicketStatus::Cancelled));
+    let path = f.path_of(&c.key);
+    let (state, live, report) = match f.navigator_of(&c.key) {
+        Some(r) => {
+            let state = r.state.clone().unwrap_or_else(|| "·".into());
+            let style = state_style(&state);
+            ((state, 10, style), live_cell(r.liveness.as_deref(), f.is_up(r)), (fmt_age(r.age_secs), 7, dim()))
+        }
+        None => (("resting".into(), 10, dim()), ("off".into(), 7, dim()), ("—".into(), 7, dim())),
+    };
+    let proposals = f.proposals.iter().filter(|p| p.proposed.convoy() == Some(&c.key)).count();
+    cells(vec![
+        convoy_cell(Some(c.no).filter(|n| *n > 0), Some(&c.key.0), 16),
+        state,
+        live,
+        report,
+        (fmt_age(f.navigator_launched.get(&c.key.0).and_then(|at| age_of(at))), 9, dim()),
+        match c.goal {
+            Some(_) => (format!("{}/{}", path.iter().filter(is_open).count(), path.len()), 6, Style::default()),
+            None => ("—".into(), 6, dim()),
+        },
+        (path.iter().filter(|t| t.held).count().to_string(), 5, Style::default()),
+        (proposals.to_string(), 5, Style::default()),
+        (c.title.clone().unwrap_or_default(), 0, Style::default()),
     ])
 }
 

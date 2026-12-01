@@ -29,8 +29,8 @@ struct Cli {
 
 /// Top-level tabs, cycled by `Tab` / `S-Tab`. Fleet (the line, top-down by phase),
 /// Ships (every open MR, ours + allies), Board (the tickets), Readiness (what isn't Ready yet: the
-/// proposals, the held tickets and who moves each next, the boatswains grooming them), Health (the
-/// health check, check by check), Log (fleetd's log).
+/// navigators keeping each path Ready, the proposals, the held tickets and who moves each next, the
+/// boatswains grooming them), Health (the health check, check by check), Log (fleetd's log).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TabId {
     Fleet,
@@ -66,7 +66,7 @@ impl TabId {
             TabId::Fleet => &[Pane::Convoys, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
             TabId::Ships => &[Pane::Ships],
             TabId::Board => &[Pane::Tickets],
-            TabId::Readiness => &[Pane::Proposals, Pane::Held, Pane::Boatswains],
+            TabId::Readiness => &[Pane::Navigators, Pane::Proposals, Pane::Held, Pane::Boatswains],
             TabId::Health => &[Pane::Health],
             TabId::Log => &[Pane::Log],
         }
@@ -87,6 +87,7 @@ pub enum Pane {
     Ships,
     Tickets,
     Convoys,
+    Navigators,
     Proposals,
     Held,
     Boatswains,
@@ -95,7 +96,7 @@ pub enum Pane {
 }
 
 impl Pane {
-    const COUNT: usize = 14;
+    const COUNT: usize = 15;
     const ALL: [Pane; Pane::COUNT] = [
         Pane::Dispatched,
         Pane::HandOrders,
@@ -106,6 +107,7 @@ impl Pane {
         Pane::Ships,
         Pane::Tickets,
         Pane::Convoys,
+        Pane::Navigators,
         Pane::Proposals,
         Pane::Held,
         Pane::Boatswains,
@@ -122,6 +124,7 @@ impl Pane {
             Pane::Ships => "ships/list",
             Pane::Tickets => "board/tickets",
             Pane::Convoys => "fleet/convoys",
+            Pane::Navigators => "readiness/navigators",
             Pane::Proposals | Pane::Held => "readiness/proposals", // the row's kind tells them apart
             Pane::Health => "health/checks",
             Pane::Log => "log/fleetd",
@@ -257,6 +260,7 @@ impl App {
             Pane::Tickets => f.board.len(),
             Pane::Convoys => f.convoys.len(),
             Pane::Proposals => f.proposals.len(),
+            Pane::Navigators => f.navigated().count(),
             Pane::Held => f.held.len(),
             Pane::Boatswains => f.boatswains.len(),
             Pane::Health => ui::health_rows(f).len(),
@@ -276,6 +280,7 @@ impl App {
     ///   ships/list         iid  ticket  pilot  url  lookout_tmux
     ///   board/tickets      key  status  convoy
     ///   fleet/convoys      key  title  captain_tmux  navigator_tmux
+    ///   readiness/navigators key  title  navigator_tmux
     ///   readiness/proposals  kind(proposal|anchored)  ref(proposal id | ticket key)
     fn focused_action(&self) -> Option<(String, Vec<String>)> {
         let pane = self.pane();
@@ -331,6 +336,10 @@ impl App {
                 vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), tmux(f.captain_of(&c.key)), tmux(f.navigator_of(&c.key))]
             }),
             Pane::Proposals => f.proposals.get(i).map(|p| vec!["proposal".into(), p.id.0.to_string()]),
+            Pane::Navigators => f.navigated().nth(i).map(|c| {
+                let tmux = f.navigator_of(&c.key).map(|n| n.session.tmux_session.clone()).unwrap_or_default();
+                vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), tmux]
+            }),
             Pane::Held => f.held.get(i).map(|t| vec!["anchored".into(), t.key.0.clone()]),
             Pane::Boatswains => f.boatswains.get(i).map(|c| {
                 vec![key(c.session.ticket.as_ref()), c.session.kind.as_str().into(), c.session.tmux_session.clone(), c.state.clone().unwrap_or_default(), String::new()]

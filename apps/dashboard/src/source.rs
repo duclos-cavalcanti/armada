@@ -408,6 +408,17 @@ impl Fleet {
         self.convoy_cog(CrewKind::Navigator, convoy)
     }
 
+    pub fn navigated(&self) -> impl Iterator<Item = &Convoy> {
+        self.convoys.iter().filter(|c| c.navigation || self.navigator_of(&c.key).is_some())
+    }
+
+    pub fn path_of(&self, convoy: &domain::ConvoyKey) -> Vec<&Ticket> {
+        self.board
+            .iter()
+            .filter(|t| t.convoy.as_ref() == Some(convoy) && self.critical.contains(&t.key) && t.status != Some(domain::TicketStatus::Cancelled))
+            .collect()
+    }
+
     fn convoy_cog(&self, kind: CrewKind, convoy: &domain::ConvoyKey) -> Option<&CogRow> {
         self.crew.iter().find(|c| c.session.kind == kind && c.session.convoy.as_ref() == Some(convoy))
     }
