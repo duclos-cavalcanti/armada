@@ -441,7 +441,9 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
             seated += 1;
         }
     }
-    let due = ledger.awaiting_boatswain()?;
+    let rank = Ranker::new(ledger, levers)?;
+    let mut due = ledger.awaiting_boatswain()?;
+    due.sort_by_key(|(ticket, _, _)| rank.of(ticket));
     actions.extend(due.into_iter().take(room(boatswains, seated)).map(|(ticket, _, _)| Action::LaunchBoatswain { ticket: ticket.0 }));
 
     // De-dup identical actions (e.g. a merged ship + terminal ticket both → one Reap).
@@ -468,30 +470,47 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
 /// The seats past the worker and sailor caps that only the tender's tickets may take.
 const TENDER_SEATS: i64 = 2;
 
-fn meter(ledger: &Ledger, cogs: &[Cog], levers: &Levers, actions: Vec<Action>) -> Result<Vec<Action>> {
-    let board = TicketRepo::board(ledger)?;
-    let convoys = ConvoyRepo::active(ledger)?;
-    let critical = domain::critical_paths(&convoys, &board);
-    let listed: Vec<(&domain::Convoy, HashSet<TicketKey>)> = levers
-        .priority
-        .iter()
-        .filter_map(|no| convoys.iter().find(|c| c.no == *no))
-        .map(|c| (c, c.goal.as_ref().map(|g| domain::upstream(g, &board)).unwrap_or_default()))
-        .collect();
-    let rank = |ticket: &TicketKey| {
-        let t = board.iter().find(|t| &t.key == ticket);
-        let own = t.and_then(|t| convoys.iter().find(|c| t.convoy.as_ref() == Some(&c.key)));
-        if own.is_some_and(|o| Some(&o.key) == levers.tender.as_ref()) {
+struct Ranker {
+    board: Vec<domain::Ticket>,
+    convoys: Vec<domain::Convoy>,
+    critical: HashSet<TicketKey>,
+    listed: Vec<(ConvoyKey, i64, HashSet<TicketKey>)>,
+    tender: Option<ConvoyKey>,
+}
+
+impl Ranker {
+    fn new(ledger: &Ledger, levers: &Levers) -> Result<Self> {
+        let board = TicketRepo::board(ledger)?;
+        let convoys = ConvoyRepo::active(ledger)?;
+        let critical = domain::critical_paths(&convoys, &board);
+        let listed = levers
+            .priority
+            .iter()
+            .filter_map(|no| convoys.iter().find(|c| c.no == *no))
+            .map(|c| (c.key.clone(), c.no, c.goal.as_ref().map(|g| domain::upstream(g, &board)).unwrap_or_default()))
+            .collect();
+        Ok(Self { board, convoys, critical, listed, tender: levers.tender.clone() })
+    }
+
+    fn of(&self, ticket: &TicketKey) -> (usize, bool, i64) {
+        let t = self.board.iter().find(|t| &t.key == ticket);
+        let own = t.and_then(|t| self.convoys.iter().find(|c| t.convoy.as_ref() == Some(&c.key)));
+        if own.is_some_and(|o| Some(&o.key) == self.tender.as_ref()) {
             return (0, false, 0);
         }
-        for (i, (c, path)) in listed.iter().enumerate() {
+        for (i, (key, no, path)) in self.listed.iter().enumerate() {
             let on_path = path.contains(ticket);
-            if on_path || own.is_some_and(|o| o.key == c.key) {
-                return (i + 1, !on_path, c.no);
+            if on_path || own.is_some_and(|o| &o.key == key) {
+                return (i + 1, !on_path, *no);
             }
         }
-        (listed.len() + 1, !critical.contains(ticket), own.map_or(i64::MAX, |c| c.no))
-    };
+        (self.listed.len() + 1, !self.critical.contains(ticket), own.map_or(i64::MAX, |c| c.no))
+    }
+}
+
+fn meter(ledger: &Ledger, cogs: &[Cog], levers: &Levers, actions: Vec<Action>) -> Result<Vec<Action>> {
+    let ranker = Ranker::new(ledger, levers)?;
+    let rank = |ticket: &TicketKey| ranker.of(ticket);
     let launches = |a: &Action, kind: CrewKind| match a {
         Action::Spawn { ticket, kind: k } | Action::Heal { ticket, kind: k } if k == kind.as_str() => Some(ticket.clone()),
         Action::LaunchSailor { ticket } if kind == CrewKind::Sailor => Some(ticket.clone()),
@@ -4756,6 +4775,22 @@ mod tests {
         let k = TicketKey(key.into());
         TicketRepo::set_held(db, &k, true, Some("AC-GAP: AC2 doesn't say what 'done' is"), at).unwrap();
         db.append(at, EventKind::TicketNotReady, EntityKind::Ticket, key, &serde_json::json!({})).unwrap();
+    }
+
+    #[test]
+    fn a_critical_path_ticket_takes_the_free_boatswain_seat_ahead_of_an_older_one_off_it() {
+        let db = db();
+        let c = ConvoyKey("PROJ-100".into());
+        db.open(&c, None, false, "t1").unwrap();
+        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::Todo);
+        convoy_ticket(&db, "PROJ-2", "PROJ-100", TicketStatus::Todo);
+        ConvoyRepo::set_goal(&db, &c, &TicketKey("PROJ-2".into()), "t1").unwrap();
+        not_ready(&db, "PROJ-1", "2026-01-01T00:01:00Z");
+        not_ready(&db, "PROJ-2", "2026-01-01T00:02:00Z");
+        let one_seat = Levers { boatswains: 1, ..LIVE };
+        assert_eq!(convened(plan(&db, &[], true, &one_seat).unwrap()), ["PROJ-2"], "the goal's path first, though held later");
+        let both = Levers { boatswains: 2, ..LIVE };
+        assert_eq!(convened(plan(&db, &[], true, &both).unwrap()), ["PROJ-2", "PROJ-1"], "then the rest, oldest first");
     }
 
     #[test]
