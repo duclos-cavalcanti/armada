@@ -26,6 +26,9 @@ pub fn render(f: &mut Frame, app: &App) {
     render_body(f, chunks[1], app);
     render_footer(f, chunks[2], app);
     render_notice(f, chunks[1], app);
+    if app.health {
+        render_health(f, app);
+    }
     if app.help {
         render_help(f);
     }
@@ -43,6 +46,7 @@ const HELP: &[(&str, &str)] = &[
     ("c", "show only the critical paths' work"),
     ("u", "hide the anchored convoys and their work"),
     ("y / Y", "yank the pane / the page"),
+    ("!", "the health check"),
     ("?", "this help"),
 ];
 
@@ -59,6 +63,20 @@ const PANE_KEYS: &[(&str, &str)] = &[
     ("Reviews", "enter its lookout · m MR"),
 ];
 
+/// A popup centred over the dashboard, at most `w` wide and as tall as its lines.
+fn popup(f: &mut Frame, title: &str, lines: Vec<Line>, w: u16) {
+    let area = f.area();
+    let (w, h) = (area.width.min(w), (lines.len() as u16 + 2).min(area.height));
+    let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    f.render_widget(Clear, rect);
+    f.render_widget(Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title.to_string())), rect);
+}
+
+fn render_health(f: &mut Frame, app: &App) {
+    let title = format!("{}· ! or Esc closes ", health_title(&app.fleet));
+    popup(f, &title, health_rows(&app.fleet), 120);
+}
+
 fn render_help(f: &mut Frame) {
     let row = |k: &str, what: &str| Line::from(vec![Span::styled(format!(" {k:<14}"), Style::default().fg(Color::Cyan)), Span::raw(what.to_string())]);
     let lines: Vec<Line> = HELP
@@ -67,11 +85,7 @@ fn render_help(f: &mut Frame) {
         .chain([Line::from(""), Line::from(Span::styled(" per pane  (a: an admiral on it — to rule on its escalation, else to investigate)", Style::default().add_modifier(Modifier::BOLD)))])
         .chain(PANE_KEYS.iter().map(|(pane, keys)| row(pane, keys)))
         .collect();
-    let area = f.area();
-    let (w, h) = (area.width.min(104), (lines.len() as u16 + 2).min(area.height));
-    let popup = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
-    f.render_widget(Clear, popup);
-    f.render_widget(Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" keys · ? or Esc closes ")), popup);
+    popup(f, " keys · ? or Esc closes ", lines, 104);
 }
 
 /// The dashboard's last reply (`App::notify`), boxed at the body's bottom right for a few seconds:
@@ -92,12 +106,7 @@ fn render_notice(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_tab_strip(f: &mut Frame, area: Rect, app: &App) {
-    // The Health tab wears the health check's color, selected or not (its highlight is that color too).
-    let health = health_color(&app.fleet.health);
-    let titles: Vec<Line> = TabId::all()
-        .iter()
-        .map(|t| if *t == TabId::Health { Line::from(Span::styled(t.label(), health)) } else { Line::from(t.label()) })
-        .collect();
+    let titles: Vec<Line> = TabId::all().iter().map(|t| Line::from(t.label())).collect();
     let selected = TabId::all().iter().position(|t| *t == app.tab).unwrap_or(0);
     // fleetd's mode, as its last reconcile pass ran it: red while it only plans, green while live.
     let mode = match app.fleet.tick.as_ref().and_then(|t| t.payload["dry_run"].as_bool()) {
@@ -105,10 +114,20 @@ fn render_tab_strip(f: &mut Frame, area: Rect, app: &App) {
         Some(false) => Span::styled("dry_run=false", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
         None => Span::styled("dry_run=?", Style::default().fg(Color::DarkGray)),
     };
+    // fleetd's last health check: green passing, yellow passing with a warning, red failing (`!` says why).
+    let health = Span::styled(
+        match health(&app.fleet.health) {
+            None => "health=?",
+            Some(Ok(())) => "health=true",
+            Some(Err(_)) => "health=false",
+        },
+        health_color(&app.fleet.health).add_modifier(Modifier::BOLD),
+    );
+    let title = Line::from(vec![Span::raw(" fleet: "), mode, Span::raw(" · "), health, Span::raw(" ")]);
     let tabs = Tabs::new(titles)
-        .block(Block::default().borders(Borders::ALL).title(Line::from(vec![Span::raw(" fleet: "), mode, Span::raw(" ")])))
+        .block(Block::default().borders(Borders::ALL).title(title))
         .select(selected)
-        .highlight_style(if app.tab == TabId::Health { health } else { Style::default().fg(Color::Cyan) }.add_modifier(Modifier::BOLD));
+        .highlight_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
     f.render_widget(tabs, area);
 }
 
@@ -261,7 +280,6 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
             Some(header(&[("Ticket", 12), ("Convoy", 16), ("Path", 5), ("State", 10), ("Live", 7), ("Report", 7), ("Up", 7), ("Why held", 0)])),
             f.boatswains.iter().map(|c| boatswain_row(c, f)).collect(),
         ),
-        Pane::Health => (health_title(f), None, health_rows(f)),
         Pane::Log => (
             format!(
                 " fleetd · {} · {} · newest first ",
@@ -635,8 +653,9 @@ fn health_title(f: &crate::source::Fleet) -> String {
     format!(" Health · {state} · checked {} ago ", fmt_age(ran))
 }
 
-/// The Health tab: each group's checks (✓ ok, ! warn, ✗ fail, – unset), what each checks (faded),
-/// why one isn't ok and its fix; then every recorded change, newest first.
+/// The health popup: each group in a line when all its checks are ok, else its checks that aren't
+/// (! warn, ✗ fail, – unset), what each checks (faded), why and its fix; then the last few changes,
+/// newest first.
 pub(crate) fn health_rows(f: &crate::source::Fleet) -> Vec<Line<'static>> {
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let mut rows = Vec::new();
@@ -644,33 +663,30 @@ pub(crate) fn health_rows(f: &crate::source::Fleet) -> Vec<Line<'static>> {
     if checks.is_empty() {
         rows.push(Line::styled("No named checks recorded yet: fleetd records them on its next check.", dim()));
     }
-    let mut group = String::new();
+    let mut groups: Vec<(String, Vec<&HealthCheck>)> = Vec::new();
     for c in &checks {
-        if c.group != group {
-            if !group.is_empty() {
-                rows.push(Line::from(""));
-            }
-            rows.push(Line::styled(c.group.clone(), bold));
-            group = c.group.clone();
+        match groups.last_mut() {
+            Some((g, members)) if *g == c.group => members.push(c),
+            _ => groups.push((c.group.clone(), vec![c])),
         }
-        let (mark, style) = match c.status {
-            HealthStatus::Ok => ("✓", green()),
-            HealthStatus::Warn => ("!", yellow()),
-            HealthStatus::Fail => ("✗", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
-            HealthStatus::Unset => ("–", dim()),
-        };
-        rows.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(format!("{mark} {:<16}", c.name), style),
-            Span::styled(c.about.clone(), dim()),
-        ]));
-        if let Some(detail) = &c.detail {
-            let style = match c.status {
-                HealthStatus::Fail => Style::default().fg(Color::Red),
-                HealthStatus::Warn => yellow(),
-                _ => dim(),
+    }
+    for (group, members) in groups {
+        let ok = members.iter().filter(|c| c.status == HealthStatus::Ok).count();
+        let mut line = vec![Span::styled(format!("{group:<18}"), bold)];
+        if ok > 0 {
+            line.push(Span::styled(format!("✓ {ok}"), green()));
+        }
+        rows.push(Line::from(line));
+        for c in members.into_iter().filter(|c| c.status != HealthStatus::Ok) {
+            let (mark, style) = match c.status {
+                HealthStatus::Warn => ("!", yellow()),
+                HealthStatus::Fail => ("✗", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+                _ => ("–", dim()),
             };
-            rows.push(Line::from(vec![Span::raw("      "), Span::styled(format!("↳ {detail}"), style)]));
+            rows.push(Line::from(vec![Span::raw("  "), Span::styled(format!("{mark} {:<16}", c.name), style), Span::styled(c.about.clone(), dim())]));
+            if let Some(detail) = &c.detail {
+                rows.push(Line::from(vec![Span::raw("      "), Span::styled(format!("↳ {detail}"), style.remove_modifier(Modifier::BOLD))]));
+            }
         }
     }
     rows.push(Line::from(""));
@@ -683,7 +699,7 @@ pub(crate) fn health_rows(f: &crate::source::Fleet) -> Vec<Line<'static>> {
             changes.push((e, state));
         }
     }
-    for (e, (mark, text, style)) in changes.into_iter().rev() {
+    for (e, (mark, text, style)) in changes.into_iter().rev().take(HEALTH_CHANGES) {
         rows.push(Line::from(vec![
             Span::styled(format!("  {:<8}", fmt_age(age_of(&e.created_at))), dim()),
             Span::styled(format!("{mark} {text}"), style),
@@ -691,6 +707,9 @@ pub(crate) fn health_rows(f: &crate::source::Fleet) -> Vec<Line<'static>> {
     }
     rows
 }
+
+/// How many of the health check's changes the popup shows.
+const HEALTH_CHANGES: usize = 5;
 
 /// A recorded health check, in a word: passing, warning on some checks, or failing on some.
 fn health_state(e: &Event) -> (&'static str, String, Style) {

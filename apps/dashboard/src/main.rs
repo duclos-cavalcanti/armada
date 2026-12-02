@@ -29,24 +29,22 @@ struct Cli {
 
 /// Top-level tabs, cycled by `Tab` / `S-Tab`. Fleet (the line, top-down by phase), Tickets
 /// (what isn't Ready yet: the proposals, the held tickets and who moves each next, the boatswains
-/// grooming them), Health (the health check, check by check), Log (fleetd's log).
+/// grooming them), Log (fleetd's log). The health check is a popup over any tab (`!`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TabId {
     Fleet,
     Tickets,
-    Health,
     Log,
 }
 
 impl TabId {
-    pub fn all() -> [TabId; 4] {
-        [TabId::Fleet, TabId::Tickets, TabId::Health, TabId::Log]
+    pub fn all() -> [TabId; 3] {
+        [TabId::Fleet, TabId::Tickets, TabId::Log]
     }
     pub fn label(self) -> &'static str {
         match self {
             TabId::Fleet => "Fleet",
             TabId::Tickets => "Tickets",
-            TabId::Health => "Health",
             TabId::Log => "Log",
         }
     }
@@ -60,7 +58,6 @@ impl TabId {
         match self {
             TabId::Fleet => &[Pane::Convoys, Pane::Navigators, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
             TabId::Tickets => &[Pane::Proposals, Pane::Held, Pane::Boatswains],
-            TabId::Health => &[Pane::Health],
             TabId::Log => &[Pane::Log],
         }
     }
@@ -82,12 +79,11 @@ pub enum Pane {
     Proposals,
     Held,
     Boatswains,
-    Health,
     Log,
 }
 
 impl Pane {
-    const COUNT: usize = 13;
+    const COUNT: usize = 12;
     const ALL: [Pane; Pane::COUNT] = [
         Pane::Dispatched,
         Pane::HandOrders,
@@ -100,7 +96,6 @@ impl Pane {
         Pane::Proposals,
         Pane::Held,
         Pane::Boatswains,
-        Pane::Health,
         Pane::Log,
     ];
     /// The coordinate the action handler keys on: `tab/pane`.
@@ -113,7 +108,6 @@ impl Pane {
             Pane::Convoys => "fleet/convoys",
             Pane::Navigators => "fleet/navigators",
             Pane::Proposals | Pane::Held => "tickets/proposals", // the row's kind tells them apart
-            Pane::Health => "health/checks",
             Pane::Log => "log/fleetd",
         }
     }
@@ -151,7 +145,7 @@ pub enum YankScope {
 pub struct App {
     pub tab: TabId,
     /// The focused pane on each tab (indexed by `TabId`).
-    focus: [Pane; 4],
+    focus: [Pane; 3],
     /// The row cursor of each pane (indexed by `Pane`).
     cursors: [usize; Pane::COUNT],
     /// The slots showing their alternate pane (indexed by the slot's `Pane`).
@@ -165,6 +159,8 @@ pub struct App {
     replies: (std::sync::mpsc::Sender<action::Reply>, std::sync::mpsc::Receiver<action::Reply>),
     /// The key help popup; `?` toggles it.
     pub help: bool,
+    /// The health popup; `!` toggles it.
+    pub health: bool,
     /// Set by `y`/`Y`; the run loop captures it on the next draw.
     pub yank_requested: Option<YankScope>,
     /// Zoom: the focused pane fills the body; `space` toggles it.
@@ -189,6 +185,7 @@ impl App {
             health_said: None,
             replies: std::sync::mpsc::channel(),
             help: false,
+            health: false,
             yank_requested: None,
             zoomed: false,
             critical_only: false,
@@ -248,7 +245,6 @@ impl App {
             Pane::Navigators => f.navigated().count(),
             Pane::Held => f.held.len(),
             Pane::Boatswains => f.boatswains.len(),
-            Pane::Health => ui::health_rows(f).len(),
             Pane::Log => f.log.len(),
         }
     }
@@ -316,7 +312,7 @@ impl App {
             Pane::Boatswains => f.boatswains.get(i).map(|c| {
                 vec![key(c.session.ticket.as_ref()), c.session.kind.as_str().into(), c.session.tmux_session.clone(), c.state.clone().unwrap_or_default(), String::new()]
             }),
-            Pane::Health | Pane::Log => None, // no row actions; `y` yanks
+            Pane::Log => None, // no row actions; `y` yanks
         }?;
         Some((pane.coordinate().to_string(), fields))
     }
@@ -328,7 +324,7 @@ impl App {
         self.notice = Some((said.map(one_line).map_err(one_line), Instant::now()));
     }
 
-    /// Say a newly failed health check: it holds the lookouts until it passes (the Health tab stays red).
+    /// Say a newly failed health check: it holds the lookouts until it passes (`health=false` stays red).
     fn notify_health(&mut self) {
         let Some(check) = &self.fleet.health else { return };
         let Some(Err(why)) = ui::health(&self.fleet.health) else { return };
@@ -375,15 +371,23 @@ impl App {
                 _ => {}
             }
         }
-        // The help popup takes the next key: `?` or Esc closes it, anything else is ignored.
+        // A popup takes the next key: its own key or Esc closes it, anything else is ignored.
         if self.help {
             self.help = !matches!(key.code, KeyCode::Char('?') | KeyCode::Esc);
+            return;
+        }
+        if self.health {
+            self.health = !matches!(key.code, KeyCode::Char('!') | KeyCode::Esc);
             return;
         }
         // Reserved navigation keys — handled here, never routed to the action handler.
         match key.code {
             KeyCode::Char('?') => {
                 self.help = true;
+                return;
+            }
+            KeyCode::Char('!') => {
+                self.health = true;
                 return;
             }
             KeyCode::Char('q') | KeyCode::Esc => {
@@ -521,15 +525,35 @@ fn region_text(buf: &ratatui::buffer::Buffer, area: ratatui::layout::Rect) -> (u
     ui::plain(lines)
 }
 
-/// Pipe text to the macOS clipboard.
-fn pbcopy(text: &str) -> std::io::Result<()> {
+/// Put text on the clipboard: `pbcopy` where it exists (macOS), else an OSC 52 escape, which the
+/// terminal takes to its own clipboard, over ssh and through tmux (`set-clipboard on`) alike.
+fn copy(text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
-    let mut child = std::process::Command::new("pbcopy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()?;
-    child.stdin.take().expect("piped stdin").write_all(text.as_bytes())?;
-    child.wait()?;
-    Ok(())
+    match std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+        Ok(mut child) => {
+            child.stdin.take().expect("piped stdin").write_all(text.as_bytes())?;
+            child.wait()?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut out = std::io::stdout();
+            write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+            out.flush()
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, project: wire::Project) -> Result<()> {
@@ -548,7 +572,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, project: wire
             }
         })?;
         if let Some((n, text)) = yanked {
-            app.notify(pbcopy(&text).map(|()| format!("⎘ yanked {n} lines")).map_err(|e| format!("yank failed: {e}")));
+            app.notify(copy(&text).map(|()| format!("⎘ yanked {n} lines")).map_err(|e| format!("yank failed: {e}")));
         }
 
         if event::poll(Duration::from_millis(250))? {
@@ -565,5 +589,19 @@ fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, project: wire
         if app.quit {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64;
+
+    #[test]
+    fn base64_pads_as_the_standard_does() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64("⎘ PROJ-1\n".as_bytes()), "4o6YIFBST0otMQo=");
     }
 }

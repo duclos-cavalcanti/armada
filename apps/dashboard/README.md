@@ -52,17 +52,18 @@ Cycle with `Tab` / `S-Tab`:
   boatswains grooming them (`enter` switches to one).
 - **Board** — the sprint tickets, with the Convoys and Proposals panes again (the same panes as
   on Fleet).
-- **Health** — fleetd's health check, check by check, grouped (Kit, Git, Project Skills, Project
-  Worktrees, Sync, Crew — a cog left aground past its refloats): `✓` ok, `!` a warning (lights the dashboard only), `✗` a failure
-  (holds the lookouts), `–` nothing to check; what each checks, faded, and why one isn't ok with
-  its fix. Below, every change of state, newest first. The title says when it last ran.
 - **Log** — fleetd's log (`.fleet/fleetd.log`), newest first, warnings yellow and errors red;
   the title says whether fleetd is up. The footer flags a down fleetd from every tab.
 
-The **Health** tab's name is the health light: green while fleetd's last health check passed,
-yellow with a warning, red on a failure, when the notice says why (once) and no lookout launches
-until the check passes. The tab strip's title is fleetd's mode as its last reconcile pass ran:
-`dry_run=true` in red (it only plans), `dry_run=false` in green.
+The tab strip's title is fleetd's state: its mode as its last reconcile pass ran (`dry_run=true`
+in red: it only plans; `dry_run=false` in green), then its health light: `health=true` green while
+fleetd's last health check passed, yellow with a warning, `health=false` red on a failure, when the
+notice says why (once) and no lookout launches until the check passes.
+
+`!` opens the health check over any tab: each group (Kit, Git, Project Skills, Project Worktrees,
+Sync, Telemetry, Crew) in a line when all its checks are ok (`✓ 5`), else each check that isn't:
+`!` a warning (lights the dashboard only), `✗` a failure (holds the lookouts), `–` nothing to
+check, with why and its fix. Below, its last 5 changes, newest first. `!` or `Esc` closes it.
 
 ## Keys
 
@@ -72,13 +73,14 @@ until the check passes. The tab strip's title is fleetd's mode as its last recon
 | `r` | refresh now |
 | `Tab` / `S-Tab` | next / previous tab |
 | `↑` / `↓`, `C-p` / `C-n` | previous / next pane |
-| `1`–`5` | focus the Nth pane |
+| `1`–`6` | focus the Nth pane |
 | `j` / `k` | move the cursor within the focused pane |
 | `h` / `l` | swap a pane for its alternate: proposals ↔ anchored, and workers ↔ hands in Dispatch and in Implementation. The title peeks at the hidden one: `/ Hands (3)` |
 | `space` | zoom the focused pane (toggle) |
+| `!` | the health check, over any tab (toggle) |
 | `c` | show only the open convoys' critical paths (toggle): Dispatch, Workers/Hands, Merge, Reviews, Anchored and Ships keep their tickets on one; the footer says `[CRITICAL PATH]` |
 | `u` | hide the anchored convoys (toggle): Convoys drops them, Proposals the ones that would join them, and Dispatch, Workers/Hands, Merge, Reviews, Anchored and Ships drop their tickets; the footer says `[UNDER WAY]` |
-| `y` / `Y` | yank the focused pane (every row, in view or not) / the page as drawn |
+| `y` / `Y` | yank the focused pane (every row, in view or not) / the page as drawn: `pbcopy` on macOS, else OSC 52 to your terminal's clipboard (over ssh too; tmux needs `set-clipboard on`) |
 | `enter` | switch to the row's tmux session (its cog) |
 | `m` | open the row's MR |
 | `t` | open the row's ticket |
