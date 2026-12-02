@@ -1779,7 +1779,11 @@ fn launch_lookout<H: SessionHost, F: Forge + ?Sized>(
     }
 
     let snap = fresh_snapshot(ledger, forge, &ship)?;
-    let berth = crate::git::GitWorktrees::new(project).cut_review(iid, &forge.fetch_ref(iid), &ship.target, &snap.head_sha)?;
+    let berths = crate::git::GitWorktrees::new(project);
+    let berth = berths.cut_review(iid, &forge.fetch_ref(iid), &ship.target, &snap.head_sha)?;
+    if let Err(e) = crate::claude::trust(&berths.reviews(), Path::new(&berth)) {
+        tracing::warn!("lookout !{iid}: {berth} not trusted ({e:#}): it waits at the trust prompt");
+    }
     // The head the last finished review covered: this one is a re-review of what changed since.
     let since = ship.reviewed.filter(|h| *h != snap.head_sha && h.chars().all(|c| c.is_ascii_hexdigit()));
     ShipRepo::set_reviewed(ledger, &ship.id, Some(&snap.head_sha))?;

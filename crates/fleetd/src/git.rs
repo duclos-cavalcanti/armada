@@ -74,6 +74,9 @@ impl GitWorktrees {
         Ok(())
     }
 
+    /// Where a review clone's pushes go: nowhere, so a lookout can't push a branch of anyone's.
+    pub const NO_PUSH: &'static str = "a-lookout-never-pushes";
+
     /// The folder the lookouts' review clones live in: `review/`, beside the checkout.
     pub fn reviews(&self) -> PathBuf {
         Path::new(&self.project).parent().unwrap_or(Path::new(".")).join("review")
@@ -81,8 +84,8 @@ impl GitWorktrees {
 
     /// Berth a lookout: fetch the MR's head and its target into the checkout, then cut `review/<iid>`:
     /// a repository of its own that borrows the checkout's objects, detached at the head, its base
-    /// (`origin/<target>`) current and its origin the forge, with the checkout's shared caches linked
-    /// in. Nothing the lookout does to its git reaches the checkout's. A stale one (a lookout that
+    /// (`origin/<target>`) current and its origin the forge to fetch from, never to push to, with the
+    /// checkout's shared caches linked in. Nothing the lookout does to its git reaches the checkout's. A stale one (a lookout that
     /// died) is struck first — a new head brings a new lookout, never a reused tree.
     pub fn cut_review(&self, iid: i64, fetch_ref: &str, target: &str, head_sha: &str) -> Result<String> {
         let path = self.reviews().join(iid.to_string());
@@ -97,6 +100,7 @@ impl GitWorktrees {
         git_in(&self.reviews(), &["init", "--quiet", &p])?;
         std::fs::write(path.join(".git/objects/info/alternates"), format!("{}\n", objects.display()))?;
         git_in(&path, &["remote", "add", "origin", &url])?;
+        git_in(&path, &["remote", "set-url", "--push", "origin", Self::NO_PUSH])?;
         git_in(&path, &["update-ref", &base, &base_sha])?;
         git_in(&path, &["checkout", "--quiet", "--detach", head_sha])?;
         link_shared_caches(Path::new(&self.project), &path);
@@ -229,6 +233,27 @@ mod tests {
         assert!(heads.contains(&format!("refs/heads/recalled/7/feature/PROJ-1-x {sha}")), "{heads}");
         assert!(!heads.contains("refs/heads/feature/"), "{heads}");
         assert!(wt.lay_up("feature/PROJ-1-x", 7, None).is_err(), "nothing left to lay up");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_review_clone_fetches_from_the_forge_and_can_push_nowhere() {
+        let (dir, project, sha) = fixture::checkout("no-push", &[1]);
+        let berth = GitWorktrees::new(&project).cut_review(1, "pull/1/head", "master", &sha).unwrap();
+        let url = |push: bool| {
+            let mut args = vec!["remote", "get-url"];
+            if push {
+                args.push("--push");
+            }
+            args.push("origin");
+            String::from_utf8(Command::new("git").arg("-C").arg(&berth).args(&args).output().unwrap().stdout).unwrap()
+        };
+        assert!(url(false).trim().ends_with("origin.git"), "fetches from the forge: {}", url(false));
+        assert_eq!(url(true).trim(), GitWorktrees::NO_PUSH);
+        let push = Command::new("git").arg("-C").arg(&berth).args(["push", "-q", "origin", "HEAD:refs/heads/x"]).output().unwrap();
+        assert!(!push.status.success(), "a push goes nowhere");
+        let heads = Command::new("git").arg("-C").arg(dir.join("origin.git")).args(["for-each-ref", "refs/heads/x"]).output().unwrap();
+        assert!(heads.stdout.is_empty(), "the forge's branches untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -51,8 +51,8 @@ You run in a **review clone**: a detached copy of the MR's head at `review/<iid>
 own, which fleetd cut for you (its target fetched, so `origin/<target>` is current) and strikes when
 you stand down. It's yours alone, to read: the commit under review, as it is. You **don't build or
 run tests**: CI runs them on this head, so when a finding depends on whether they pass, cite the
-pipeline (`fleetc ci`). Never push, and never touch git outside your clone (the checkout, a
-worker's worktree); escalate if you truly need more.
+pipeline (`fleetc ci`). Never push (your clone's push URL goes nowhere), and never touch git
+outside your clone (the checkout, a worker's worktree); escalate if you truly need more.
 
 - **Ours** (`.ours` is true): a worker put it up for review and is stopped until you finish. Your
   threads are its work: it answers each, and can't conclude while one is open.

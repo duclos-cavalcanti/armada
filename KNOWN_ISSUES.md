@@ -99,3 +99,21 @@ Accepted edge cases: understood, not fixed, each with its workaround.
   `fleetc send` the worker on. A project with no CI can't run workers until it has a pipeline.
   *Fix if it bites:* a deadline on trials. Past it, reconcile wakes the worker to check the pipeline
   or escalate.
+
+- **A lookout's review clone is trusted through Claude Code's undocumented state file.**
+  *Scenario:* a lookout reviews in `review/<iid>`, a clone of its own (not a worktree), so nothing
+  it does to its git reaches the checkout's. Claude Code keys workspace trust on a repository's main
+  checkout: a worktree inherits the checkout's, a nested repository never inherits its parents'.
+  So each clone prompts "Yes, I trust this folder", and the lookout reviews nothing until someone
+  answers. There's no flag or setting to trust a folder; Claude Code names the way only in a
+  warning: `projects["<path>"].hasTrustDialogAccepted` in `~/.claude.json`. fleetd writes that at
+  berth (`claude::trust`, a temp file renamed over), and forgets the struck berths' entries. A
+  Claude Code session that read the file earlier can save over the write; a release can rename the
+  key. Either leaves the lookout at the prompt. Trusting the clone applies the MR's own
+  `.claude/settings.json` (an ally's branch's too), as the worktree berths did; the clone can't
+  push (`origin`'s push URL goes nowhere).
+  *Workaround:* the health check's `lookout-trust` warns on a live lookout whose clone isn't
+  trusted, by name: answer the prompt in its pane, or `fleetc sink` it for a fresh berth.
+  *Fix:* when Claude Code ships a supported way to trust a folder non-interactively
+  (anthropics/claude-code#79707), use it in `claude::trust`; or berth lookouts as worktrees again,
+  with a guard on the checkout's refs.

@@ -79,6 +79,22 @@ fn refloat(ledger: &Ledger, host: &dyn SessionHost, s: &Session, error: &str) ->
     Ok(())
 }
 
+/// The health check's word on a lookout's berth: each live lookout whose clone Claude Code doesn't
+/// hold trusted waits at its trust prompt, and reviews nothing (KNOWN_ISSUES).
+pub fn untrusted(ledger: &Ledger) -> Result<HealthCheck> {
+    let waiting: Vec<String> = ledger
+        .live()?
+        .into_iter()
+        .filter(|s| s.kind == domain::CrewKind::Lookout && !crate::claude::trusted(std::path::Path::new(&s.worktree_path)))
+        .map(|s| s.tmux_session)
+        .collect();
+    let (status, detail) = match waiting.is_empty() {
+        true => (HealthStatus::Ok, None),
+        false => (HealthStatus::Warn, Some(format!("at Claude Code's trust prompt: {} — answer it in the pane, or `fleetc sink` it", waiting.join(", ")))),
+    };
+    Ok(HealthCheck { group: "Crew".into(), name: "lookout-trust".into(), about: "every lookout's review clone is trusted, so it starts reviewing".into(), status, detail })
+}
+
 /// The health check's word on the crew: each live cog its `cap` tries left aground, and the error.
 pub fn health(ledger: &Ledger, cap: u64) -> Result<HealthCheck> {
     let mut stranded = Vec::new();

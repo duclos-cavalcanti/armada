@@ -1759,6 +1759,7 @@ fn tick_health(
     checks.extend(reach.checks());
     checks.extend(backlog.map(|b| crate::grafana::health(&b.lock().unwrap(), time::OffsetDateTime::now_utc())));
     checks.push(crate::refloat::health(ledger, settings::refloats(cfg, ledger))?);
+    checks.push(crate::refloat::untrusted(ledger)?);
     if last.as_ref() == Some(&checks) {
         return Ok(());
     }
