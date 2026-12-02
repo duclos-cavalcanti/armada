@@ -40,8 +40,12 @@ fn api_error(tail: &str) -> Option<String> {
     Some(text.lines().next().unwrap_or_default().trim().to_string())
 }
 
-/// Claude Code's own state file, where it keeps which folders are trusted.
+/// Claude Code's own state file, where it keeps which folders are trusted. None under test: a test
+/// never writes the operator's.
 fn state_file() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude.json"))
 }
 
