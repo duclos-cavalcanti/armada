@@ -42,6 +42,10 @@ pub trait TicketRepo {
     /// Upsert the tracker-sourced fields (title/assignee/status/convoy + synced_at),
     /// PRESERVING our own `held` + `created_at`. Inserts with defaults if new.
     fn sync(&self, t: &TrackerTicket, now: &str) -> Result<()>;
+    fn not_ready(&self, key: &TicketKey) -> Result<Option<(String, u64)>>;
+    fn held_reason(&self, key: &TicketKey) -> Result<Option<String>>;
+    fn not_ready_reason(&self, key: &TicketKey) -> Result<Option<String>>;
+    fn awaiting_boatswain(&self) -> Result<Vec<(TicketKey, String, u64)>>;
 }
 
 pub trait SessionRepo {
@@ -57,6 +61,11 @@ pub trait SessionRepo {
     fn anchor(&self, id: &SessionId, at: &str) -> Result<()>;
     /// Weigh anchor (get under way) — clears `anchored_at`. No-op if not anchored.
     fn weigh(&self, id: &SessionId, at: &str) -> Result<()>;
+    fn lookouts_launched(&self, ship: &ShipId) -> Result<u64>;
+    fn last_captain_launch(&self, convoy: &ConvoyKey) -> Result<Option<String>>;
+    fn last_captain_finish(&self, convoy: &ConvoyKey) -> Result<Option<String>>;
+    fn last_navigator_launch(&self, convoy: &ConvoyKey) -> Result<Option<String>>;
+    fn last_navigator_finish(&self, convoy: &ConvoyKey) -> Result<Option<String>>;
 }
 
 pub trait ShipRepo {
@@ -136,6 +145,8 @@ pub trait ConvoyRepo {
     fn remove_member(&self, convoy: &ConvoyKey, ticket: &TicketKey) -> Result<()>;
     /// Every ticket added to a convoy — sync keeps the off-board ones fresh.
     fn added_members(&self) -> Result<Vec<TicketKey>>;
+    fn convoy_by_no(&self, no: i64) -> Result<Option<ConvoyKey>>;
+    fn convoy_changed_since(&self, convoy: &ConvoyKey, since: &str) -> Result<bool>;
 }
 
 /// The lookouts' control row — the hold over the whole review loop (the anchor) lives in its own
@@ -166,6 +177,7 @@ pub trait InspectionRepo {
     fn inspect(&self, i: &Inspection) -> Result<()>;
     /// The session's latest inspection; `None` = never inspected.
     fn inspection(&self, session: &SessionId) -> Result<Option<Inspection>>;
+    fn verdicts(&self) -> Result<Vec<(ConvoyKey, i64, i64)>>;
 }
 
 pub trait CaseRepo {
@@ -232,6 +244,12 @@ pub trait EventLog {
     ) -> Result<Seq>;
     /// Entries after `seq` (the follow cursor).
     fn since(&self, seq: Seq) -> Result<Vec<Event>>;
+    fn latest_tick(&self) -> Result<Option<Event>>;
+    fn events_of(&self, kind: EventKind) -> Result<Vec<Event>>;
+    fn latest_health(&self) -> Result<Option<Event>>;
+    fn last_sync(&self) -> Result<Option<String>>;
+    fn refloats(&self, session: &SessionId) -> Result<Vec<Event>>;
+    fn plan_history(&self, convoy: &ConvoyKey) -> Result<Vec<Event>>;
 }
 
 // ── external ports (implemented by drivers — a later increment) ──────────────────

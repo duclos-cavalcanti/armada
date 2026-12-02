@@ -367,6 +367,7 @@ fn render_convoy_list(convoys: &[ConvoyRow]) -> String {
 /// `fleetc convoy plan <KEY> [--history]` — the convoy's plan; `--history`: how it diverged, as
 /// first set, then each change as a unified diff against the one before. Reads the ledger read-only.
 fn convoy_plan(key: &str, history: bool) -> Result<()> {
+    use domain::ports::EventLog;
     let ledger = ledger::Ledger::open_readonly(&project_dir().ledger())?;
     let convoy = domain::ConvoyKey(key.to_string());
     if !history {
@@ -1000,6 +1001,7 @@ fn ticket_key(t: &str, verb: &str) -> Result<String> {
 /// Validate a convoy key at the edge — same shape as a ticket key.
 /// A convoy argument: its epic's key, its number (`2` or `#2`, looked up in the ledger), or `tender`.
 fn convoy_key(c: &str, verb: &str) -> Result<String> {
+    use domain::ports::ConvoyRepo;
     if c == "tender" {
         return tender().map_err(|e| anyhow!("{verb}: {e}"));
     }
@@ -1118,6 +1120,7 @@ fn submit<T: serde::Serialize>(path: &str, body: &T) -> Result<()> {
 /// or *did* (live: `applied[]`/`failed[]`) last tick. The parity lens — read-only, so it works
 /// while fleetd writes. Reads the project's `.fleet/ledger.db`.
 fn plan(args: &[String]) -> Result<()> {
+    use domain::ports::EventLog;
     if let Some(flag) = args.first() {
         bail!("unknown flag: {flag}");
     }

@@ -14,7 +14,7 @@
 //! AGE — `now − reported_at` — which catches a stalled cog without re-probing tmux.
 
 use domain::ports::{
-    CaseRepo, ConvoyRepo, OrderRepo, ProposalRepo, ReportRepo, SessionRepo, ShipRepo, TicketRepo,
+    CaseRepo, ConvoyRepo, EventLog, InspectionRepo, OrderRepo, ProposalRepo, ReportRepo, SessionRepo, ShipRepo, TicketRepo,
 };
 use domain::{
     Convoy, ConvoyKey, CrewKind, Event, Order, Proposal, Report, Session, Ship, ShipSnapshot, Ticket, TicketKey,
