@@ -79,7 +79,7 @@ impl GitWorktrees {
 
     /// The folder the lookouts' review clones live in: `review/`, beside the checkout.
     pub fn reviews(&self) -> PathBuf {
-        Path::new(&self.project).parent().unwrap_or(Path::new(".")).join("review")
+        project::review_dir(Path::new(&self.project))
     }
 
     /// Berth a lookout: fetch the MR's head and its target into the checkout, then cut `review/<iid>`:

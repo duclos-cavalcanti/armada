@@ -90,7 +90,7 @@ fn strip_ansi(s: &str) -> String {
 
 /// The project's runtime state: `.fleet/` exists (created on first run) and is writable, the socket
 /// path fits a Unix socket (macOS caps it at 104 bytes), and an existing ledger opens.
-pub fn runtime(project: &wire::Project) -> Result<String> {
+pub fn runtime(project: &project::Project) -> Result<String> {
     let dir = project.runtime();
     std::fs::create_dir_all(&dir).map_err(|e| anyhow!("can't create {}: {e}", dir.display()))?;
     let probe = dir.join(".write-probe");

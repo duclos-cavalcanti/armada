@@ -15,9 +15,9 @@ fn main() {
 
 /// The fleet project this invocation talks to — the one enclosing the cwd, or `-C <dir>`'s.
 /// Resolved once in `run` (before any verb), so every socket + ledger read agrees.
-static PROJECT: std::sync::OnceLock<wire::Project> = std::sync::OnceLock::new();
+static PROJECT: std::sync::OnceLock<project::Project> = std::sync::OnceLock::new();
 
-fn project_dir() -> &'static wire::Project {
+fn project_dir() -> &'static project::Project {
     PROJECT.get().expect("the project is resolved before any verb runs")
 }
 
@@ -100,7 +100,7 @@ fn verb_usage(verb: &str) -> Option<String> {
 }
 
 fn run() -> Result<()> {
-    let (dir, args) = wire::split_dir_flag(std::env::args().skip(1).collect())?;
+    let (dir, args) = project::parse_args(std::env::args().skip(1).collect())?;
     // `--help` / `-h` anywhere after a verb: its usage (no project needed).
     if let Some(usage) = args.split_first().and_then(|(verb, rest)| {
         rest.iter().any(|a| a == "--help" || a == "-h").then(|| verb_usage(verb).unwrap_or_else(|| USAGE.into()))
@@ -109,7 +109,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if !args.is_empty() {
-        PROJECT.set(wire::Project::find(dir.as_deref())?).expect("set once");
+        PROJECT.set(project::Project::find(dir.as_deref())?).expect("set once");
     }
     match args.first().map(String::as_str) {
         Some("status") => status(&args[1..]),
@@ -1014,11 +1014,8 @@ fn convoy_key(c: &str, verb: &str) -> Result<String> {
 
 /// The project's tender, the standing convoy fleet.toml names (`tender = "<epic key>"`).
 fn tender() -> Result<String> {
-    let path = project_dir().config();
-    let text = std::fs::read_to_string(&path).map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
-    let toml: toml::Value = toml::from_str(&text).map_err(|e| anyhow!("parsing {}: {e}", path.display()))?;
-    let key = toml.get("tender").and_then(|t| t.as_str()).ok_or_else(|| anyhow!("no tender in {}", path.display()))?;
-    domain::ConvoyKey::parse(key).map(|k| k.0).map_err(|e| anyhow!("tender: {e}"))
+    let key = project_dir().tender()?;
+    domain::ConvoyKey::parse(&key).map(|k| k.0).map_err(|e| anyhow!("tender: {e}"))
 }
 
 /// A convoy's number, as typed: `2` or `#2`. A ticket key never parses as one.
@@ -1379,7 +1376,7 @@ fn import(args: &[String]) -> Result<()> {
     import_into(project_dir(), std::path::Path::new(file))
 }
 
-fn import_into(project: &wire::Project, file: &std::path::Path) -> Result<()> {
+fn import_into(project: &project::Project, file: &std::path::Path) -> Result<()> {
     // 1. fleetd must not be running: something answering on the project's socket means it is. A
     //    socket file nothing answers on is a crash leftover — remove it.
     let socket = project.socket();
@@ -2378,11 +2375,11 @@ mod tests {
     static IMPORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A throwaway project folder with a populated `.fleet/ledger.db`.
-    fn project(tag: &str) -> (wire::Project, std::path::PathBuf) {
+    fn project(tag: &str) -> (project::Project, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("fleetc-import-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".fleet")).unwrap();
-        let p = wire::Project { root: root.clone() };
+        let p = project::Project { root: root.clone() };
         let db = ledger::Ledger::open(&p.ledger()).unwrap();
         db.setting_set("poll_secs", "7").unwrap();
         (p, root)

@@ -176,7 +176,7 @@ pub fn due(store: &TelemetryStore, segments: Vec<AgentWorkSegment>, now: OffsetD
     Ok((metrics, logs))
 }
 
-pub fn live(project: &wire::Project, cfg: &GrafanaConfig, now: OffsetDateTime) -> Result<Vec<AgentWorkSegment>> {
+pub fn live(project: &project::Project, cfg: &GrafanaConfig, now: OffsetDateTime) -> Result<Vec<AgentWorkSegment>> {
     let work = ledger::telemetry::work_segments(&project.telemetry_db(), &project.ledger(), &rfc3339(now - LIVE_HORIZON))?;
     Ok(segments(work, cfg, now))
 }
@@ -211,7 +211,7 @@ pub struct Backlog {
     pub error: Option<String>,
 }
 
-pub fn run(project: wire::Project, cfg: GrafanaConfig, store: Arc<Mutex<TelemetryStore>>, backlog: Arc<Mutex<Backlog>>) {
+pub fn run(project: project::Project, cfg: GrafanaConfig, store: Arc<Mutex<TelemetryStore>>, backlog: Arc<Mutex<Backlog>>) {
     loop {
         let now = OffsetDateTime::now_utc();
         let gateway = Curl(&cfg);
@@ -469,7 +469,7 @@ fn hostname() -> String {
     if name.is_empty() { "unknown".into() } else { name }
 }
 
-pub fn dry_run(project: &wire::Project, cfg: &GrafanaConfig) -> Result<()> {
+pub fn dry_run(project: &project::Project, cfg: &GrafanaConfig) -> Result<()> {
     let now = OffsetDateTime::now_utc();
     let store = TelemetryStore::open(&project.telemetry_db())?;
     let (metrics, logs) = due(&store, live(project, cfg, now)?, now)?;

@@ -84,8 +84,8 @@ fn now_rfc3339() -> String {
 
 /// `fleetd [-C <dir>] [sync | preflight]` — the project is the one enclosing the cwd (or `<dir>`).
 fn main() -> Result<()> {
-    let (dir, args) = wire::split_dir_flag(std::env::args().skip(1).collect())?;
-    let project = wire::Project::find(dir.as_deref())?;
+    let (dir, args) = project::parse_args(std::env::args().skip(1).collect())?;
+    let project = project::Project::find(dir.as_deref())?;
     let load = || config::Config::load(&project);
     match args.first().map(String::as_str) {
         Some("sync") => {
@@ -102,7 +102,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn segments(project: &wire::Project, cfg: &config::Config, args: &[String]) -> Result<()> {
+fn segments(project: &project::Project, cfg: &config::Config, args: &[String]) -> Result<()> {
     let grafana = cfg.grafana.as_ref().ok_or_else(|| anyhow::anyhow!("fleet.toml has no [grafana] table"))?;
     let usage = "usage: fleetd segments [--since <RFC3339>] [--csv] | --otlp";
     let (mut since, mut csv) = ("", false);
@@ -158,7 +158,7 @@ fn git_user() -> Option<String> {
 /// Every adapter's preflight + the project's runtime state + its checkout, as one checklist
 /// (`fleetd preflight` prints it; the boot gate before ONLINE logs it).
 fn checks(
-    project: &wire::Project,
+    project: &project::Project,
     cfg: &config::Config,
     forge: &dyn Forge,
     tracker: &dyn Tracker,
@@ -190,7 +190,7 @@ fn open_tender(ledger: &Ledger, tracker: &dyn Tracker, cfg: &config::Config) -> 
 
 /// One-shot: pull the armada from the forge into the ledger. The scheduler will run
 /// this on a slow cadence later; `fleetd sync` lets an operator trigger it now.
-fn run_sync(project: &wire::Project, cfg: &config::Config) -> Result<()> {
+fn run_sync(project: &project::Project, cfg: &config::Config) -> Result<()> {
     preflight::runtime(project)?;
     let ledger = Ledger::open(&project.ledger())?;
     let now = now_rfc3339();
@@ -204,7 +204,7 @@ fn run_sync(project: &wire::Project, cfg: &config::Config) -> Result<()> {
 /// The daemon. A second fleetd on a live project is refused before it touches anything — the
 /// socket, the log, the ledger (the single-writer rule). Past that, a fatal error (fleet.toml's
 /// included) is logged too — `make run` starts fleetd in the background, so the log is its voice.
-fn run_daemon(project: &wire::Project) -> Result<()> {
+fn run_daemon(project: &project::Project) -> Result<()> {
     std::fs::create_dir_all(project.runtime())?;
     server::refuse_if_running(&project.socket())?;
     logbook::init(Some(&project.log()))?;
@@ -213,7 +213,7 @@ fn run_daemon(project: &wire::Project) -> Result<()> {
         .inspect_err(|e| tracing::error!("{e:#}"))
 }
 
-fn boot(project: &wire::Project, cfg: config::Config) -> Result<()> {
+fn boot(project: &project::Project, cfg: config::Config) -> Result<()> {
     let (host, forge, tracker) = (TmuxHost::new(), forge(&cfg), tracker(&cfg));
     tracing::info!("preflight · {}", project.root.display());
     preflight::log(&checks(project, &cfg, forge.as_ref(), tracker.as_ref(), &host))?;

@@ -1,0 +1,9 @@
+[package]
+name = "project"
+version = "0.1.0"
+edition = "2021"
+description = "fleet project — a project's on-disk layout + identity: find it, resolve its paths, read its fleet.toml layout keys. Shared by fleetd and its clients (PLAN §2.1)."
+
+[dependencies]
+anyhow = "1"
+toml = "0.8"

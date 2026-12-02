@@ -167,7 +167,7 @@ impl Fleet {
     /// yields an empty snapshot carrying the error for the UI to surface.
     /// The daemon's side (is it up, its log) is read even when the ledger isn't — a fleetd
     /// that failed to boot says why in its log.
-    pub fn load(project: &wire::Project) -> Self {
+    pub fn load(project: &project::Project) -> Self {
         let ledger_path = PathBuf::from(project.ledger());
         // fleetd's live liveness (keyed by session id) — `None` when the daemon isn't up, in
         // which case the panes show report-age alone.

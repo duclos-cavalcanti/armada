@@ -8,6 +8,7 @@ description = "fleet daemon — opens the ledger, probes liveness, serves contex
 domain = { path = "../domain" }
 ledger = { path = "../ledger" }
 wire = { path = "../wire" }
+project = { path = "../project" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

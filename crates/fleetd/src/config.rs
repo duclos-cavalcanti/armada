@@ -285,8 +285,8 @@ impl Default for Config {
 impl Config {
     /// The project's fleet.toml over the defaults, overlaid by env vars — then validated. A
     /// malformed file or a missing `[forge]` is fatal: fleetd never runs on a guessed target. Runtime
-    /// paths aren't config: they're the project's `.fleet/` (`wire::Project`).
-    pub fn load(project: &wire::Project) -> Result<Self> {
+    /// paths aren't config: they're the project's `.fleet/` (`project::Project`).
+    pub fn load(project: &project::Project) -> Result<Self> {
         let path = project.config();
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let mut c: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -320,15 +320,15 @@ impl Config {
         if let Ok(v) = std::env::var("FLEET_OTEL_ADDR") {
             c.otel_addr = v;
         }
-        c.project.path = resolve_project(&c.project.path, &project.root);
+        c.project.path = project.resolve(&c.project.path);
         let tickets = c.tracker.path.as_deref().unwrap_or("tickets");
-        c.tracker.path = Some(resolve_project(tickets, &project.root));
+        c.tracker.path = Some(project.resolve(tickets));
         c.validate()?;
         Ok(c)
     }
 
     fn validate(&self) -> Result<()> {
-        let path = wire::Project::CONFIG;
+        let path = project::Project::CONFIG;
         ensure!(self.forge.kind.is_some(), "{path}: [forge] kind is required (\"gitlab\" or \"github\")");
         ensure!(!self.forge.project.is_empty(), "{path}: [forge] project is required (or FLEET_FORGE_PROJECT)");
         if self.forge.kind == Some(ForgeKind::Github) {
@@ -396,12 +396,6 @@ impl Config {
     pub fn thresholds(&self) -> LivenessThresholds {
         LivenessThresholds { active_secs: self.active_secs, quiet_secs: self.quiet_secs }
     }
-}
-
-/// A relative `[project] path` is relative to the project folder. Not canonicalized — the
-/// checkout may not exist yet (preflight reports that, with the clone command).
-fn resolve_project(path: &str, root: &std::path::Path) -> String {
-    root.join(path).to_string_lossy().into_owned() // an absolute `path` replaces `root`
 }
 
 /// Shared by `Config::provider_env` and reconcile's `Levers`, which carries the same three fields
@@ -544,12 +538,6 @@ mod tests {
         assert!(toml::from_str::<Config>("[forge]\nkind = \"bitbucket\"\nproject = \"1\"\n").is_err());
     }
 
-    #[test]
-    fn project_path_resolves_against_the_project_folder() {
-        let root = std::path::Path::new("/r/projects/p");
-        assert_eq!(resolve_project("/abs/checkout", root), "/abs/checkout");
-        assert_eq!(resolve_project("main", root), "/r/projects/p/main");
-    }
 
     #[test]
     fn dry_run_can_be_turned_on_in_the_file() {

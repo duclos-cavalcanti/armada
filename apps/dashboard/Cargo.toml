@@ -15,6 +15,7 @@ path = "src/main.rs"
 domain = { path = "../../crates/domain" }
 ledger = { path = "../../crates/ledger" }
 wire = { path = "../../crates/wire" }
+project = { path = "../../crates/project" }
 
 ratatui = "0.29"
 crossterm = "0.28"

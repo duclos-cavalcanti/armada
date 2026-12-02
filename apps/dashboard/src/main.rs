@@ -174,14 +174,14 @@ pub struct App {
     pub critical_only: bool,
     pub under_way_only: bool,
     totals: [usize; Pane::COUNT],
-    pub project: wire::Project,
+    pub project: project::Project,
     pub fleet: Fleet,
     pub last_refresh: Instant,
     pub quit: bool,
 }
 
 impl App {
-    fn new(project: wire::Project) -> Self {
+    fn new(project: project::Project) -> Self {
         Self {
             tab: TabId::Fleet,
             focus: TabId::all().map(|t| t.panes()[0]),
@@ -507,7 +507,7 @@ fn clamp(cursor: &mut usize, n: usize) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let project = wire::Project::find(cli.dir.as_deref())?; // before raw mode, so an error prints plainly
+    let project = project::Project::find(cli.dir.as_deref())?; // before raw mode, so an error prints plainly
 
     enable_raw_mode()?;
     let mut out = stdout();
@@ -562,7 +562,7 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, project: wire::Project) -> Result<()> {
+fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, project: project::Project) -> Result<()> {
     let mut app = App::new(project);
     loop {
         // The yank capture must happen INSIDE the draw closure: draw() swaps the
