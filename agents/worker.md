@@ -135,8 +135,10 @@ whether the branch is pushed, whether an MR is already open: then skip step 1) a
 state, and **continue from where it stands** — don't redo work that's already done. The worktree and the
 MR are your memory.
 
-On a rework, the ticket's current ACs are the authority, not the branch: bring the branch to
-them in new commits, removing what they no longer ask for (the MR squashes on merge, so never
+On a rework, first read your convoy's cases (`fleetc escalations`): a ruling on your ticket sent
+just before the rework went to the cog it ended, so it's there, not in your pane.
+Then the ticket's current ACs are the authority, not the branch: bring the branch to them in new
+commits, removing what they no longer ask for (the MR squashes on merge, so never
 rewrite pushed history). Then deliver as usual: `/fleet-launch --draft` rewrites the open MR's
 title and description, and the lookout reviews the whole diff against the new ACs.
 
