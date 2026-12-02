@@ -28,8 +28,9 @@ struct Cli {
 }
 
 /// Top-level tabs, cycled by `Tab` / `S-Tab`. Fleet (the line, top-down by phase), Tickets
-/// (what isn't Ready yet: the proposals, the held tickets and who moves each next, the boatswains
-/// grooming them), Log (fleetd's log). The health check is a popup over any tab (`!`).
+/// (what isn't Ready yet: the proposals, the held tickets and who moves each next, the navigators
+/// planning each path, the boatswains grooming them), Log (fleetd's log). The health check is a
+/// popup over any tab (`!`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TabId {
     Fleet,
@@ -56,8 +57,8 @@ impl TabId {
     /// opens on the open convoys, then what waits on the operator before it can enter the line.
     pub fn panes(self) -> &'static [Pane] {
         match self {
-            TabId::Fleet => &[Pane::Convoys, Pane::Navigators, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
-            TabId::Tickets => &[Pane::Proposals, Pane::Held, Pane::Boatswains],
+            TabId::Fleet => &[Pane::Convoys, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
+            TabId::Tickets => &[Pane::Proposals, Pane::Held, Pane::Navigators, Pane::Boatswains],
             TabId::Log => &[Pane::Log],
         }
     }
@@ -106,7 +107,7 @@ impl Pane {
             Pane::Merge => "fleet/merge",
             Pane::Reviews => "fleet/reviews",
             Pane::Convoys => "fleet/convoys",
-            Pane::Navigators => "fleet/navigators",
+            Pane::Navigators => "tickets/navigators",
             Pane::Proposals | Pane::Held => "tickets/proposals", // the row's kind tells them apart
             Pane::Log => "log/fleetd",
         }
@@ -259,7 +260,7 @@ impl App {
     ///   fleet/merge        ticket  mr_iid  url  sailor_tmux  sailor_state
     ///   fleet/reviews      mr_iid  url  lookout_tmux
     ///   fleet/convoys      key  title  captain_tmux  navigator_tmux
-    ///   fleet/navigators   key  title  navigator_tmux
+    ///   tickets/navigators key  title  navigator_tmux
     ///   tickets/proposals  kind(proposal|anchored)  ref(proposal id | ticket key)
     fn focused_action(&self) -> Option<(String, Vec<String>)> {
         let pane = self.pane();

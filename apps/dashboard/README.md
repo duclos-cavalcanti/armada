@@ -22,9 +22,6 @@ Cycle with `Tab` / `S-Tab`:
     `enter` switches to the captain, `a` convenes an admiral to take a look at the convoy (in a
     window of your session, on the provider fleetd launches admirals with: `fleetc settings env admiral`). On every other pane, a ticket on its convoy's critical path
     is starred beside the convoy (`#2*`);
-  - **Navigators** — each convoy with a goal and its navigator: its state and liveness, its last
-    report, when its last pass launched, and its path's size, held tickets and open proposals;
-    `enter` switches to the navigator, `t` opens the convoy's epic;
   - **Proposals** — what waits on you before it can enter the line: the open proposals (`enter`
     reads one, `a` accepts, `d` drops). `h`/`l` swaps in **Anchored**: open convoys' tickets held
     before they were dispatched, a captain's not-Ready ones among them (`⚓ <reason>`; `t` opens one; fix it, then `w`
@@ -47,9 +44,12 @@ Cycle with `Tab` / `S-Tab`:
     its author, the lookout's state; `enter` switches to the lookout, `m` opens the MR;
 - **Ships** — every open MR fleetd tracks, ours + allies; the title counts the lookouts on watch,
   and the last column shows its review (`◎` a lookout is on it, `✓` reviewed at its head).
-- **Tickets** — what isn't Ready yet: the open proposals (`enter` reads one, `a` accepts, `d`
-  drops), the held tickets and who moves each next (its boatswain, the queue, or you), and the
-  boatswains grooming them (`enter` switches to one).
+- **Tickets** — what isn't Ready yet, top-down: the open proposals (`enter` reads one, `a`
+  accepts, `d` drops); the held tickets and who moves each next (its boatswain, the queue, or
+  you); the **Navigators**, each convoy with a goal and its navigator (its state and liveness, its
+  last report, when its last pass launched, its path's size, held tickets and open proposals;
+  `enter` switches to it, `t` opens the convoy's epic); and the boatswains grooming the held
+  tickets (`enter` switches to one).
 - **Board** — the sprint tickets, with the Convoys and Proposals panes again (the same panes as
   on Fleet).
 - **Log** — fleetd's log (`.fleet/fleetd.log`), newest first, warnings yellow and errors red;
