@@ -1747,12 +1747,11 @@ fn launch_sailor<H: SessionHost, F: Forge + ?Sized>(
     Ok(Some(session_id))
 }
 
-/// LaunchLookout — review ONE ship, picked by reconcile. Fresh-poll it, berth a review worktree at its
+/// LaunchLookout — review ONE ship, picked by reconcile. Fresh-poll it, berth a review clone at its
 /// head (`review/<iid>`, detached, beside the checkout, its target fetched), mark it
 /// `reviewed = head_sha` (the head this review covers), then launch a lookout there with the MR's iid
 /// in `FLEET_SHIP`, the project's review skill, if it names one, in `FLEET_REVIEW_SKILL`, the head
-/// the last finished review covered, on a re-review, in `FLEET_REVIEWED_HEAD`, and its command guard
-/// as `--settings`. Ours or an ally's alike: the lookout reads exactly the commit under
+/// the last finished review covered, on a re-review, in `FLEET_REVIEWED_HEAD`. Ours or an ally's alike: the lookout reads exactly the commit under
 /// review, in a tree no cog owns, with the review skill and doctrine of that head. Named for the MR's
 /// ticket when it carries one, else its iid. A tmux
 /// session of that name already up (another MR on the same ticket) waits its turn; a lookout already
@@ -1813,9 +1812,7 @@ fn launch_lookout<H: SessionHost, F: Forge + ?Sized>(
     if let Some(h) = &since {
         env.push_str(&format!("FLEET_REVIEWED_HEAD={h} "));
     }
-    // Its command guard rides in as `--settings`, on this launch only: no global config changes.
-    let guard = crate::health::lookout_settings().replace('\'', r"'\''");
-    let cmd = format!("{}{env}FLEET_SHIP={iid} {} --settings '{guard}'", rig.env, launch_cmd("lookout", Launch::Fresh(&hid), rig.effort));
+    let cmd = format!("{}{env}FLEET_SHIP={iid} {}", rig.env, launch_cmd("lookout", Launch::Fresh(&hid), rig.effort));
     host.spawn(&tmux_session, Path::new(cwd), &cmd)?;
     ledger.append(
         &now_rfc3339(),
@@ -1828,7 +1825,7 @@ fn launch_lookout<H: SessionHost, F: Forge + ?Sized>(
 }
 
 /// StandDownLookout — a lookout finished its review (or crashed, or its ship sank): end its session,
-/// kill its tmux (best-effort; already dead), and strike its review worktree. Its ship is due again
+/// kill its tmux (best-effort; already dead), and strike its review clone. Its ship is due again
 /// on its next push.
 fn stand_down_lookout<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, id: &SessionId) -> Result<()> {
     let session = SessionRepo::get(ledger, id)?.ok_or_else(|| anyhow!("stand_down_lookout: no session {}", id.0))?;
@@ -1845,7 +1842,7 @@ fn stand_down_lookout<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, 
     let _ = host.kill(&session.tmux_session);
     // Best-effort, as at reap: a berth left behind is struck by the next cut or fleetd's boot sweep.
     if let Err(e) = crate::git::GitWorktrees::new(project).strike_review(Path::new(&session.worktree_path)) {
-        tracing::warn!("stand down lookout {}: review worktree cleanup failed (non-fatal): {e:#}", id.0);
+        tracing::warn!("stand down lookout {}: review clone cleanup failed (non-fatal): {e:#}", id.0);
     }
     ledger.append(
         &now_rfc3339(),
@@ -4051,12 +4048,15 @@ mod tests {
         let host = FakeHost::new();
         assert_eq!(tick(&db, &FakeTracker::new(), &host, &forge, &[], &project, &LIVE).unwrap(), 1);
 
-        // berthed: a detached worktree of the fresh-polled head, beside the checkout, its cache shared.
+        // berthed: a detached clone of the fresh-polled head, beside the checkout, its cache shared, its git its own.
         let berth = dir.join("review/77");
         let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&berth).args(args).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&git(&["rev-parse", "HEAD"]).stdout).trim(), sha);
         assert!(!git(&["symbolic-ref", "-q", "HEAD"]).status.success(), "detached: no branch of ours");
         assert!(berth.join("target").is_symlink(), "the checkout's build cache, linked in");
+        assert!(berth.join(".git").is_dir(), "a git of its own, not a worktree of the checkout's");
+        let base = |dir: &Path| String::from_utf8_lossy(&std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "origin/master"]).output().unwrap().stdout).trim().to_string();
+        assert_eq!(base(&berth), base(Path::new(&project)), "its base current");
 
         // a lookout launched there on the ship, with the allied iid injected.
         let live = db.live().unwrap();
@@ -4066,15 +4066,11 @@ mod tests {
         assert_eq!(Path::new(&lookout.worktree_path), berth);
         let (name, cwd, cmd) = host.spawned.borrow()[0].clone();
         assert_eq!((name.as_str(), Path::new(&cwd)), ("lookout-77", berth.as_path()), "no ticket: named by iid");
-        assert!(
-            cmd.starts_with("FLEET_SHIP=77 claude --session-id ") && cmd.contains(" --agent lookout --settings '{\"hooks\":"),
-            "cmd was: {cmd}"
-        );
-        assert!(cmd.contains("claude-hook-lookout-guard"), "launched with its command guard: {cmd}");
+        assert!(cmd.starts_with("FLEET_SHIP=77 claude --session-id ") && cmd.contains(" --agent lookout"), "cmd was: {cmd}");
         let s = db.armada().unwrap().into_iter().find(|s| s.iid == 77).unwrap();
         assert_eq!(s.reviewed.as_deref(), Some(sha.as_str()), "reviewed = the head it's berthed at");
 
-        // stood down: the berth is struck, from disk and from git's worktree list.
+        // stood down: the berth is struck, and the checkout lists no worktree of it.
         stand_down_lookout(&db, &host, &project, &lookout.id).unwrap();
         assert!(!berth.exists(), "struck");
         let list = std::process::Command::new("git").args(["-C", &project, "worktree", "list"]).output().unwrap();

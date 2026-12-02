@@ -2,11 +2,9 @@
 //! at boot, where a `Fail` refuses to come online, and after every sync, where a `Fail` holds the
 //! lookouts until it passes (the dashboard's `fleet:` light goes out) and a `Warn` only lights the
 //! dashboard. Each change is recorded (`health_checked`), and the dashboard's Health tab shows it.
-//! - **Kit**: its agents and skills are installed in `~/.claude` as the repo has them; the lookouts'
-//!   command guard is there.
-//! - **Git**: the checkout is a git repository; the kit's ref guard is linked into its hooks and no
-//!   `core.hooksPath` skips it; its git settings carry no `core.worktree`, `user.name` or
-//!   `user.email` (what a test that borrowed its `.git` leaves behind); and it follows origin, on its
+//! - **Kit**: its agents and skills are installed in `~/.claude` as the repo has them.
+//! - **Git**: the checkout is a git repository; its git settings carry no `core.worktree`, `user.name`
+//!   or `user.email` (what a test that borrowed its `.git` leaves behind); and it follows origin, on its
 //!   default branch, fast-forwarded. The check advances it: captains, boatswains and admirals run there.
 //! - **Project Skills**: the skills fleet.toml names exist.
 //! - **Project Worktrees**: no stale worktree entry blocks cutting one again.
@@ -15,27 +13,22 @@ use crate::config::Config;
 use crate::proc::OutputWithin;
 use anyhow::{bail, Result};
 use domain::{HealthCheck, HealthStatus};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The kit's guards, linked or attached from here.
-pub const REF_GUARD: &str = "git-hook-reference-transaction";
-pub const LOOKOUT_GUARD: &str = "claude-hook-lookout-guard";
 /// The kit agents a review needs: a missing one holds the lookouts; any other only warns.
 const REVIEW_AGENTS: [&str; 2] = ["lookout.md", "spyglass.md"];
 
-/// The kit's `hooks/` folder. fleetd is built from the kit, so it's found from the build tree.
-pub fn kit_hooks() -> PathBuf {
-    let hooks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hooks");
-    hooks.canonicalize().unwrap_or(hooks)
+/// The kit's root. fleetd is built from the kit, so it's found from the build tree.
+fn kit_root() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    root.canonicalize().unwrap_or(root)
 }
 
 /// Every check, in the Health tab's order.
 pub fn checks(cfg: &Config) -> Vec<HealthCheck> {
     let checkout = cfg.project.path.as_str();
     let mut out = Vec::from(kit_installed());
-    out.push(lookout_guard());
     out.extend(git(checkout));
     out.extend([
         skill(checkout, "review-skill", "the review skill fleet.toml names exists", cfg.review_skill.as_deref(), HealthStatus::Fail, "the kit's /fleet-review runs"),
@@ -86,7 +79,7 @@ fn verdict(group: &str, name: &str, about: &str, status: HealthStatus, detail: O
 /// them). A missing review agent holds the lookouts; any other miss, or a copy that differs from
 /// the repo (an edit not yet deployed), only warns.
 fn kit_installed() -> [HealthCheck; 2] {
-    let kit = kit_hooks().join("..");
+    let kit = kit_root();
     let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")).unwrap_or_default();
     let audit = |dir: &str, unit: fn(&Path) -> bool| {
         let (mut missing, mut differs) = (Vec::new(), Vec::new());
@@ -136,12 +129,6 @@ fn tree(root: &Path) -> Option<Vec<(PathBuf, Vec<u8>)>> {
     })
 }
 
-fn lookout_guard() -> HealthCheck {
-    let guard = kit_hooks().join(LOOKOUT_GUARD);
-    let miss = (!executable(&guard)).then(|| format!("missing or not executable: {}", guard.display()));
-    verdict("Kit", "lookout-guard", "the lookouts' command guard is installed", HealthStatus::Fail, miss)
-}
-
 // ── Git ─────────────────────────────────────────────────────────────────────────────
 
 fn git(checkout: &str) -> Vec<HealthCheck> {
@@ -151,22 +138,7 @@ fn git(checkout: &str) -> Vec<HealthCheck> {
     }
     let mut out = vec![check("Git", "checkout", "the project checkout is a git repository", HealthStatus::Ok, None)];
 
-    let want = kit_hooks().join(REF_GUARD).canonicalize().ok();
-    let link = git_dir.join("hooks/reference-transaction");
-    let miss = if want.is_none() || link.canonicalize().ok() != want {
-        Some("not linked into the checkout: run ./install.sh --hooks".to_string())
-    } else if !executable(&link) {
-        Some("not executable".to_string())
-    } else {
-        None
-    };
-    out.push(verdict("Git", "ref-guard", "the ref guard is linked into the checkout's hooks", HealthStatus::Fail, miss));
-
     let config = git_dir.join("config");
-    let hooks_path = setting(&config, "core.hooksPath").map(|v| ("the checkout's".to_string(), v)).or_else(|| inherited("core.hooksPath"));
-    let miss = skipped_hooks(checkout, hooks_path);
-    out.push(verdict("Git", "hooks-path", "no core.hooksPath lets git skip the ref guard", HealthStatus::Fail, miss));
-
     let carried: Vec<String> = ["core.worktree", "user.name", "user.email"]
         .into_iter()
         .filter_map(|key| setting(&config, key).map(|v| format!("{key} = {v}")))
@@ -182,7 +154,7 @@ fn git(checkout: &str) -> Vec<HealthCheck> {
             None => check("Git", "follows-origin", about, HealthStatus::Ok, None),
         });
     } else {
-        // Only a guarded checkout with clean settings is moved.
+        // Only a checkout with clean settings is moved.
         out.push(check("Git", "follows-origin", about, HealthStatus::Unset, Some("not run until the git checks above pass".into())));
     }
     out
@@ -296,46 +268,16 @@ fn run_git(checkout: &str, args: &[&str]) -> std::result::Result<String, String>
     if out.status.success() { Ok(text(&out.stdout)) } else { Err(crate::preflight::one_line(&out.stderr)) }
 }
 
-/// The `--settings` a lookout launches with: the command guard on its every Bash call.
-pub fn lookout_settings() -> String {
-    let guard = kit_hooks().join(LOOKOUT_GUARD);
-    serde_json::json!({ "hooks": { "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": guard }] }] } })
-        .to_string()
-}
-
-/// Why git skips the checkout's `.git/hooks`, given the `core.hooksPath` in effect (its scope and
-/// value): a path elsewhere. One naming the checkout's own hooks skips nothing.
-fn skipped_hooks(checkout: &str, hooks_path: Option<(String, String)>) -> Option<String> {
-    let (scope, path) = hooks_path?;
-    let hooks = Path::new(checkout).join(".git/hooks");
-    if Path::new(checkout).join(&path).canonicalize().ok() == hooks.canonicalize().ok() {
-        return None;
-    }
-    Some(format!("core.hooksPath = {path} ({scope}), so git skips the ref guard: unset it, or set the checkout's to {}", hooks.display()))
-}
-
 /// One git setting from `file`, read with no repository in play, so a broken `core.worktree` can't
 /// stop the read that finds it.
 fn setting(file: &Path, key: &str) -> Option<String> {
     git_config(&["--file", &file.to_string_lossy(), "--get", key])
 }
 
-/// The setting every repository inherits (system, global, or the command line's, as a host may
-/// set), with its scope.
-fn inherited(key: &str) -> Option<(String, String)> {
-    let v = git_config(&["--show-scope", "--get", key])?;
-    let (scope, value) = v.split_once('\t')?;
-    Some((scope.to_string(), value.to_string()))
-}
-
 fn git_config(args: &[&str]) -> Option<String> {
     let out = Command::new("git").current_dir("/").arg("config").args(args).output_within(crate::proc::GIT).ok()?;
     let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !v.is_empty()).then_some(v)
-}
-
-fn executable(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(test)]
@@ -390,30 +332,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_git_checks_pass_once_guarded_and_clean_and_each_miss_is_named() {
+    fn the_git_checks_pass_once_clean_and_each_miss_is_named() {
         let (dir, checkout, _) = crate::git::fixture::checkout("health", &[]);
         let cfg = cfg(&checkout);
         let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&checkout).args(args).status().unwrap().success());
         let c = checks(&cfg);
-        let (s, d) = status(&c, "ref-guard");
-        assert!(s == HealthStatus::Fail && d.contains("./install.sh --hooks"), "unguarded: {d}");
-        assert_eq!(status(&c, "follows-origin").0, HealthStatus::Unset, "not moved while unguarded");
-
-        std::os::unix::fs::symlink(kit_hooks().join(REF_GUARD), Path::new(&checkout).join(".git/hooks/reference-transaction")).unwrap();
-        let c = checks(&cfg);
-        for name in ["checkout", "ref-guard", "hooks-path", "git-settings", "follows-origin", "worktrees"] {
+        for name in ["checkout", "git-settings", "follows-origin", "worktrees"] {
             assert_eq!(status(&c, name).0, HealthStatus::Ok, "{name}");
         }
-
-        // A hooks path elsewhere skips the guard, whatever its scope; one naming the checkout's own hooks doesn't.
-        let d = skipped_hooks(&checkout, Some(("system".into(), "/opt/host/githooks".into()))).unwrap();
-        assert!(d.contains("/opt/host/githooks (system)"), "{d}");
-        git(&["config", "core.hooksPath", "/opt/host/githooks"]);
-        let (s, d) = status(&checks(&cfg), "hooks-path");
-        assert!(s == HealthStatus::Fail && d.contains("(the checkout's)"), "{d}");
-        git(&["config", "core.hooksPath", &format!("{checkout}/.git/hooks")]);
-        assert_eq!(status(&checks(&cfg), "hooks-path").0, HealthStatus::Ok, "the checkout's own hooks: guarded");
-        git(&["config", "--unset", "core.hooksPath"]);
 
         // Behind origin: the check fast-forwards it.
         let head = |r: &str| String::from_utf8_lossy(&Command::new("git").arg("-C").arg(&checkout).args(["rev-parse", r]).output().unwrap().stdout).trim().to_string();
@@ -476,13 +402,5 @@ pub(crate) mod tests {
         let c = checks(&cfg);
         assert_eq!(status(&c, "review-skill").0, HealthStatus::Ok);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_lookout_launches_with_the_command_guard_on_bash() {
-        let s: serde_json::Value = serde_json::from_str(&lookout_settings()).unwrap();
-        assert_eq!(s.pointer("/hooks/PreToolUse/0/matcher").and_then(|m| m.as_str()), Some("Bash"));
-        let cmd = s.pointer("/hooks/PreToolUse/0/hooks/0/command").and_then(|c| c.as_str()).unwrap();
-        assert!(cmd.ends_with("hooks/claude-hook-lookout-guard") && executable(Path::new(cmd)), "{cmd}");
     }
 }

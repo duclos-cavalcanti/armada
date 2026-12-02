@@ -1,8 +1,9 @@
 //! The `git` worktree driver — reclaims a finished ticket's local worktree (+ its branch) at reap,
-//! and berths each lookout in a review worktree. Single surface: `git`. A *ticket's* worktree is
-//! the dispatcher's `/fleet-berth` skill; here it's only torn down. A *review* worktree (a detached
-//! copy of an MR's head under `review/`, beside the checkout) is cut and struck here, one per
-//! lookout. Runs from the project checkout — the main checkout that owns the worktrees.
+//! and berths each lookout in a review clone. Single surface: `git`. A *ticket's* worktree is
+//! the dispatcher's `/fleet-berth` skill; here it's only torn down. A *review* clone (a detached
+//! copy of an MR's head under `review/`, beside the checkout, with a git of its own) is cut and
+//! struck here, one per lookout. Runs from the project checkout — the main checkout that owns the
+//! worktrees.
 
 use crate::proc::OutputWithin;
 use anyhow::{anyhow, ensure, Context, Result};
@@ -73,44 +74,49 @@ impl GitWorktrees {
         Ok(())
     }
 
-    /// The folder the lookouts' review worktrees live in: `review/`, beside the checkout.
+    /// The folder the lookouts' review clones live in: `review/`, beside the checkout.
     pub fn reviews(&self) -> PathBuf {
         Path::new(&self.project).parent().unwrap_or(Path::new(".")).join("review")
     }
 
-    /// Berth a lookout: fetch the MR's head and its target, and cut a detached worktree of the head at
-    /// `review/<iid>`, with the checkout's shared caches linked in: a real repository at the commit
-    /// under review, its base (`origin/<target>`) current, so the lookout needs no fetch of its own.
-    /// Detached: no branch, no ref of ours moves. A stale one (a lookout that died) is struck first —
-    /// a new head brings a new lookout, never a reused tree.
+    /// Berth a lookout: fetch the MR's head and its target into the checkout, then cut `review/<iid>`:
+    /// a repository of its own that borrows the checkout's objects, detached at the head, its base
+    /// (`origin/<target>`) current and its origin the forge, with the checkout's shared caches linked
+    /// in. Nothing the lookout does to its git reaches the checkout's. A stale one (a lookout that
+    /// died) is struck first — a new head brings a new lookout, never a reused tree.
     pub fn cut_review(&self, iid: i64, fetch_ref: &str, target: &str, head_sha: &str) -> Result<String> {
         let path = self.reviews().join(iid.to_string());
         self.strike_review(&path)?;
         std::fs::create_dir_all(self.reviews())?;
-        self.git(&["fetch", "--quiet", "--no-tags", "origin", fetch_ref, &format!("+refs/heads/{target}:refs/remotes/origin/{target}")])?;
+        let base = format!("refs/remotes/origin/{target}");
+        self.git(&["fetch", "--quiet", "--no-tags", "origin", fetch_ref, &format!("+refs/heads/{target}:{base}")])?;
+        let base_sha = crate::preflight::cli("git", &["-C", &self.project, "rev-parse", &base])?;
+        let url = crate::preflight::cli("git", &["-C", &self.project, "remote", "get-url", "origin"])?;
+        let objects = Path::new(&self.project).join(".git/objects").canonicalize()?;
         let p = path.to_string_lossy();
-        self.git(&["worktree", "add", "--quiet", "--detach", &p, head_sha])?;
+        git_in(&self.reviews(), &["init", "--quiet", &p])?;
+        std::fs::write(path.join(".git/objects/info/alternates"), format!("{}\n", objects.display()))?;
+        git_in(&path, &["remote", "add", "origin", &url])?;
+        git_in(&path, &["update-ref", &base, &base_sha])?;
+        git_in(&path, &["checkout", "--quiet", "--detach", head_sha])?;
         link_shared_caches(Path::new(&self.project), &path);
         Ok(p.into_owned())
     }
 
-    /// Strike a review worktree: `--force`, as it's disposable (a lookout's test run leaves files).
-    /// Only ever under `review/` — a path anywhere else (a lookout berthed before review worktrees
-    /// existed, in the checkout or a worker's worktree) is left alone.
+    /// Strike a review clone: it's disposable, a lookout's test run and all. Only ever under
+    /// `review/` — a path anywhere else is left alone. The prune clears the entry of a berth cut as a
+    /// worktree, before review clones.
     pub fn strike_review(&self, path: &Path) -> Result<()> {
         if path.parent() != Some(self.reviews().as_path()) {
             return Ok(());
         }
         if path.exists() {
-            let _ = self.git(&["worktree", "remove", "--force", &path.to_string_lossy()]);
-            if path.exists() {
-                std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))?;
-            }
+            std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))?;
         }
         self.git(&["worktree", "prune"])
     }
 
-    /// Strike every review worktree no live lookout is berthed in (`live`: their paths) — the ones
+    /// Strike every review clone no live lookout is berthed in (`live`: their paths) — the ones
     /// left behind while fleetd was down.
     pub fn sweep_reviews(&self, live: &[String]) -> Result<()> {
         let Ok(entries) = std::fs::read_dir(self.reviews()) else { return Ok(()) };
@@ -139,13 +145,17 @@ impl GitWorktrees {
     }
 
     fn git(&self, args: &[&str]) -> Result<()> {
-        let out = Command::new("git").arg("-C").arg(&self.project).args(args).output_within(crate::proc::GIT)?;
-        ensure!(out.status.success(), "git {} failed: {}", args.join(" "), crate::preflight::one_line(&out.stderr));
-        Ok(())
+        git_in(Path::new(&self.project), args)
     }
 }
 
-/// Link the checkout's shared caches into a fresh worktree, as `/fleet-berth` does for a ticket's:
+fn git_in(dir: &Path, args: &[&str]) -> Result<()> {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output_within(crate::proc::GIT)?;
+    ensure!(out.status.success(), "git {} failed: {}", args.join(" "), crate::preflight::one_line(&out.stderr));
+    Ok(())
+}
+
+/// Link the checkout's shared caches into a fresh berth, as `/fleet-berth` does for a ticket's:
 /// the dirs the target repo declares in `.claude/settings.json` (`worktree.symlinkDirectories`), so
 /// a review doesn't cold-build. Best-effort: a cache the checkout hasn't built yet is skipped.
 fn link_shared_caches(checkout: &Path, worktree: &Path) {

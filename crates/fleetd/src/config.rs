@@ -116,7 +116,7 @@ pub struct Config {
     pub efforts: BTreeMap<String, Effort>,
     pub grafana: Option<GrafanaConfig>,
     /// `[project]` — the product's main checkout, which owns the ticket worktrees and the lookouts'
-    /// review worktrees (`review/`, beside it). Captains carry no worktree, so they launch here.
+    /// review clones (`review/`, beside it). Captains carry no worktree, so they launch here.
     pub project: ProjectConfig,
 }
 

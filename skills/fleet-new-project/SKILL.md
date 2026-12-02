@@ -10,7 +10,7 @@ argument-hint: "[name]"
 # Skill: fleet-new-project
 
 You are adding a project to the fleet. A project is a folder, `projects/<name>/`: its
-`fleet.toml`, its checkout, its ticket worktrees in `impl/`, its lookouts' review worktrees in `review/`,
+`fleet.toml`, its checkout, its ticket worktrees in `impl/`, its lookouts' review clones in `review/`,
 and its runtime state in `.fleet/` (fleetd creates that). Your job: ask what you need, write the
 folder, prove it with preflight.
 
@@ -74,7 +74,7 @@ Read the answers back as the fleet.toml you'll write, and get a yes before Step 
 ```bash
 NAME=<name>
 mkdir -p "projects/$NAME"
-# the lookouts' review worktrees: fleetd berths each at review/<iid>, a detached checkout of the
+# the lookouts' review clones: fleetd berths each at review/<iid>, a detached checkout of the
 # MR's head, and strikes it when the lookout stands down
 mkdir -p "projects/$NAME/review"
 # the ticket worktrees: /fleet-berth cuts each at impl/<leaf>, a branch off the checkout
@@ -137,14 +137,9 @@ titled after the failing job and the error (filesystem tracker: a `tickets/<PREF
 `projects/` is gitignored (only the showcase is tracked), so the new project stays local;
 whether to version it is the operator's call.
 
-## Step 3 — Guard the checkout, then preflight until green
-
-The kit's ref guard keeps a lookout (or a test that borrowed the checkout's `.git`) from moving the
-branches every worktree shares. Link it into the new checkout first: preflight's `health` check
-refuses to start fleetd without it.
+## Step 3 — Preflight until green
 
 ```bash
-FLEET_PROJECT=$NAME ./install.sh --hooks
 make preflight FLEET_PROJECT=$NAME
 ```
 

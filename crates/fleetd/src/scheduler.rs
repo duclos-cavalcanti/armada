@@ -2568,18 +2568,19 @@ mod tests {
         let db = Ledger::in_memory().unwrap();
         let mut last = None;
         let checks = |db: &Ledger| db.events_of(EventKind::HealthChecked).unwrap();
-        let ref_guard = |e: &Event| e.payload["checks"].as_array().unwrap().iter().find(|c| c["name"] == "ref-guard").unwrap()["status"].clone();
+        let settings = |e: &Event| e.payload["checks"].as_array().unwrap().iter().find(|c| c["name"] == "git-settings").unwrap()["status"].clone();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&checkout).args(args).status().unwrap().success());
+        git(&["config", "user.name", "test"]);
         tick_health(&db, &cfg, &crate::health::Reach::default(), None, &mut last).unwrap();
         tick_health(&db, &cfg, &crate::health::Reach::default(), None, &mut last).unwrap();
-        assert_eq!(checks(&db).len(), 1, "unguarded, once");
+        assert_eq!(checks(&db).len(), 1, "a borrowed setting, once");
         assert_eq!(checks(&db)[0].payload["ok"], false);
-        assert_eq!(ref_guard(&checks(&db)[0]), "fail", "every check named in it");
+        assert_eq!(settings(&checks(&db)[0]), "fail", "every check named in it");
 
-        let link = std::path::Path::new(&checkout).join(".git/hooks/reference-transaction");
-        std::os::unix::fs::symlink(crate::health::kit_hooks().join(crate::health::REF_GUARD), link).unwrap();
+        git(&["config", "--unset", "user.name"]);
         tick_health(&db, &cfg, &crate::health::Reach::default(), None, &mut last).unwrap();
         assert_eq!(checks(&db).len(), 2);
-        assert_eq!(ref_guard(&checks(&db)[1]), "ok", "guarded: recorded as it changes");
+        assert_eq!(settings(&checks(&db)[1]), "ok", "clean: recorded as it changes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
