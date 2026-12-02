@@ -24,6 +24,6 @@ brew "jira-cli"        # Jira CLI (ankitpokhrel/jira-cli) — fleetd's Jira trac
 # brew "duckdb"        # Parquet + SQL for usage / cost rollups
 
 # --- Not on Homebrew — install separately ---
-# npm install -g @excalidraw/cli   # optional, needs Node: renders demos/*/views/
+# npm install -g @excalidraw/cli   # optional, needs Node: renders demos/*/scenes/
 # (The kit's Jira CLI need is met by `jira-cli` above. Atlassian's official `acli` is an
 #  alternative but not preferred — ankitpokhrel/jira-cli is more mature for headless use.)

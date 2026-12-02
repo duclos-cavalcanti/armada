@@ -12,7 +12,7 @@ plan, cogs, transcripts, and cost. `fleetd` owns the state and drives the line;
 
 Forward backlog: [`TODO.md`](TODO.md).
 
-![Fleet overview — operator → fleetc → fleetd → crew → project, with the skills, external systems, ledger and dashboard](demos/fleet/views/fleet-overview.png)
+![Fleet overview — operator → fleetc → fleetd → crew → project, with the skills, external systems, ledger and dashboard](demos/fleet/scenes/fleet-overview.png)
 
 ---
 
@@ -129,13 +129,13 @@ To go live, restart without the variable (the ledger keeps it dry), then
 `fleetc settings set dry_run false`. While the variable is set, that command has no effect. Expect
 a burst of queued actions on the first live tick.
 
-### 4. Views (optional)
+### 4. Scenes (optional)
 
-The views in `demos/<project>/views/` are Excalidraw files: open them at [excalidraw.com](https://excalidraw.com).
+The scenes in `demos/<project>/scenes/` are Excalidraw files: open them at [excalidraw.com](https://excalidraw.com).
 For Claude to render them, and to draw in your Excalidraw+ workspace:
 
 ```bash
-npm install -g @excalidraw/cli               # (needs Node) `excalidraw render` a view (or a Mermaid diagram) to PNG/SVG
+npm install -g @excalidraw/cli               # (needs Node) `excalidraw render` a scene (or a Mermaid diagram) to PNG/SVG
 export EXCALIDRAW_API_KEY=<key>              # Excalidraw+ → Account settings → MCP/API key (the CLI reads it too)
 claude --mcp-config harness/mcp.json         # a session with the Excalidraw+ MCP, from the repo root
 ```
@@ -160,7 +160,7 @@ armada/
 │                root session adds with `--mcp-config`)
 ├── hooks/       the guards: git's ref guard (linked into each checkout by `install.sh --hooks`)
 │                and the lookouts' command guard (attached to each lookout by fleetd)
-├── demos/       one folder per project (fleet/ is the factory's own), each with views/: its
+├── demos/       one folder per project (fleet/ is the factory's own), each with scenes/: its
 │                Excalidraw drawings, the live copies in Excalidraw+
 ├── Brewfile     dependency manifest
 ├── install.sh   install / --uninstall (gates on Brewfile, copies the kit, stows the config, installs fleetc) / --hooks
