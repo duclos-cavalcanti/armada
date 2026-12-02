@@ -41,7 +41,7 @@ const HELP: &[(&str, &str)] = &[
     ("Tab / S-Tab", "next / previous tab"),
     ("↑↓ ^n^p 1-6", "focus a pane"),
     ("j / k", "row down / up"),
-    ("h / l", "swap a pane for its alternate: workers ↔ hands"),
+    ("h / l", "turn a pane to the next one in its slot: dispatch → hands → proposals → held, workers ↔ hands, navigators ↔ boatswains"),
     ("space", "zoom the focused pane"),
     ("c", "show only the critical paths' work"),
     ("u", "hide the anchored convoys and their work"),
@@ -163,13 +163,13 @@ pub fn plain(lines: impl Iterator<Item = String>) -> (usize, String) {
     (lines.len(), lines.join("\n") + "\n")
 }
 
-/// A peek at the pane hidden behind this one (`h`/`l` swap them): its name and count, so you see
-/// whether it holds anything before you switch. Empty for a pane with no alternate.
+/// A peek at the panes hidden in this one's slot (`h`/`l` turn to them), in turn from it: each
+/// name and count, so you see whether one holds anything before you turn. Empty for a pane alone.
 fn peek(app: &App, pane: Pane) -> String {
-    match pane.alternate() {
-        Some(alt) => format!("/ {} ({}) ", alt.peek_label(), app.count(alt)),
-        None => String::new(),
-    }
+    let ring = app.tab.panes().iter().map(|s| s.ring()).find(|r| r.contains(&pane)).unwrap_or(&[]);
+    let at = ring.iter().position(|p| *p == pane).unwrap_or(0);
+    let hidden: Vec<String> = (1..ring.len()).map(|i| ring[(at + i) % ring.len()]).map(|p| format!("{} ({})", p.peek_label(), app.count(p))).collect();
+    if hidden.is_empty() { String::new() } else { format!("/ {} ", hidden.join(" · ")) }
 }
 
 /// A pane's title, column header (if any), and rows.
@@ -261,22 +261,22 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
             f.convoys.iter().map(|c| convoy_row(c, f)).collect(),
         ),
         Pane::Navigators => (
-            format!(" Navigators · {} convoys ", app.count(pane)),
+            format!(" Navigators · {} convoys {}", app.count(pane), peek(app, pane)),
             Some(header(&[("Convoy", 16), ("Navigator", 10), ("Live", 7), ("Report", 7), ("Launched", 9), ("Path", 6), ("Held", 5), ("Prop", 5), ("Title", 0)])),
             f.navigated().map(|c| navigator_row(c, f)).collect(),
         ),
         Pane::Proposals => (
-            format!(" Proposals · {} open ", app.count(pane)),
+            format!(" Proposals · {} open {}", app.count(pane), peek(app, pane)),
             Some(header(&[("Id", 5), ("Ticket", 12), ("From", 12), ("Convoy", 16), ("Age", 6), ("Detail", 0)])),
             f.proposals.iter().map(|p| proposal_row(p, f.convoy_no(p.proposed.convoy()))).collect(),
         ),
         Pane::Held => (
-            format!(" Held · {} tickets ", app.count(pane)),
+            format!(" Held · {} tickets {}", app.count(pane), peek(app, pane)),
             Some(header(&[("Ticket", 12), ("Convoy", 16), ("Path", 5), ("Next", 13), ("Why held", 0)])),
             f.held.iter().map(|t| held_row(t, f)).collect(),
         ),
         Pane::Boatswains => (
-            format!(" Boatswains · {} grooming ", app.count(pane)),
+            format!(" Boatswains · {} grooming {}", app.count(pane), peek(app, pane)),
             Some(header(&[("Ticket", 12), ("Convoy", 16), ("Path", 5), ("State", 10), ("Live", 7), ("Report", 7), ("Up", 7), ("Why held", 0)])),
             f.boatswains.iter().map(|c| boatswain_row(c, f)).collect(),
         ),

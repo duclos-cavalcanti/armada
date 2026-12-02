@@ -27,25 +27,21 @@ struct Cli {
     dir: Option<PathBuf>,
 }
 
-/// Top-level tabs, cycled by `Tab` / `S-Tab`. Fleet (the line, top-down by phase), Tickets
-/// (what isn't Ready yet: the proposals, the held tickets and who moves each next, the navigators
-/// planning each path, the boatswains grooming them), Log (fleetd's log). The health check is a
-/// popup over any tab (`!`).
+/// Top-level tabs, cycled by `Tab` / `S-Tab`. Fleet (the line, top-down by phase), Log (fleetd's
+/// log). The health check is a popup over any tab (`!`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TabId {
     Fleet,
-    Tickets,
     Log,
 }
 
 impl TabId {
-    pub fn all() -> [TabId; 3] {
-        [TabId::Fleet, TabId::Tickets, TabId::Log]
+    pub fn all() -> [TabId; 2] {
+        [TabId::Fleet, TabId::Log]
     }
     pub fn label(self) -> &'static str {
         match self {
             TabId::Fleet => "Fleet",
-            TabId::Tickets => "Tickets",
             TabId::Log => "Log",
         }
     }
@@ -57,8 +53,7 @@ impl TabId {
     /// opens on the open convoys, then what waits on the operator before it can enter the line.
     pub fn panes(self) -> &'static [Pane] {
         match self {
-            TabId::Fleet => &[Pane::Convoys, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
-            TabId::Tickets => &[Pane::Proposals, Pane::Held, Pane::Navigators, Pane::Boatswains],
+            TabId::Fleet => &[Pane::Convoys, Pane::Navigators, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
             TabId::Log => &[Pane::Log],
         }
     }
@@ -107,29 +102,39 @@ impl Pane {
             Pane::Merge => "fleet/merge",
             Pane::Reviews => "fleet/reviews",
             Pane::Convoys => "fleet/convoys",
-            Pane::Navigators => "tickets/navigators",
-            Pane::Proposals | Pane::Held => "tickets/proposals", // the row's kind tells them apart
+            Pane::Navigators => "fleet/navigators",
+            Pane::Proposals | Pane::Held => "fleet/proposals", // the row's kind tells them apart
             Pane::Log => "log/fleetd",
         }
     }
-    /// The pane sharing this one's slot — one shows at a time, `h`/`l` swap them.
-    fn alternate(self) -> Option<Pane> {
+    /// The panes sharing a slot, in turn — one shows at a time, `l` / `h` turn to the next / previous.
+    /// A slot is named by its first pane; a pane alone in its slot has a ring of one.
+    pub fn ring(self) -> &'static [Pane] {
         match self {
-            Pane::Dispatched => Some(Pane::HandOrders),
-            Pane::HandOrders => Some(Pane::Dispatched),
-            Pane::Impl => Some(Pane::Hands),
-            Pane::Hands => Some(Pane::Impl),
-            _ => None,
+            Pane::Dispatched => &[Pane::Dispatched, Pane::HandOrders, Pane::Proposals, Pane::Held],
+            Pane::Impl => &[Pane::Impl, Pane::Hands],
+            Pane::Navigators => &[Pane::Navigators, Pane::Boatswains],
+            Pane::HandOrders => &[Pane::HandOrders],
+            Pane::Hands => &[Pane::Hands],
+            Pane::Proposals => &[Pane::Proposals],
+            Pane::Held => &[Pane::Held],
+            Pane::Boatswains => &[Pane::Boatswains],
+            Pane::Merge => &[Pane::Merge],
+            Pane::Reviews => &[Pane::Reviews],
+            Pane::Convoys => &[Pane::Convoys],
+            Pane::Log => &[Pane::Log],
         }
     }
 
-    /// Its name in the title of the pane it alternates with, beside its count (the peek).
+    /// Its name in the title of a pane sharing its slot, beside its count (the peek).
     pub fn peek_label(self) -> &'static str {
         match self {
-            Pane::Dispatched => "Workers",
-            Pane::HandOrders => "Hands",
-            Pane::Impl => "Workers",
-            Pane::Hands => "Hands",
+            Pane::Dispatched | Pane::Impl => "Workers",
+            Pane::HandOrders | Pane::Hands => "Hands",
+            Pane::Proposals => "Proposals",
+            Pane::Held => "Held",
+            Pane::Navigators => "Navigators",
+            Pane::Boatswains => "Boatswains",
             _ => "",
         }
     }
@@ -146,11 +151,11 @@ pub enum YankScope {
 pub struct App {
     pub tab: TabId,
     /// The focused pane on each tab (indexed by `TabId`).
-    focus: [Pane; 3],
+    focus: [Pane; 2],
     /// The row cursor of each pane (indexed by `Pane`).
     cursors: [usize; Pane::COUNT],
-    /// The slots showing their alternate pane (indexed by the slot's `Pane`).
-    swapped: [bool; Pane::COUNT],
+    /// Where each slot stands in its ring (indexed by the slot's `Pane`).
+    turned: [usize; Pane::COUNT],
     /// What the dashboard last said back (an action's reply, a yank's) and when: `ui` boxes it low
     /// over the body for a few seconds. Set only by `notify`.
     pub notice: Option<(action::Reply, Instant)>,
@@ -181,7 +186,7 @@ impl App {
             tab: TabId::Fleet,
             focus: TabId::all().map(|t| t.panes()[0]),
             cursors: [0; Pane::COUNT],
-            swapped: [false; Pane::COUNT],
+            turned: [0; Pane::COUNT],
             notice: None,
             health_said: None,
             replies: std::sync::mpsc::channel(),
@@ -204,12 +209,10 @@ impl App {
         self.shown(self.focus[self.tab as usize])
     }
 
-    /// The pane a tab's slot shows: the slot's own, or its alternate once swapped.
+    /// The pane a tab's slot shows: the one its ring is turned to.
     pub fn shown(&self, slot: Pane) -> Pane {
-        match slot.alternate() {
-            Some(alt) if self.swapped[slot as usize] => alt,
-            _ => slot,
-        }
+        let ring = slot.ring();
+        ring[self.turned[slot as usize] % ring.len()]
     }
 
     pub fn cursor(&self, pane: Pane) -> usize {
@@ -260,8 +263,8 @@ impl App {
     ///   fleet/merge        ticket  mr_iid  url  sailor_tmux  sailor_state
     ///   fleet/reviews      mr_iid  url  lookout_tmux
     ///   fleet/convoys      key  title  captain_tmux  navigator_tmux
-    ///   tickets/navigators key  title  navigator_tmux
-    ///   tickets/proposals  kind(proposal|anchored)  ref(proposal id | ticket key)
+    ///   fleet/navigators   key  title  navigator_tmux
+    ///   fleet/proposals    kind(proposal|anchored)  ref(proposal id | ticket key)
     fn focused_action(&self) -> Option<(String, Vec<String>)> {
         let pane = self.pane();
         let i = self.cursor(pane);
@@ -441,9 +444,11 @@ impl App {
                 self.focus_nth_pane(c as usize - '1' as usize);
                 return;
             }
-            KeyCode::Char('h' | 'l') if self.focus[self.tab as usize].alternate().is_some() => {
+            KeyCode::Char(c @ ('h' | 'l')) if self.focus[self.tab as usize].ring().len() > 1 => {
                 let slot = self.focus[self.tab as usize];
-                self.swapped[slot as usize] ^= true;
+                let n = slot.ring().len();
+                let at = &mut self.turned[slot as usize];
+                *at = if c == 'l' { (*at + 1) % n } else { (*at + n - 1) % n };
                 return;
             }
             KeyCode::Char('j') => {
@@ -595,7 +600,21 @@ fn run(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, project: wire
 
 #[cfg(test)]
 mod tests {
-    use super::base64;
+    use super::{base64, Pane, TabId};
+
+    #[test]
+    fn every_pane_sits_in_one_fleet_slot_and_each_ring_names_its_slot_first() {
+        let slots = TabId::all().map(|t| t.panes());
+        let shown: Vec<Pane> = slots.iter().flat_map(|s| s.iter()).flat_map(|p| p.ring().iter().copied()).collect();
+        for p in super::Pane::ALL {
+            assert_eq!(shown.iter().filter(|s| **s == p).count(), 1, "{p:?} in exactly one slot");
+        }
+        for slot in slots.iter().flat_map(|s| s.iter()) {
+            assert_eq!(slot.ring()[0], *slot, "{slot:?}'s ring starts at it");
+        }
+        assert_eq!(Pane::Dispatched.ring(), [Pane::Dispatched, Pane::HandOrders, Pane::Proposals, Pane::Held]);
+        assert_eq!(Pane::Navigators.ring(), [Pane::Navigators, Pane::Boatswains]);
+    }
 
     #[test]
     fn base64_pads_as_the_standard_does() {

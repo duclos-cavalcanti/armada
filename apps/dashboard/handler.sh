@@ -23,8 +23,8 @@
 #   fleet/merge        $1=ticket  $2=mr_iid  $3=url  $4=sailor_tmux  $5=sailor_state
 #   fleet/reviews      $1=mr_iid  $2=url  $3=lookout_tmux
 #   fleet/convoys      $1=key  $2=title  $3=captain_tmux  $4=navigator_tmux
-#   tickets/navigators   $1=key  $2=title  $3=navigator_tmux
-#   tickets/proposals    $1=kind(proposal|anchored)  $2=ref(proposal id | ticket key)
+#   fleet/navigators   $1=key  $2=title  $3=navigator_tmux
+#   fleet/proposals    $1=kind(proposal|anchored)  $2=ref(proposal id | ticket key)
 #
 # Forge- and tracker-neutral: links come from the fleet itself (`fleetc -C "$FLEET_PROJECT_DIR"`,
 # the project folder the dashboard passes in), never from hardcoded hosts.
@@ -96,19 +96,19 @@ main() {
         fleet/convoys/t) launch_ticket "${1:-}" ;;
         fleet/convoys/a) [ -n "${1:-}" ] || fail "no convoy on this row"; convene "$1" "Let's take a look at convoy $1." ;;
 
-        # ---- Tickets · navigators --------------------------------------------------
-        tickets/navigators/enter) launch_tmux "${3:-}" "convoy ${1:-} has no navigator at sea: it waits for its convoy to move" ;;
-        tickets/navigators/t) launch_ticket "${1:-}" ;;
+        # ---- Fleet · navigators ----------------------------------------------------
+        fleet/navigators/enter) launch_tmux "${3:-}" "convoy ${1:-} has no navigator at sea: it waits for its convoy to move" ;;
+        fleet/navigators/t) launch_ticket "${1:-}" ;;
 
-        # ---- Tickets · proposals and held tickets ($1 tells them apart) ----------
+        # ---- Fleet · proposals and held tickets ($1 tells them apart) ------------
         # enter reads a proposal, or switches to an anchored ticket's boatswain; a/d settle a
         # proposal; t opens an anchored ticket, w weighs it.
-        tickets/proposals/enter)
+        fleet/proposals/enter)
             if [ "${1:-}" = proposal ]; then popup proposal "${2:-}"; else launch_tmux "boatswain-${2:-}" "no boatswain on ${2:-}"; fi ;;
-        tickets/proposals/t) [ "${1:-}" = anchored ] || fail "a proposal isn't a ticket yet: enter reads it"; launch_ticket "${2:-}" ;;
-        tickets/proposals/a) [ "${1:-}" = proposal ] || fail "only a proposal is accepted"; settle_proposal accept "${2:-}" ;;
-        tickets/proposals/d) [ "${1:-}" = proposal ] || fail "only a proposal is dropped"; settle_proposal drop "${2:-}" ;;
-        tickets/proposals/w) [ "${1:-}" = anchored ] || fail "only an anchored ticket is weighed"; confirm_fleet "weigh ${2:-}?" weigh "${2:-}" ;;
+        fleet/proposals/t) [ "${1:-}" = anchored ] || fail "a proposal isn't a ticket yet: enter reads it"; launch_ticket "${2:-}" ;;
+        fleet/proposals/a) [ "${1:-}" = proposal ] || fail "only a proposal is accepted"; settle_proposal accept "${2:-}" ;;
+        fleet/proposals/d) [ "${1:-}" = proposal ] || fail "only a proposal is dropped"; settle_proposal drop "${2:-}" ;;
+        fleet/proposals/w) [ "${1:-}" = anchored ] || fail "only an anchored ticket is weighed"; confirm_fleet "weigh ${2:-}?" weigh "${2:-}" ;;
 
         # ---- Fleet · dispatched / impl / merge (the line, by phase) --------
         fleet/dispatched/t) launch_ticket "${1:-}" ;;
