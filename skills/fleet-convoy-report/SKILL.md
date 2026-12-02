@@ -29,8 +29,12 @@ then the summary as JSON. Open the page (`open <path>`).
   (`scripts/ledger.sql`: titles, each ticket's latest MR, the tickets worked by hand, the open
   proposals naming the convoy), the convoy's spend (`/fleet-cost-report`'s `cost.sql` over the
   telemetry, read-only) and the tracker's link (`fleetc ticket --where`).
-- `scripts/summary.jq` stages, flags and grades the tickets.
-- `template.html` renders them; the data rides in it as JSON.
+- `scripts/summary.jq` stages, flags and grades the tickets, forecasts the goal and builds the
+  critical path's graph (its nodes and edges, renderer-neutral).
+- `scripts/draw.jq` turns the graph into Graphviz DOT, which `dot` draws as an SVG (Graphviz is
+  required: `brew install graphviz`), and writes the `--path` page.
+- `report.html` renders the report, its data riding in it as JSON; `path.html` holds the `--path`
+  page, static: no script, nothing fetched, easy to share.
 
 **The grade.** Each ticket weighs by its stage: To-Do 0, In-Progress ⅓, In-QA ⅔, Done 1, averaged
 over the convoy's tickets. Cancelled ones are left out.
@@ -38,10 +42,10 @@ over the convoy's tickets. Cancelled ones are left out.
 **The critical path.** The convoy's goal (`fleetc convoy open --goal`, the ticket whose Done proves
 its outcome) and every ticket of the convoy it waits on, done or not, as fleetd derives it
 (`critical` in `fleetc context`). It gets its own grade, and its tickets sit in red at the foot of
-each column, and a diagram of it (folded): the path's tickets and their edges, the goal ringed in
-red, each blocker in another convoy dashed with its number, and each ally dashed with its owner. The page is self-contained but for that
-diagram: opening it loads mermaid (pinned) from jsDelivr; offline, it shows the diagram's source. A
-convoy with no goal has none.
+each column, and its drawing (folded): the path's tickets in their stage's color and their edges,
+an edge a longer chain implies left out; the goal ringed in red, ⚓ anchored, each open blocker in
+another convoy dashed with its number, each ally ringed dashed with its owner (🤝). Drawn when the
+report is made, so the page needs nothing fetched. A convoy with no goal has none.
 
 **The forecast.** When the goal lands: the generation date plus max(depth × link, open ÷ pace), in
 whole days. Depth is the longest chain of open tickets to the goal; link, the median days from a
@@ -49,8 +53,9 @@ ticket's first dispatch to its merge over the convoy's tickets merged in the las
 fleet dispatched); open, the path's open tickets and its open blockers outside the convoy; pace,
 the convoy's tickets merged in the last 14 days, a day. None when the goal is done or nothing merged.
 
-**`--path`.** The critical path alone, as its own page: the convoy's title and key, the date, the
-legend, the forecast's date (how it's reckoned, folded) and the diagram, drawn at once.
+**`--path`.** The critical path alone, as its own static page: the convoy's title and key, the
+date, the legend, the forecast's date, the path's Done and its tickets by stage, how the forecast
+is reckoned (folded), and the drawing.
 
 **Escalations.** Each escalation of a convoy ticket's cog, as its inspection judged it: refuted (an
 option cleared it, sent back to the cog) or confirmed (it went to the operator), with their shares,

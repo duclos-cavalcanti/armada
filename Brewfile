@@ -19,6 +19,7 @@ brew "glab"            # GitLab CLI — MR finish, pipeline polling, threads
 brew "gh"              # GitHub CLI — the GitHub forge adapter
 brew "jira-cli"        # Jira CLI (ankitpokhrel/jira-cli) — fleetd's Jira tracker adapter
                        # shells out to it.
+brew "graphviz"        # dot — /fleet-convoy-report draws the critical path with it
 
 # --- Optional analytics (mirrors .claude-otel/ recipe) ---
 # brew "duckdb"        # Parquet + SQL for usage / cost rollups

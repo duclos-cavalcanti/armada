@@ -1,7 +1,7 @@
 # The report's data: `fleetc context --convoy` (each ticket's derived facts) joined with the
 # ledger's (ledger.sql), staged, flagged and graded. Inputs: $ctx, $led, $spend (the convoy's USD by
 # role, from /fleet-cost-report's cost.sql), $url (the tracker's link with `{key}` for the ticket's
-# key; "" for none), $now, $project, $view (report: the whole page; path: the critical path alone).
+# key; "" for none), $now, $project.
 
 # A ticket's stage on the line; cancelled leaves the count.
 def stage: {done: "done", in_qa: "qa", in_progress: "progress"}[.status // ""] // "todo";
@@ -26,6 +26,21 @@ def forecast($goal; $open; $blockers; $merges; $now):
     | ([.by_depth, .by_pace] | max) as $days
     | . + {chain: $chain, days: $days,
            date: ($now[0:10] + "T00:00:00Z" | fromdateiso8601 + $days * 86400 | strftime("%Y-%m-%d"))} end end;
+
+# The critical path as a graph, for any renderer (draw.jq draws it): its nodes, each ticket of the
+# path and each open blocker outside the convoy (with its convoy's number), and its edges, blocker →
+# blocked, an edge a longer chain already implies left out.
+def graph($goal; $tickets; $edges; $outside):
+  (reduce $edges[] as [$a, $b] ({}; .[$a] += [$b])) as $next
+  | def implied($a; $b): {seen: [], todo: [$next[$a][] | select(. != $b)]}
+      | until(.todo == [] or IN(.seen[]; $b); .todo[0] as $x | .todo |= .[1:]
+          | if IN(.seen[]; $x) then . else .seen += [$x] | .todo += ($next[$x] // []) end)
+      | IN(.seen[]; $b);
+  {goal: $goal,
+   nodes: ([$tickets[] | {key, title, stage, held: (.held != null and .stage != "done"), ally}]
+     + [$outside | group_by(.[0])[] | {key: .[0][0], convoy: .[0][2], outside: true}]),
+   edges: ([$edges[] | select(implied(.[0]; .[1]) | not) | {from: .[0], to: .[1]}]
+     + [$outside[] | {from: .[0], to: .[1], outside: true}])};
 
 $ctx[0] as $ctx | $led[0] as $led | $spend[0] as $spend
 | ($led.manual) as $manual
@@ -52,7 +67,6 @@ $ctx[0] as $ctx | $led[0] as $led | $spend[0] as $spend
 | ($tickets | length) as $n
 | {
     project: $project,
-    view: $view,
     generated: $now,
     ticket_url: (if $url == "" then null else $url end),
     convoy: ($led.convoy + {key: $ctx.convoy, plan: $ctx.plan}),
@@ -71,14 +85,18 @@ $ctx[0] as $ctx | $led[0] as $led | $spend[0] as $spend
       proposed: ($led.proposals | length)
     },
     critical: (if $ctx.goal == null then null else $ctx.goal as $goal | ($tickets | map(select(.critical))) as $cp
-    | ($cp | map(.key)) as $path | ($tickets | map(.key)) as $keys | {
-      goal: $ctx.goal,
-      # The path's diagram: each edge among its tickets, and each open blocker outside the convoy
-      # (with its own convoy's number, null for none).
-      edges: [$cp[] | .key as $t | ($led.blockers[$t] // [])[] | select(IN($path[])) | [., $t]],
-      outside: [$cp[] | .key as $t | .blocked_by[] | select(IN($keys[]) | not) | [., $t, $led.convoy_nos[.]]],
+    | ($cp | map(.key)) as $path | ($tickets | map(.key)) as $keys
+    # Each edge among the path's tickets, and each open blocker outside the convoy (with its own
+    # convoy's number, null for none).
+    | [$cp[] | .key as $t | ($led.blockers[$t] // [])[] | select(IN($path[])) | [., $t]] as $edges
+    | [$cp[] | .key as $t | .blocked_by[] | select(IN($keys[]) | not) | [., $t, $led.convoy_nos[.]]] as $outside
+    | {
+      goal: $goal,
+      outside: ($outside | length),
+      graph: graph($goal; $cp; $edges; $outside),
       forecast: forecast($goal; [($cp[] | select(.stage != "done") | .key), ($cp[] | .blocked_by[] | select(IN($keys[]) | not))] | unique; $led.blockers; $led.merges; $now),
       total: ($cp | length),
+      done_pct: (if $cp == [] then 0 else ($cp | map(select(.stage == "done")) | length) * 100 / ($cp | length) | round end),
       grade: ($cp | grade),
       counts: ($cp | reduce .[].stage as $s ({done: 0, qa: 0, progress: 0, todo: 0}; .[$s] += 1))
     } end),

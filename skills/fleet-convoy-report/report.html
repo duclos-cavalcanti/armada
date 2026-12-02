@@ -29,6 +29,7 @@ h2 { font-size: 15px; margin: 32px 0 8px; font-weight: 600; }
 .sub { color: var(--ink-2); margin: 0; }
 .note { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
 .card { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 20px; }
+.card svg { display: block; width: 100%; height: auto; }
 .hero { margin-top: 20px; }
 .hero-num { font-size: 56px; font-weight: 600; line-height: 1; }
 .hero-num small { font-size: 16px; font-weight: 400; color: var(--ink-2); margin-left: 8px; }
@@ -122,7 +123,7 @@ const swatch = b => `background:var(--${b.fill ?? b.id})${b.faded ? ';opacity:0.
 const column = t => t.stage !== 'done' && t.blocked ? 'blocked' : t.stage;
 const byKey = (a, b) => (a.key ?? '').localeCompare(b.key ?? '', undefined, { numeric: true });
 const lane = Object.fromEntries(BOARD.map(b => [b.id, D.tickets.filter(t => column(t) === b.id).sort(byKey)]));
-document.title = `#${c.no ?? '?'} ${c.title ?? c.key} · ${D.view === 'path' ? 'critical path' : 'convoy report'}`;
+document.title = `#${c.no ?? '?'} ${c.title ?? c.key} · convoy report`;
 
 // How its escalations were judged: refuted, sent back to the cog; confirmed, to the operator.
 const escalationsLine = e => {
@@ -169,105 +170,18 @@ const board = h('div', { class: 'card board', role: 'img',
     ` ${BOARD.map(b => b.label).join(' · ')} add up to Tickets.`));
 
 const row = [['Ticket', ticket], ['Title', titleCell], ['MR', mrCell], ['Cog', t => t.cog ?? '—'], ['Flags', flags]];
-// The critical path as a diagram, drawn the first time it's opened: each ticket in its column's
-// color, the goal ringed in red, an open blocker outside the convoy or an ally dashed. An edge a longer chain
-// already implies is left out. Mermaid comes from the CDN, pinned; offline, its source shows.
-const MERMAID = 'https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.esm.min.mjs';
-const FILL = { todo: ['#86b6ef', '#0b0b0b'], progress: ['#5598e7', '#0b0b0b'], qa: ['#008300', '#fff'],
-  done: ['#184f95', '#fff'], blocked: ['#fab219', '#0b0b0b'] };
-const pathChart = cp => {
-  const ticketOf = Object.fromEntries(D.tickets.map(t => [t.key, t]));
-  const keys = [...new Set([...D.tickets.filter(t => t.critical).map(t => t.key), ...cp.outside.map(([a]) => a)])];
-  const id = Object.fromEntries(keys.map((k, i) => [k, `n${i}`]));
-  const next = {};
-  for (const [a, b] of cp.edges) (next[a] ??= []).push(b);
-  const implied = (a, b) => { // b reached from a through some other ticket
-    const seen = new Set(), todo = next[a].filter(x => x !== b);
-    while (todo.length) {
-      const x = todo.pop();
-      if (x === b) return true;
-      if (!seen.has(x)) { seen.add(x); todo.push(...(next[x] ?? [])); }
-    }
-    return false;
-  };
-  const text = s => { const t = (s ?? '').replace(/[`"<>]/g, ''); return t.length > 42 ? `${t.slice(0, 41)}…` : t; };
-  return ['flowchart TB',
-    ...Object.entries(FILL).map(([c, [fill, ink]]) => `classDef ${c} fill:${fill},color:${ink},stroke:${fill}`),
-    'classDef outside fill:none,color:#898781,stroke:#898781,stroke-dasharray:4 3',
-    ...keys.map(k => ticketOf[k]?.ally && ticketOf[k].stage !== 'done'
-      ? `${id[k]}["${k}<br/>${text(ticketOf[k].title)}<br/>🤝 ${text(ticketOf[k].ally)}"]:::outside`
-      : ticketOf[k]
-      ? `${id[k]}["${k}${ticketOf[k].held != null && ticketOf[k].stage !== 'done' ? ' ⚓' : ''}<br/>${text(ticketOf[k].title)}"]:::${column(ticketOf[k])}`
-      : `${id[k]}["${k}<br/>${(n => n ? `convoy #${n}` : 'in no convoy')(cp.outside.find(([a]) => a === k)[2])}"]:::outside`),
-    ...cp.edges.filter(([a, b]) => !implied(a, b)).map(([a, b]) => `${id[a]} --> ${id[b]}`),
-    ...cp.outside.map(([a, b]) => `${id[a]} -.-> ${id[b]}`),
-    `style ${id[cp.goal]} stroke:#d03b3b,stroke-width:3px`].join('\n');
-};
-const pathBox = cp => {
-  const src = pathChart(cp);
-  const box = h('div', { class: 'card', style: 'margin-top:8px;overflow-x:auto' }, h('p', { class: 'note' }, 'Drawing…'));
-  box.draw = async () => {
-    if (box.dataset.drawn) return;
-    box.dataset.drawn = '1';
-    try {
-      const { default: mermaid } = await import(MERMAID);
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict',
-        theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default' });
-      box.innerHTML = (await mermaid.render('critical-path', src)).svg;
-    } catch (e) {
-      box.replaceChildren(h('p', { class: 'note' }, `The diagram needs mermaid from ${new URL(MERMAID).host}, which didn't load (${e.message}). Its source:`),
-        h('pre', {}, src));
-    }
-  };
-  return box;
-};
-const pathDiagram = cp => {
-  if (!cp) return null;
-  const box = pathBox(cp);
-  const d = h('details', {}, h('summary', {}, `Critical path (${cp.total})`), box,
-    h('p', { class: 'note' }, `The goal, ${cp.goal}, ringed in red; each ticket in its column's color, ⚓ anchored; `,
-      'a dashed blocker sails in another convoy, or is an ally (🤝, a teammate\'s). An edge a longer chain implies is left out.'));
-  d.addEventListener('toggle', () => d.open && box.draw());
-  return d;
-};
-
-// --path: the critical path alone. Its legend, the forecast's date (how it's reckoned, folded), the diagram.
-const pathPage = cp => {
-  const f = cp?.forecast;
-  const legend = h('div', { class: 'legend', style: 'margin-top:16px' },
-    ['done', 'qa', 'progress', 'todo', 'blocked'].map(id => h('span', {}, h('i', { style: `background:${FILL[id][0]}` }), label(id))),
-    h('span', {}, h('i', { style: 'border:2px solid var(--critical);background:none' }), 'Goal'),
-    h('span', {}, h('i', { style: 'border:1px dashed var(--muted);background:none' }), 'Ally'),
-    h('span', {}, '⚓ anchored'));
-  const k = cp?.counts, outside = cp ? cp.outside.length : 0;
-  const onPath = cp && h('ul', {},
-    h('li', {}, `On the path: ${cp.total} tickets: ${['done', 'qa', 'progress', 'todo'].map(id => `${k[id]} ${label(id)}`).join(' · ')}`,
-      outside ? `; ${outside} open blockers outside the convoy` : '', f ? `. Open: ${f.open}.` : '.'));
-  const how = f && h('details', {}, h('summary', {}, 'How it\'s forecast'), h('ul', {},
-    h('li', {}, `Pace: ${f.merged} of the convoy's tickets merged in the last 14 days: ${f.pace} a day.`),
-    h('li', {}, `Link: the median days from a ticket's dispatch to its merge, over the ${f.links} of them the fleet dispatched: ${f.link}.`),
-    h('li', {}, `Depth: the longest chain of open tickets to the goal, ${f.chain.join(' → ')}: ${f.depth}.`),
-    h('li', {}, `Forecast: ${day(D.generated)} + max(depth × link, open ÷ pace) = max(${f.by_depth}, ${f.by_pace}) = ${f.days} days.`)));
-  return [
-    legend,
-    h('h2', {}, `Delivery forecast: ${f ? f.date : '—'}`),
-    onPath,
-    f ? null : h('p', { class: 'note' }, !cp ? 'The convoy names no goal.' : 'No forecast: the goal is done, or no ticket of the convoy merged in the last 14 days.'),
-    how,
-    cp ? [h('h2', {}, `Critical path (${cp.total})`), (b => (b.draw(), b))(pathBox(cp))] : null,
-  ];
-};
+// The critical path, drawn when the report was made (Graphviz's SVG, inline), folded.
+const pathDiagram = cp => cp && h('details', {}, h('summary', {}, `Critical path (${cp.total})`),
+  (box => (box.innerHTML = cp.svg, box))(h('div', { class: 'card', style: 'margin-top:8px' })),
+  h('p', { class: 'note' }, `The goal, ${cp.goal}, ringed in red; each ticket in its stage's color, ⚓ anchored; `,
+    'a dashed blocker sails in another convoy; an ally (🤝, a teammate\'s) is ringed dashed. An edge a longer chain implies is left out.'));
 
 // What the convoy has cost so far: every request of its cogs and their subagents, by role.
 const usd = v => `$${v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(2)}`;
 const spendLine = s => h('p', { class: 'sub esc', 'data-tip': 'From the fleet\'s telemetry: every request its captain and its tickets\' cogs made, their subagents included, as the cost report counts it.' },
   s.usd ? `${usd(s.usd)} spent · ${s.by_role.map(r => `${r.role} ${usd(r.usd)}`).join(' · ')}` : 'No spend recorded.');
 
-document.getElementById('app').append(...(D.view === 'path' ? [
-  h('h1', {}, `${c.title ?? c.key} (${c.key}) — critical path`),
-  h('p', { class: 'sub' }, day(D.generated)),
-  pathPage(cp),
-] : [
+document.getElementById('app').append(...[
   h('h1', {}, `#${c.no ?? '?'} ${c.key} · ${c.title ?? ''}`),
   h('p', { class: 'sub' }, `${D.project} · opened ${day(c.opened)} (${days(c.opened)} days)`,
     c.closed ? ` · closed ${day(c.closed)}` : '', ` · report ${D.generated.replace('T', ' ').slice(0, 16)} UTC`),
@@ -297,7 +211,7 @@ document.getElementById('app').append(...(D.view === 'path' ? [
     ['Proposal', p => `#${p.id}`], ['Ticket', p => p.key ? ticketLink(p.key) : '—'], ['Title', p => p.title ?? ''],
     ['From', p => p.from ? ticketLink(p.from) : '—'],
   ]),
-]).flat(Infinity).filter(Boolean));
+].flat(Infinity).filter(Boolean));
 
 const tip = document.getElementById('tip');
 document.addEventListener('mousemove', e => {
