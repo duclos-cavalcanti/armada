@@ -47,7 +47,7 @@ impl Ledger {
         Ok(self
             .conn
             .query_row(
-                "SELECT * FROM events WHERE kind = ?1 ORDER BY seq DESC LIMIT 1",
+                "SELECT * FROM events WHERE kind = ?1 AND entity_ref = 'reconcile' ORDER BY seq DESC LIMIT 1",
                 params![EventKind::TickRan.as_str()],
                 row_to_event,
             )
@@ -1024,6 +1024,16 @@ fn track_case(tx: &Connection, r: &Report) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_latest_tick_is_reconciles_never_a_syncs() {
+        let db = Ledger::in_memory().unwrap();
+        assert!(db.latest_tick().unwrap().is_none());
+        db.append("t1", EventKind::TickRan, EntityKind::Ticker, "reconcile", &serde_json::json!({ "dry_run": false })).unwrap();
+        db.append("t2", EventKind::TickRan, EntityKind::Ticker, "sync", &serde_json::json!({ "tickets": 3 })).unwrap();
+        let tick = db.latest_tick().unwrap().expect("reconcile's");
+        assert_eq!((tick.entity_ref.as_str(), tick.payload["dry_run"].as_bool()), ("reconcile", Some(false)), "a later sync doesn't hide it");
+    }
 
     #[test]
     fn a_ledger_is_stamped_and_another_version_is_refused() {

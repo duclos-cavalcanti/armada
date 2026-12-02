@@ -516,8 +516,16 @@ pub fn pct_decode(s: &str) -> Option<String> {
 /// POST a JSON body to `path` on the fleetd socket; returns `(status_code, body)`.
 /// GET `path` over the UDS and return `(status, body)` — the read twin of `post_json` (no body).
 pub fn get_json(socket: &str, path: &str) -> Result<(u16, String)> {
-    let req = format!("GET {path} HTTP/1.1\r\nHost: fleetd\r\nConnection: close\r\n\r\n");
-    send(socket, &req)
+    send(socket, &get(path), RESTART_WAIT)
+}
+
+/// `get_json` for a poller (the dashboard): no wait, a fleetd restarting reads as down this round.
+pub fn peek_json(socket: &str, path: &str) -> Result<(u16, String)> {
+    send(socket, &get(path), std::time::Duration::ZERO)
+}
+
+fn get(path: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: fleetd\r\nConnection: close\r\n\r\n")
 }
 
 pub fn post_json<T: Serialize>(socket: &str, path: &str, body: &T) -> Result<(u16, String)> {
@@ -527,16 +535,48 @@ pub fn post_json<T: Serialize>(socket: &str, path: &str, body: &T) -> Result<(u1
          Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
-    send(socket, &req)
+    send(socket, &req, RESTART_WAIT)
 }
 
-fn send(socket: &str, raw: &str) -> Result<(u16, String)> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| anyhow!("fleetd not reachable at {socket}: {e}"))?;
+/// How long a client waits out a fleetd that's restarting: its socket refuses until preflight
+/// passes, some 30 s.
+const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn send(socket: &str, raw: &str, wait: std::time::Duration) -> Result<(u16, String)> {
+    let mut stream = connect(socket, wait)?;
     stream.write_all(raw.as_bytes())?;
     let mut resp = String::new();
     stream.read_to_string(&mut resp)?;
     parse_response(&resp)
+}
+
+/// Connect to fleetd, waiting up to `wait` while its socket refuses or isn't there yet (a restart):
+/// it says so once on stderr, so a waiting cog knows fleetd is coming back, not gone.
+fn connect(socket: &str, wait: std::time::Duration) -> Result<UnixStream> {
+    let start = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        match UnixStream::connect(socket) {
+            Ok(stream) => return Ok(stream),
+            Err(e) if restarting(&e) && start.elapsed() < wait => {
+                if !said {
+                    eprintln!("fleetc: fleetd isn't answering ({e}): waiting up to {}s for it to come back", wait.as_secs());
+                    said = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Err(e) => {
+                return Err(anyhow!(
+                    "fleetd not reachable at {socket}: {e}{}",
+                    if restarting(&e) && !wait.is_zero() { format!(", after {}s — it's down: the operator restarts it", wait.as_secs()) } else { String::new() }
+                ))
+            }
+        }
+    }
+}
+
+fn restarting(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound)
 }
 
 /// Split an HTTP response into `(status_code, body)`.
@@ -554,6 +594,26 @@ fn parse_response(resp: &str) -> Result<(u16, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_waits_for_fleetd_to_come_back_then_gives_up() {
+        let dir = std::env::temp_dir().join(format!("wire-connect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("fleetd.sock");
+        let path = sock.to_string_lossy().into_owned();
+        let late = sock.clone();
+        let up = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            std::os::unix::net::UnixListener::bind(&late).unwrap()
+        });
+        assert!(connect(&path, std::time::Duration::from_secs(5)).is_ok(), "fleetd came back within the wait");
+        drop(up.join().unwrap());
+        let _ = std::fs::remove_file(&sock);
+        let e = connect(&path, std::time::Duration::from_millis(600)).unwrap_err().to_string();
+        assert!(e.contains("it's down"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_path_survives_the_query_line() {

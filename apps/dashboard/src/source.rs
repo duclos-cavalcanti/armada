@@ -537,7 +537,7 @@ fn log_tail(path: &Path) -> Vec<String> {
 /// real-time freshness. Liveness is deliberately NOT in the ledger (it'd be stale the
 /// instant it's written); this is the one read that goes to the daemon, not the DB.
 fn probe_liveness(socket: &str) -> Option<HashMap<i64, String>> {
-    let Ok((200, body)) = wire::get_json(socket, "/context") else { return None };
+    let Ok((200, body)) = wire::peek_json(socket, "/context") else { return None };
     let mut out = HashMap::new();
     if let Ok(serde_json::Value::Array(cogs)) = serde_json::from_str::<serde_json::Value>(&body) {
         for c in cogs {
