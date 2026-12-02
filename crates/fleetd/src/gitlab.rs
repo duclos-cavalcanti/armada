@@ -429,6 +429,18 @@ impl Forge for GlabForge {
         diff_of(&files, path, "diff").ok_or_else(|| anyhow!("!{iid} doesn't change {path}"))
     }
 
+    fn failed_runs(&self, iid: i64) -> Result<std::collections::BTreeMap<String, u32>> {
+        let Some((pid, _)) = self.latest_pipeline(iid)? else { return Ok(Default::default()) };
+        let mut runs = std::collections::BTreeMap::new();
+        for (p, failing) in self.failed_tree(pid, 0)? {
+            let all: serde_json::Value = serde_json::from_str(
+                &self.api(&format!("projects/{}/pipelines/{p}/jobs?scope[]=failed&include_retried=true&per_page=100", self.project))?,
+            )?;
+            runs.extend(failures_of(&failing, &all));
+        }
+        Ok(runs)
+    }
+
     /// Retry each pipeline in the tree that holds a failed job: a pipeline's retry never reaches
     /// its child pipelines, and GitLab answers success when it re-runs nothing.
     fn retry_ci(&self, iid: i64) -> Result<()> {
@@ -693,6 +705,16 @@ fn holding_changes(reviewers: &[serde_json::Value], user: &str) -> Option<String
         .find(|r| r.get("username").and_then(|u| u.as_str()) == Some(user))
         .filter(|r| r.pointer("/mergeRequestInteraction/reviewState").and_then(|s| s.as_str()) == Some("REQUESTED_CHANGES"))
         .and_then(|r| r.get("id")?.as_str().map(String::from))
+}
+
+fn failures_of(failing: &[serde_json::Value], all: &serde_json::Value) -> std::collections::BTreeMap<String, u32> {
+    let name = |j: &serde_json::Value| j.get("name").and_then(|n| n.as_str()).map(String::from);
+    let failing: std::collections::BTreeSet<String> = failing.iter().filter_map(name).collect();
+    let mut runs = std::collections::BTreeMap::new();
+    for n in all.as_array().into_iter().flatten().filter_map(name).filter(|n| failing.contains(n)) {
+        *runs.entry(n).or_insert(0) += 1;
+    }
+    runs
 }
 
 /// The pipelines a retry re-runs: those holding a failed job that isn't allowed to fail.
@@ -972,5 +994,12 @@ mod tests {
         let tail: Vec<_> = replied.tail.iter().map(|n| n.body.as_str()).collect();
         assert_eq!(tail, ["must-fix: rollback inside the ban window"], "after the pilot's last note, no system note");
         assert!(!threads[1].resolved && threads[1].tail.len() == 1, "the pilot never posted: the whole thread");
+    }
+
+    #[test]
+    fn failures_count_each_failing_jobs_runs_retries_included() {
+        let failing = vec![serde_json::json!({"name": "integration"})];
+        let all = serde_json::json!([{"name": "integration"}, {"name": "integration"}, {"name": "lint"}]);
+        assert_eq!(failures_of(&failing, &all), [("integration".to_string(), 2)].into(), "lint passed on its retry: not counted");
     }
 }

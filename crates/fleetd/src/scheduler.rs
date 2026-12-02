@@ -187,6 +187,7 @@ pub fn run(
                 providers: cfg.providers.clone(),
                 effort: cfg.effort,
                 efforts: cfg.efforts.clone(),
+                substrate_skill: cfg.substrate_skill.clone(),
             };
             let cogs = snapshot.lock().unwrap().clone();
             pulse.on("reconcile");
@@ -1813,6 +1814,7 @@ mod tests {
         providers: std::collections::BTreeMap::new(),
         effort: None,
         efforts: std::collections::BTreeMap::new(),
+        substrate_skill: None,
     };
     use domain::ports::EventLog;
     use domain::*;

@@ -258,6 +258,7 @@ fn boot(project: &wire::Project, cfg: config::Config) -> Result<()> {
         default_branch: git::GitWorktrees::new(&cfg.project.path).default_branch()?, // preflight checked it
         stacks: forge.stacks(),
         provider_env: domain::CrewKind::ALL.iter().map(|k| (k.as_str().to_string(), cfg.provider_env(k.as_str()))).collect(),
+        ci_retries: cfg.ci_retries,
     };
     // The server's own adapters + the ledger's path: it answers reads off the loop.
     let reader = server::Reader { ledger: project.ledger(), forge: self::forge(&cfg), tracker: self::tracker(&cfg) };

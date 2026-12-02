@@ -322,6 +322,9 @@ pub trait Forge {
     }
     /// Re-run the MR's failed CI jobs (a transient failure's fix — no commit).
     fn retry_ci(&self, iid: i64) -> Result<()>;
+    fn failed_runs(&self, _iid: i64) -> Result<std::collections::BTreeMap<String, u32>> {
+        Ok(Default::default())
+    }
     /// Hand our MR to the team's review: mark it ready (a draft is the pre-review state), resolve
     /// the reviewer set (GitLab: the approval rules' approvers, minus the author), assign them, and
     /// return the set — empty where the forge requests review itself (GitHub's CODEOWNERS on ready). Called once at handoff — the MR may not be in the ledger yet, so the forge

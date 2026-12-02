@@ -31,6 +31,7 @@ pub struct Deployment {
     pub stacks: bool,
     /// Each cog kind's provider env prefix (`Config::provider_env`), by kind: what fleetd launches it with.
     pub provider_env: std::collections::BTreeMap<String, String>,
+    pub ci_retries: u32,
 }
 
 /// What the server reads with, off the loop: the ledger's path (each read opens it read-only, which
@@ -134,7 +135,7 @@ fn off_loop_route(
         (Some("POST"), Some("/reply")) => handle_reply(request, reader),
         (Some("POST"), Some("/rereview")) => handle_rereview(request, reader),
         (Some("POST"), Some(p)) if p.starts_with("/rebase") => handle_rebase(reader, p),
-        (Some("POST"), Some(p)) if p.starts_with("/retry-ci?") => handle_retry_ci(reader, p),
+        (Some("POST"), Some(p)) if p.starts_with("/retry-ci?") => handle_retry_ci(reader, deployment.ci_retries, p),
         (Some("POST"), Some("/ticket-new")) => handle_ticket_new(request, reader),
         (Some("POST"), Some("/ticket-fields")) => handle_ticket_fields(request, reader),
         (Some("POST"), Some("/ticket-sprint")) => handle_ticket_sprint(request, reader),
@@ -571,11 +572,20 @@ fn ci_job_candidates(ledger: &Ledger, iid: i64) -> Result<Vec<domain::Ship>> {
 }
 
 /// `POST /retry-ci?iid=N` — re-run the MR's failed CI jobs.
-fn handle_retry_ci(reader: &Reader, path: &str) -> String {
+fn handle_retry_ci(reader: &Reader, ci_retries: u32, path: &str) -> String {
     let Some(iid) = parse_iid(path) else {
         return http_response("400 Bad Request", "text/plain", "missing/invalid ?iid=");
     };
-    said(reader.forge.retry_ci(iid).map(|()| "retried".into()))
+    match reader.forge.failed_runs(iid).map(|runs| spent(&runs, ci_retries)) {
+        Ok(Some(why)) => http_response("409 Conflict", "text/plain", &why),
+        Ok(None) => said(reader.forge.retry_ci(iid).map(|()| "retried".into())),
+        Err(e) => said(Err(e)),
+    }
+}
+
+fn spent(runs: &std::collections::BTreeMap<String, u32>, ci_retries: u32) -> Option<String> {
+    let (job, n) = runs.iter().find(|(_, n)| **n > ci_retries)?;
+    Some(format!("{job} failed {n} times on this head, past ci_retries = {ci_retries}: not retried"))
 }
 
 /// `POST /rebase?iid=N` — a server-side rebase on the forge, and its outcome.
@@ -1336,7 +1346,7 @@ mod tests {
         let ledger = path.to_string_lossy().to_string();
         drop(Ledger::open(&ledger).unwrap());
         let (snapshot, reader) = (Arc::new(Mutex::new(vec![])), reader(&ledger));
-        let deployment = Deployment { project: "/wt/project".into(), default_branch: "origin/main".into(), stacks: true, provider_env: Default::default() };
+        let deployment = Deployment { project: "/wt/project".into(), default_branch: "origin/main".into(), stacks: true, provider_env: Default::default(), ci_retries: 1 };
         let route = |method, path: &str| off_loop_route(Some(method), Some(path), "", &snapshot, &deployment, &reader);
 
         let packet = route("GET", "/packet?ticket=PROJ-1").unwrap();
@@ -1444,7 +1454,7 @@ mod tests {
         TicketRepo::upsert(&db, &in_tender).unwrap();
         drop(db);
         let reader = Reader { tracker: Box::new(crate::filesystem::FsTracker::new(&tickets, "PROJ", "me")), ..reader(&ledger) };
-        let (snapshot, deployment) = (Arc::new(Mutex::new(vec![])), Deployment { project: "/p".into(), default_branch: "origin/main".into(), stacks: true, provider_env: Default::default() });
+        let (snapshot, deployment) = (Arc::new(Mutex::new(vec![])), Deployment { project: "/p".into(), default_branch: "origin/main".into(), stacks: true, provider_env: Default::default(), ci_retries: 1 });
         let search = |body: &str| off_loop_route(Some("POST"), Some("/ticket-search"), &format!("POST /ticket-search HTTP/1.1\r\n\r\n{body}"), &snapshot, &deployment, &reader).unwrap();
         let both = search(r#"{"terms":["audit","rustsec"]}"#);
         assert!(both.contains("PROJ-1") && both.contains("PROJ-2"), "{both}");
@@ -1477,7 +1487,7 @@ mod tests {
         std::thread::spawn(move || {
             let provider_env = [("admiral".to_string(), "AWS_REGION=us-west-2 CLAUDE_CODE_USE_BEDROCK=1 ".to_string())].into();
             let deployment =
-                Deployment { project: "/wt/project".into(), default_branch: "origin/main".into(), stacks, provider_env };
+                Deployment { project: "/wt/project".into(), default_branch: "origin/main".into(), stacks, provider_env, ci_retries: 1 };
             let _ = serve(&sock2, snapshot, cmds, deployment, reader("/nonexistent/ledger.db"), Pulse::default());
         });
         for _ in 0..100 {
@@ -1747,4 +1757,12 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
     }
 
+
+    #[test]
+    fn a_job_is_retried_up_to_ci_retries_times_on_one_head() {
+        let runs = |n| std::collections::BTreeMap::from([("integration".to_string(), n), ("lint".to_string(), 1)]);
+        assert_eq!(spent(&runs(1), 1), None, "its first failure: retry it");
+        assert_eq!(spent(&runs(2), 1).as_deref(), Some("integration failed 2 times on this head, past ci_retries = 1: not retried"));
+        assert_eq!(spent(&runs(2), 2), None);
+    }
 }

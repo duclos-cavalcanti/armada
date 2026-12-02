@@ -50,9 +50,17 @@ Read each failed job's log tail and name its root cause. **One fix attempt per
 invocation**: the push starts a new CI run, and the caller's next look handles whatever
 it produces.
 
+**First, is it the substrate?** When `$FLEET_SUBSTRATE_SKILL` is set, the project names a skill
+that knows its CI's shared dependencies (a test environment, a backend every MR deploys against).
+Run `/$FLEET_SUBSTRATE_SKILL` on each failed job before the table below: it answers whether the
+failure is the substrate's, not your code's, with its evidence. Yes for every failed job: the
+**Substrate** row. Otherwise classify from the table, and never fix a job it called the
+substrate's.
+
 | Category | Cue in the log | Action |
 |---|---|---|
-| **Transient** | A runner died, a network or registry timeout, out of memory, a cache miss, a test known to be flaky | `fleetc retry-ci` (its own command). No commit. |
+| **Substrate** | The project's substrate skill says so | `fleetc retry-ci`. No commit, no proposal, no escalation. Refused (the job is past `ci_retries` on this head): post one note, `fleetc review-post --body "CI substrate: <job> failed <n>× on this head (<the skill's evidence>). Not a code fault; re-run once it recovers."`, and exit 0. |
+| **Transient** | A runner died, a network or registry timeout, out of memory, a cache miss, a test known to be flaky | `fleetc retry-ci` (its own command). No commit. Refused (past `ci_retries` on this head): it isn't transient; a test that keeps failing is flaky: propose its fix (`/fleet-propose`) and exit 0. |
 | **Lint / format** | A formatter or linter diff (`cargo fmt`, `clippy -D warnings`, `shellcheck`, …) | Run the formatter / fixer on the affected files, commit (`fix: <linter> auto-fix`), push. |
 | **Build** | A compile or syntax error, a missing dependency, a broken import | Read the error, fix the broken file within the ticket's scope, commit, push. |
 | **Test** | A unit / integration test failed | Decide which side is wrong: the *test* (a missing case, a stale expectation) or the *code* (an implementation gap). Fix that side, commit, push. **If the log and the ticket don't make it obvious which side is wrong, escalate rather than guess.** |

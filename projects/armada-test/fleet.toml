@@ -38,6 +38,10 @@ tender = "ARMT-6"
 # tenant      = "agent-factory"
 # export_secs = 60   # fleetd sends what finished since its last export; an unreachable gateway skips the tick
 
+# --- CI repair ---
+# ci_retries      = 1                   # a failing job is re-run at most this many times on one head
+# substrate_skill = "<project>-ci-substrate"   # the project's skill that knows a shared CI dependency's failures
+
 # --- the product's checkout, relative to this folder ---
 [project]
 path = "main"

@@ -297,6 +297,16 @@ impl Forge for GhForge {
         Ok(())
     }
 
+    fn failed_runs(&self, n: i64) -> Result<std::collections::BTreeMap<String, u32>> {
+        let mut runs = std::collections::BTreeMap::new();
+        for c in self.checks(n)?.iter().filter(|c| c.get("bucket").and_then(Value::as_str) == Some("fail")) {
+            let Some((run, _)) = c.get("link").and_then(Value::as_str).and_then(actions_ids) else { continue };
+            let attempt = self.gh(&["run", "view", &run, "--json", "attempt", "-q", ".attempt"])?.trim().parse().unwrap_or(1);
+            runs.insert(c.get("name").and_then(Value::as_str).unwrap_or("").to_string(), attempt);
+        }
+        Ok(runs)
+    }
+
     fn request_review(&self, ticket: &TicketKey) -> Result<Vec<String>> {
         let pr = self
             .armada()?

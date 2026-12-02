@@ -901,11 +901,12 @@ pub struct Levers {
     pub providers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     pub effort: Option<Effort>,
     pub efforts: std::collections::BTreeMap<String, Effort>,
+    pub substrate_skill: Option<String>,
 }
 
 impl Levers {
     fn rig(&self, kind: &str) -> Rig {
-        crate::config::rig(&self.provider, &self.cogs, &self.providers, self.effort, &self.efforts, kind)
+        crate::config::rig(&self.provider, &self.cogs, &self.providers, self.effort, &self.efforts, self.substrate_skill.as_deref(), kind)
     }
 }
 
@@ -1978,6 +1979,7 @@ mod tests {
         providers: std::collections::BTreeMap::new(),
         effort: None,
         efforts: std::collections::BTreeMap::new(),
+        substrate_skill: None,
     };
     // Not `Levers { dry_run: true, ..LIVE }`: a `const` can't struct-update off another `const`
     // once a field's type (`BTreeMap`) has drop glue — E0493. A plain literal sidesteps it.
@@ -2007,6 +2009,7 @@ mod tests {
         providers: std::collections::BTreeMap::new(),
         effort: None,
         efforts: std::collections::BTreeMap::new(),
+        substrate_skill: None,
     };
     use domain::ports::EventLog;
     use domain::*;

@@ -79,6 +79,8 @@ pub struct Config {
     /// `/fleet-commission` files through: the captain's, the boatswain's, the admiral's and the
     /// operator's tickets alike. Unset = `/fleet-commission`'s own draft to `/fleet-ready-done`.
     pub create_skill: Option<String>,
+    pub substrate_skill: Option<String>,
+    pub ci_retries: u32,
     /// The tender: the standing convoy (its epic's key) that carries the fixes the whole fleet waits
     /// on. Required: preflight refuses to come online without it, fleetd opens it at boot, its
     /// tickets are seated first, and a cog names it `tender` wherever a convoy goes.
@@ -259,6 +261,8 @@ impl Default for Config {
             assess_skill: None,
             path_skill: None,
             create_skill: None,
+            substrate_skill: None,
+            ci_retries: 1,
             tender: None,
             dry_run: false,
             active_secs: domain::LIVENESS_ACTIVE_SECS,
@@ -357,6 +361,9 @@ impl Config {
             );
             ensure!(g.export_secs > 0, "{path}: [grafana] export_secs must be positive");
         }
+        if let Some(s) = &self.substrate_skill {
+            ensure!(!s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c)), "{path}: substrate_skill must be a skill's name, got {s:?}");
+        }
         for kind in self.efforts.keys() {
             ensure!(domain::CrewKind::parse(kind).is_some(), "{path}: [efforts] {kind:?} is not a cog kind");
         }
@@ -371,7 +378,7 @@ impl Config {
     }
 
     pub fn rig(&self, kind: &str) -> Rig {
-        rig(&self.provider, &self.cogs, &self.providers, self.effort, &self.efforts, kind)
+        rig(&self.provider, &self.cogs, &self.providers, self.effort, &self.efforts, self.substrate_skill.as_deref(), kind)
     }
 
     /// The provider a cog of `kind` launches under, by name: `[cogs]`'s entry for it, else `provider`.
@@ -408,9 +415,14 @@ pub(crate) fn rig(
     providers: &BTreeMap<String, BTreeMap<String, String>>,
     effort: Option<Effort>,
     efforts: &BTreeMap<String, Effort>,
+    substrate_skill: Option<&str>,
     kind: &str,
 ) -> Rig {
-    Rig { env: provider_env(provider, cogs, providers, kind), effort: efforts.get(kind).copied().or(effort) }
+    let mut env = provider_env(provider, cogs, providers, kind);
+    if let Some(s) = substrate_skill.filter(|_| matches!(kind, "worker" | "sailor" | "hand")) {
+        env.push_str(&format!("FLEET_SUBSTRATE_SKILL={s} "));
+    }
+    Rig { env, effort: efforts.get(kind).copied().or(effort) }
 }
 
 fn provider_of<'a>(provider: &'a str, cogs: &'a BTreeMap<String, String>, kind: &str) -> &'a str {
@@ -587,6 +599,18 @@ mod tests {
         assert!(at("http://127.0.0.1:47796").is_ok(), "a relay on loopback");
         assert!(at("http://otel-gateway.example.internal").is_err(), "plain http leaves the host only through a relay");
         assert!(at("https://otel-gateway.example.internal/").is_err(), "no trailing slash");
+    }
+
+    #[test]
+    fn the_cogs_that_repair_ci_learn_the_projects_substrate_skill() {
+        let c: Config = toml::from_str(&format!("substrate_skill = \"ci-substrate\"\n{FORGE}{TRACKER}")).unwrap();
+        assert!(c.validate().is_ok());
+        assert_eq!(c.rig("sailor").env, "FLEET_SUBSTRATE_SKILL=ci-substrate ");
+        assert_eq!(c.rig("worker").env, "FLEET_SUBSTRATE_SKILL=ci-substrate ");
+        assert_eq!(c.rig("captain").env, "", "a captain never repairs CI");
+        let bad: Config = toml::from_str(&format!("substrate_skill = \"x; rm -rf /\"\n{FORGE}{TRACKER}")).unwrap();
+        assert!(bad.validate().is_err(), "it reaches the shell: a name only");
+        assert_eq!(Config::default().ci_retries, 1);
     }
 
     #[test]
