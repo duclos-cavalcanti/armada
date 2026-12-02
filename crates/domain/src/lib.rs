@@ -155,7 +155,7 @@ pub enum AdmiralState { Escalated }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum BoatswainState { Escalated }
+pub enum BoatswainState { Done, Escalated }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -214,7 +214,8 @@ pub enum EventKind {
     ShipOpened, ShipSynced, ShipMerged, ShipClosed,
     ShipRoundsReset, // retired with the sailor's round cap: kept to read the ledger's past events
     EscalationInspected, EscalationRuled, EscalationRecommended,
-    ConvoyOpened, ConvoyClosed, ConvoyPlanned, ConvoyGoalSet, ConvoyDelegated, ConvoyNavigated,
+    ConvoyOpened, ConvoyClosed, ConvoyPlanned, ConvoyGoalSet, ConvoyDelegated,
+    ConvoyNavigated, // retired with the navigation flag: kept to read the ledger's past events
     SessionAnchored, SessionWeighed,
     ConvoyAnchored, ConvoyWeighed,
     LookoutAnchored, LookoutWeighed,
@@ -324,8 +325,6 @@ pub struct Convoy {
     /// escalations to its captain.
     #[serde(default)]
     pub delegation: bool,
-    #[serde(default)]
-    pub navigation: bool,
 }
 
 /// The goal and every ticket it waits on, through the `board`'s blocker edges, whatever their
@@ -402,8 +401,6 @@ pub struct ConvoyView {
     pub standing: bool,
     #[serde(default)]
     pub delegation: bool,
-    #[serde(default)]
-    pub navigation: bool,
     pub tickets: Vec<ConvoyTicketView>,
 }
 
@@ -1301,11 +1298,13 @@ impl AdmiralState {
 impl BoatswainState {
     pub fn as_str(&self) -> &'static str {
         match self {
+            BoatswainState::Done => "done",
             BoatswainState::Escalated => "escalated",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s {
+            "done" => Some(Self::Done),
             "escalated" => Some(Self::Escalated),
             _ => None,
         }
@@ -1368,6 +1367,12 @@ impl CogState {
             CrewKind::Navigator => NavigatorState::parse(s).map(CogState::Navigator),
         }
     }
+    /// The states a cog may report, in the order a cog meets them.
+    pub fn names(cog: CrewKind) -> Vec<&'static str> {
+        const ALL: [&str; 12] =
+            ["started", "awaiting", "implementing", "trials", "review", "waiting", "concluded", "reviewed", "sleeping", "done", "escalated", "anchored"];
+        ALL.into_iter().filter(|s| Self::parse(cog, s).is_some()).collect()
+    }
     /// A builder's happy terminal — MR open + reviewed, ready to hand to a sailor.
     pub fn is_concluded(&self) -> bool {
         matches!(self, CogState::Worker(WorkerState::Concluded) | CogState::Hand(HandState::Concluded))
@@ -1382,6 +1387,7 @@ impl CogState {
             CogState::Sailor(SailorState::Sleeping)
                 | CogState::Captain(CaptainState::Done)
                 | CogState::Navigator(NavigatorState::Done)
+                | CogState::Boatswain(BoatswainState::Done)
                 | CogState::Lookout(LookoutState::Reviewed)
         )
     }
@@ -1845,6 +1851,17 @@ mod cog_state_tests {
         assert_eq!((s.cog(), s.as_str()), (CrewKind::Admiral, "escalated"));
         assert!(s.is_escalated() && !s.is_done() && !s.is_paused());
         assert_eq!(CogState::parse(CrewKind::Admiral, "sleeping"), None, "a sailor's word, not an admiral's");
+    }
+
+    #[test]
+    fn a_boatswain_finishes_done_and_every_cog_names_its_states() {
+        let done = CogState::parse(CrewKind::Boatswain, "done").expect("a boatswain's done");
+        assert!(done.is_done() && !done.is_escalated());
+        assert_eq!(CogState::names(CrewKind::Boatswain), ["done", "escalated"]);
+        assert_eq!(CogState::names(CrewKind::Worker), ["started", "implementing", "trials", "review", "waiting", "concluded", "escalated", "anchored"]);
+        assert_eq!(CogState::names(CrewKind::Hand), ["awaiting", "implementing", "concluded", "done", "anchored"]);
+        assert_eq!(CogState::names(CrewKind::Lookout), ["reviewed", "escalated"]);
+        assert_eq!(CogState::names(CrewKind::Sailor), ["sleeping", "escalated", "anchored"]);
     }
 }
 

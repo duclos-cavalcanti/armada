@@ -157,6 +157,44 @@ impl Ledger {
         self.latest_of(CrewKind::Navigator, "ended_at", convoy)
     }
 
+    /// The convoy moved since `since`: a ticket of it held, released, edited, re-edged, recalled or
+    /// decommissioned; a ticket added; its plan or goal set; a boatswain on one of its tickets ended.
+    /// What a navigator's next pass is due on. Its own pass's changes precede its finish, so they
+    /// never wake it.
+    pub fn convoy_changed_since(&self, convoy: &ConvoyKey, since: &str) -> Result<bool> {
+        let kinds = [
+            EventKind::TicketHeld,
+            EventKind::TicketReleased,
+            EventKind::TicketAmended,
+            EventKind::TicketBlocked,
+            EventKind::TicketUnblocked,
+            EventKind::TicketRecalled,
+            EventKind::TicketDecommissioned,
+        ]
+        .map(|k| format!("'{}'", k.as_str()))
+        .join(",");
+        let sql = format!(
+            "WITH members AS (SELECT t.key FROM tickets t LEFT JOIN convoy_members m ON m.ticket = t.key WHERE coalesce(m.convoy, t.convoy) = ?1)
+             SELECT EXISTS (SELECT 1 FROM events e WHERE e.entity_kind = ?3 AND e.entity_ref IN members AND e.kind IN ({kinds}) AND julianday(e.created_at) > julianday(?2))
+                 OR EXISTS (SELECT 1 FROM events e WHERE e.entity_kind = ?4 AND e.entity_ref = ?1 AND e.kind IN (?5, ?6) AND julianday(e.created_at) > julianday(?2))
+                 OR EXISTS (SELECT 1 FROM convoy_members WHERE convoy = ?1 AND julianday(added_at) > julianday(?2))
+                 OR EXISTS (SELECT 1 FROM sessions WHERE kind = ?7 AND ticket IN members AND julianday(ended_at) > julianday(?2))"
+        );
+        Ok(self.conn.query_row(
+            &sql,
+            params![
+                convoy.0,
+                since,
+                EntityKind::Ticket.as_str(),
+                EntityKind::Convoy.as_str(),
+                EventKind::ConvoyPlanned.as_str(),
+                EventKind::ConvoyGoalSet.as_str(),
+                CrewKind::Boatswain.as_str()
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
     fn latest_captain(&self, column: &str, convoy: &ConvoyKey) -> Result<Option<String>> {
         self.latest_of(CrewKind::Captain, column, convoy)
     }
@@ -207,10 +245,10 @@ impl Ledger {
 
     pub fn awaiting_boatswain(&self) -> Result<Vec<(TicketKey, String, u64)>> {
         let mut due = Vec::new();
-        for t in TicketRepo::board(self)?.into_iter().filter(|t| t.held) {
+        let unstarted = |t: &Ticket| matches!(t.status, None | Some(TicketStatus::Todo | TicketStatus::Blocked));
+        for t in TicketRepo::board(self)?.into_iter().filter(|t| t.held && unstarted(t)) {
             let Some((at, holds)) = self.not_ready(&t.key)? else { continue };
-            let convened = SessionRepo::for_ticket(self, &t.key)?.iter().any(|s| s.kind == CrewKind::Boatswain && after(&s.created_at, &at));
-            if !convened && holds <= GROOM_ROUNDS {
+            if holds <= GROOM_ROUNDS && !self.groomed_since(&t.key, &at)? {
                 due.push((t.key, at, holds));
             }
         }
@@ -222,14 +260,36 @@ impl Ledger {
         Ok(due)
     }
 
+    /// A boatswain since the hold at `at` is live on the ticket, or finished it (`done`). One that died
+    /// or was sunk without `done` leaves it due again.
+    fn groomed_since(&self, key: &TicketKey, at: &str) -> Result<bool> {
+        for s in SessionRepo::for_ticket(self, key)?.into_iter().filter(|s| s.kind == CrewKind::Boatswain && after(&s.created_at, at)) {
+            let done = ReportRepo::latest(self, &s.id)?.is_some_and(|r| r.state.is_done());
+            if s.ended_at.is_none() || done {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Why a ticket is held: the reason on its latest `TicketHeld` event (`""` when the hold gave
     /// none; `None` when it was never held). The hold itself is the ticket's `held` flag.
     pub fn held_reason(&self, key: &TicketKey) -> Result<Option<String>> {
+        self.reason_of(EventKind::TicketHeld, key)
+    }
+
+    /// The brief on the ticket's latest not-Ready hold: a re-hold of a held ticket carries a new one,
+    /// though it logs no `TicketHeld`.
+    pub fn not_ready_reason(&self, key: &TicketKey) -> Result<Option<String>> {
+        self.reason_of(EventKind::TicketNotReady, key)
+    }
+
+    fn reason_of(&self, kind: EventKind, key: &TicketKey) -> Result<Option<String>> {
         let payload: Option<String> = self
             .conn
             .query_row(
                 "SELECT payload_json FROM events WHERE entity_kind = ?3 AND entity_ref = ?2 AND kind = ?1 ORDER BY seq DESC LIMIT 1",
-                params![EventKind::TicketHeld.as_str(), key.0, EntityKind::Ticket.as_str()],
+                params![kind.as_str(), key.0, EntityKind::Ticket.as_str()],
                 |r| r.get(0),
             )
             .optional()?;
@@ -452,6 +512,8 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE sessions_v19 RENAME TO sessions;
     ALTER TABLE convoys ADD COLUMN navigation INTEGER NOT NULL DEFAULT 0 CHECK (navigation IN (0, 1));",
     "ALTER TABLE ship_snapshots ADD COLUMN head_changed_at TEXT;",
+    // v21: every convoy with a goal is navigated; the flag goes.
+    "ALTER TABLE convoys DROP COLUMN navigation;",
 ];
 
 /// The ledger's schema version (SQLite `user_version`): one past its last migration.
@@ -992,7 +1054,7 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "ALTER TABLE ship_snapshots DROP COLUMN total_threads; ALTER TABLE ship_snapshots DROP COLUMN blocked_by_json; \
-             ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE convoys DROP COLUMN navigation; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 1;",
+             ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 1;",
         )
         .unwrap();
         drop(conn);
@@ -1016,7 +1078,7 @@ mod tests {
         drop(Ledger::open(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE convoys DROP COLUMN navigation; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at;
+            "DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at;
              INSERT INTO convoys(key, created_at) VALUES ('PROJ-9', 't2'), ('PROJ-5', 't1'), ('PROJ-7', 't3');
              PRAGMA user_version = 10;",
         )
@@ -1054,7 +1116,7 @@ mod tests {
         let (approved, unapproved) = (ship(1, 1), ship(2, 0));
         drop(db);
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE convoys DROP COLUMN navigation; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 14;").unwrap();
+        conn.execute_batch("ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 14;").unwrap();
         drop(conn);
 
         let db = Ledger::open(&path).unwrap();
@@ -1074,7 +1136,7 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO convoys(key, created_at) VALUES ('PROJ-100', 't1');
              INSERT INTO convoy_plans(convoy, body, updated_at) VALUES ('PROJ-100', 'ship the seed', 't2');
-             ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE convoys DROP COLUMN navigation; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 7;",
+             ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 7;",
         )
         .unwrap();
         drop(conn);
@@ -1101,7 +1163,7 @@ mod tests {
         // Back to v4: the same rebuild, without the admiral kind.
         let v4 = MIGRATIONS[3].replace(",'admiral'", ""); // v5's rebuild
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {v4} ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE convoys DROP COLUMN navigation; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 4;"))
+        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {v4} ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 4;"))
             .unwrap();
         drop(conn);
 
@@ -1917,10 +1979,6 @@ fn row_to_convoy(r: &rusqlite::Row) -> rusqlite::Result<Convoy> {
             Ok(i) => r.get(i)?,
             Err(_) => false,
         },
-        navigation: match r.as_ref().column_index("navigation") {
-            Ok(i) => r.get(i)?,
-            Err(_) => false,
-        },
     })
 }
 
@@ -2116,10 +2174,6 @@ impl ConvoyRepo for Ledger {
 
     fn set_delegation(&self, key: &ConvoyKey, on: bool, at: &str) -> Result<()> {
         self.set_convoy_flag(key, "delegation", EventKind::ConvoyDelegated, on, at)
-    }
-
-    fn set_navigation(&self, key: &ConvoyKey, on: bool, at: &str) -> Result<()> {
-        self.set_convoy_flag(key, "navigation", EventKind::ConvoyNavigated, on, at)
     }
 
     fn goal(&self, key: &ConvoyKey) -> Result<Option<TicketKey>> {
@@ -2968,15 +3022,10 @@ mod repo_tests {
     }
 
     #[test]
-    fn a_navigator_charts_one_convoy_at_a_time_and_only_where_navigation_is_on() {
+    fn a_navigator_charts_one_convoy_at_a_time() {
         let db = Ledger::in_memory().unwrap();
         let k = ConvoyKey("PROJ-100".into());
         db.open(&k, None, false, "t1").unwrap();
-        assert!(!db.active().unwrap()[0].navigation, "off by default");
-        db.set_navigation(&k, true, "t2").unwrap();
-        db.set_navigation(&k, true, "t3").unwrap();
-        assert!(db.active().unwrap()[0].navigation);
-        assert_eq!(db.events_of(EventKind::ConvoyNavigated).unwrap().len(), 1, "an unchanged flag logs nothing");
 
         let navigator = Session { kind: CrewKind::Navigator, tmux_session: "navigator-PROJ-100".into(), ..captain_on("PROJ-100") };
         let id = db.start(&navigator).unwrap().expect("one per convoy");
@@ -3019,7 +3068,7 @@ mod repo_tests {
             .collect::<Vec<_>>()
             .join("\n");
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {v16} ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE convoys DROP COLUMN navigation; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 16;")).unwrap();
+        conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {v16} ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 16;")).unwrap();
         drop(conn);
 
         let db = Ledger::open(&path).unwrap();
@@ -3074,7 +3123,7 @@ mod repo_tests {
             format!("INSERT INTO inspections(session_id, reported_at, verdict, body, inspected_at) VALUES ({}, '{at}', '{v}', 'b', '{at}9');", s.0)
         };
         conn.execute_batch(&format!(
-            "DELETE FROM cases; DROP INDEX one_open_case; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE convoys DROP COLUMN navigation; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; DROP TABLE cases;
+            "DELETE FROM cases; DROP INDEX one_open_case; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; DROP TABLE cases;
              {} {} {} {} {} {} {}
              INSERT INTO reports(session_id, state, last_action, reported_at) VALUES ({}, 'escalated', 'Y?', 't3'), ({}, 'escalated', 'Z?', 't4');
              PRAGMA user_version = 8;",

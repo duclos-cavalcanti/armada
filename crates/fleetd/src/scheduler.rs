@@ -52,7 +52,7 @@ pub enum Command {
     RecordStatus { target: ControlTarget, state: CogState, last_action: Option<String>, polled: Option<domain::ShipSnapshot>, reply: UrlReply }, // → "ok", or its case's note
     Dispatch { order: Order, reply: Reply },
     LaunchHand { worktree_path: String, reply: Reply }, // ticketless operator-driven hand, no order
-    OpenConvoy { key: ConvoyKey, title: Option<String>, plan: Option<String>, goal: Option<TicketKey>, standing: bool, delegation: Option<bool>, navigation: Option<bool>, reply: UrlReply },
+    OpenConvoy { key: ConvoyKey, title: Option<String>, plan: Option<String>, goal: Option<TicketKey>, standing: bool, delegation: Option<bool>, reply: UrlReply },
     CloseConvoy { key: ConvoyKey, captain: bool, reply: Reply }, // `captain`: its own captain signs it off
     Anchor { target: ControlTarget, reply: Reply },
     Weigh { target: ControlTarget, reply: Reply },
@@ -294,10 +294,9 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
                 .map_err(|e| e.to_string());
             let _ = reply.send(res);
         }
-        Command::OpenConvoy { key, title, plan, goal, standing, delegation, navigation, reply } => {
+        Command::OpenConvoy { key, title, plan, goal, standing, delegation, reply } => {
             let res = open_convoy(ledger, tracker, &key, title.as_deref(), plan.as_deref(), goal.as_ref(), standing)
                 .and_then(|said| delegation.map_or(Ok(()), |on| ledger.set_delegation(&key, on, &now_rfc3339())).map(|()| said))
-                .and_then(|said| navigation.map_or(Ok(()), |on| ledger.set_navigation(&key, on, &now_rfc3339())).map(|()| said))
                 .map_err(|e| e.to_string());
             let _ = reply.send(res);
         }
@@ -852,8 +851,8 @@ fn settles(ledger: &Ledger, lane: Option<&Lane>, id: &ProposalId, into: Option<&
     let c = &l.convoy;
     let p = open_proposal(ledger, id)?;
     if l.by == CrewKind::Navigator {
-        let on = ConvoyRepo::active(ledger)?.iter().any(|v| &v.key == c && v.navigation);
-        anyhow::ensure!(on, "convoy {} isn't navigated: its proposals are the operator's", c.0);
+        let on = ConvoyRepo::active(ledger)?.iter().any(|v| &v.key == c && v.goal.is_some() && !v.standing);
+        anyhow::ensure!(on, "convoy {} has no navigator: its proposals are the operator's", c.0);
         let raised_here = p.from_ticket.as_ref().is_some_and(|f| in_convoy(ledger, c, f).is_ok());
         anyhow::ensure!(raised_here || p.proposed.convoy() == Some(c), "proposal {} isn't convoy {}'s: neither raised from its tickets nor bound for it", id.0, c.0);
         let target = into.or(p.proposed.convoy()).unwrap_or(c);
@@ -960,6 +959,9 @@ fn file_amendment(ledger: &Ledger, tracker: &dyn Tracker, from: TicketKey, ticke
 fn edit_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, description: &str, amend: Option<&Amend>, amendment: Option<&AmendmentId>) -> Result<()> {
     let applying = amendment.map(|id| open_amendment_on(ledger, id, ticket)).transpose()?;
     match amend {
+        Some(a) if a.by == CrewKind::Navigator => {
+            bail!("a navigator never edits a ticket's text: hold it not-Ready with a brief (fleetc anchor {} --not-ready --reason \"<the brief>\"), and its boatswain grooms it", ticket.0)
+        }
         Some(a) => {
             match &applying {
                 Some(asked) => amendable(ledger, tracker, &a.captain, asked)?,
@@ -1337,9 +1339,8 @@ pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: boo
             confirmed,
         });
     }
-    let (standing, delegation, navigation) =
-        ConvoyRepo::active(ledger)?.iter().find(|c| &c.key == convoy).map_or((false, false, false), |c| (c.standing, c.delegation, c.navigation));
-    Ok(ConvoyView { convoy: convoy.clone(), plan: ConvoyRepo::plan(ledger, convoy)?, goal, standing, delegation, navigation, tickets })
+    let (standing, delegation) = ConvoyRepo::active(ledger)?.iter().find(|c| &c.key == convoy).map_or((false, false), |c| (c.standing, c.delegation));
+    Ok(ConvoyView { convoy: convoy.clone(), plan: ConvoyRepo::plan(ledger, convoy)?, goal, standing, delegation, tickets })
 }
 
 /// Compose a cog's work-packet from the ledger: its dispatch order, its open ship + the ship's
@@ -2161,19 +2162,31 @@ mod tests {
     }
 
     #[test]
+    fn a_navigator_never_edits_a_tickets_text() {
+        let db = Ledger::in_memory().unwrap();
+        let c9 = ConvoyKey("PROJ-9".into());
+        let tracker = FakeTracker::new(vec![TrackerTicket { convoy: Some(c9.clone()), ..tt("PROJ-1", TicketStatus::Todo) }]);
+        sync::sync_board(&db, &tracker, "now").unwrap();
+        let amend = Amend { captain: c9, why: "AC4 narrowed".into(), case: None, by: CrewKind::Navigator };
+        let refused = edit_ticket(&db, &tracker, &TicketKey("PROJ-1".into()), "new text", Some(&amend), None).unwrap_err();
+        assert!(refused.to_string().contains("--not-ready"), "{refused}");
+        assert!(db.events_of(EventKind::TicketAmended).unwrap().is_empty());
+    }
+
+    #[test]
     fn an_amendment_records_its_whole_diff_and_comments_one_that_fits() {
         let db = Ledger::in_memory().unwrap();
         let c9 = ConvoyKey("PROJ-9".into());
         let tracker = FakeTracker::new(vec![TrackerTicket { convoy: Some(c9.clone()), ..tt("PROJ-1", TicketStatus::Todo) }]);
         sync::sync_board(&db, &tracker, "now").unwrap();
         let one = TicketKey("PROJ-1".into());
-        let amend = Amend { captain: c9, why: "AC4 narrowed to live mode".into(), case: None, by: CrewKind::Navigator };
+        let amend = Amend { captain: c9, why: "AC4 narrowed to live mode".into(), case: None, by: CrewKind::Captain };
         let long: String = (0..4000).map(|i| format!("- AC line {i}\n")).collect();
         amend_ticket(&db, &tracker, &one, &long, &amend).unwrap();
 
         let (_, note) = tracker.comments.borrow()[0].clone();
         assert!(note.chars().count() <= COMMENT_CHARS, "fits one comment: {}", note.chars().count());
-        assert!(note.starts_with("Amended by the navigator of convoy PROJ-9: AC4 narrowed") && note.ends_with("ticket_amended event)"), "{}", &note[note.len() - 80..]);
+        assert!(note.starts_with("Amended by the captain of convoy PROJ-9: AC4 narrowed") && note.ends_with("ticket_amended event)"), "{}", &note[note.len() - 80..]);
         let events = db.events_of(EventKind::TicketAmended).unwrap();
         let diff = events[0].payload["diff"].as_str().unwrap();
         assert!(diff.contains("+- AC line 3999"), "the ledger keeps it whole");
@@ -2181,7 +2194,7 @@ mod tests {
     }
 
     #[test]
-    fn a_navigator_settles_its_navigated_convoys_proposals_into_it_and_says_why() {
+    fn a_navigator_settles_its_convoys_proposals_into_it_and_says_why() {
         let db = Ledger::in_memory().unwrap();
         let (c9, c8) = (ConvoyKey("PROJ-9".into()), ConvoyKey("PROJ-8".into()));
         db.open(&c9, None, false, "t1").unwrap();
@@ -2195,8 +2208,8 @@ mod tests {
         let elsewhere = propose(&db, &tracker, Some(TicketKey("PROJ-2".into())), existing(None)).unwrap().0;
         let nav = Lane { convoy: c9.clone(), why: "side work, off the path".into(), by: CrewKind::Navigator };
 
-        assert!(settles(&db, Some(&nav), &raised, Some(&c9)).unwrap_err().to_string().contains("isn't navigated"), "navigation is its mandate");
-        db.set_navigation(&c9, true, "t2").unwrap();
+        assert!(settles(&db, Some(&nav), &raised, Some(&c9)).unwrap_err().to_string().contains("has no navigator"), "a goal is its mandate");
+        db.set_goal(&c9, &TicketKey("PROJ-1".into()), "t2").unwrap();
         assert!(settles(&db, Some(&nav), &raised, Some(&c9)).is_ok(), "raised from its ticket, undelegated too");
         assert!(settles(&db, Some(&nav), &bound, Some(&c9)).is_ok(), "bound for it");
         assert!(settles(&db, Some(&nav), &elsewhere, Some(&c9)).is_err(), "another convoy's");

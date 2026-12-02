@@ -220,7 +220,7 @@ fn handle_status(request: &str, cmds: &Sender<Command>, reader: &Reader) -> Stri
     let state = match CogState::parse(target.kind(), &dto.state) {
         Some(s) => s,
         None => {
-            let msg = format!("invalid state '{}' for cog '{cog}'", dto.state);
+            let msg = format!("invalid state '{}' for cog '{cog}': one of {}", dto.state, CogState::names(target.kind()).join(", "));
             return http_response("400 Bad Request", "text/plain", &msg);
         }
     };
@@ -352,7 +352,7 @@ fn handle_convoy(request: &str, cmds: &Sender<Command>, open: bool) -> String {
         Err(e) => return http_response("400 Bad Request", "text/plain", &e.to_string()),
     };
     if open {
-        return relay(cmds, |reply| Command::OpenConvoy { key, title: dto.title, plan: dto.plan, goal, standing: dto.standing, delegation: dto.delegation, navigation: dto.navigation, reply });
+        return relay(cmds, |reply| Command::OpenConvoy { key, title: dto.title, plan: dto.plan, goal, standing: dto.standing, delegation: dto.delegation, reply });
     }
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     if cmds.send(Command::CloseConvoy { key, captain: dto.captain, reply: reply_tx }).is_err() {
@@ -567,7 +567,7 @@ fn ci_job_candidates(ledger: &Ledger, iid: i64) -> Result<Vec<domain::Ship>> {
             out.push(ship);
         }
     }
-    out.sort_by(|a, b| b.iid.cmp(&a.iid));
+    out.sort_by_key(|s| std::cmp::Reverse(s.iid));
     Ok(out)
 }
 

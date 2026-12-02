@@ -460,7 +460,7 @@ fn convoy_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
     ])
 }
 
-/// Navigators · a navigated convoy: its navigator, when its last pass launched, and its critical
+/// Navigators · a convoy with a goal: its navigator, when its last pass launched, and its critical
 /// path (`open/total`), how many path tickets are held, and the proposals naming it.
 fn navigator_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
     let is_open = |t: &&&Ticket| !matches!(t.status, Some(domain::TicketStatus::Done) | Some(domain::TicketStatus::Cancelled));

@@ -68,8 +68,7 @@ CREATE TABLE IF NOT EXISTS convoys (
     no          INTEGER,                              -- its short number (#N): in opening order, never reused
     goal        TEXT REFERENCES tickets(key),         -- the ticket whose Done proves its outcome; NULL = no critical path
     standing    INTEGER NOT NULL DEFAULT 0 CHECK (standing IN (0, 1)),  -- 1 = fleet-wide work, never delivered
-    delegation  INTEGER NOT NULL DEFAULT 0 CHECK (delegation IN (0, 1)),  -- 1 = its captain rules its escalations
-    navigation  INTEGER NOT NULL DEFAULT 0 CHECK (navigation IN (0, 1))   -- 1 = a navigator keeps its critical path groomed
+    delegation  INTEGER NOT NULL DEFAULT 0 CHECK (delegation IN (0, 1))   -- 1 = its captain rules its escalations
 );
 CREATE UNIQUE INDEX IF NOT EXISTS convoy_no ON convoys(no);
 

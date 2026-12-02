@@ -339,24 +339,25 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
         }
     }
 
-    // NAVIGATOR — a navigated convoy (`convoy open --navigation on`) with a goal gets one, cold-looped
-    // like its captain: a pass over the critical path every `navigator_sleep_secs` from its last
-    // finish. STAND DOWN one that reported `done`, died, or whose convoy is no longer navigated;
-    // an escalated one waits in its pane for the operator. An operator anchor holds it.
+    // NAVIGATOR — every convoy with a goal, under way and not standing, gets one: a pass over its
+    // critical path once the convoy moved since its last finish (`convoy_changed_since`), and has
+    // rested `navigator_sleep_secs` since. STAND DOWN one that reported `done`, died, or whose convoy
+    // is no longer navigable; an escalated one waits in its pane. An operator anchor holds it.
+    let navigable = |c: &domain::Convoy| c.goal.is_some() && c.anchored_at.is_none() && !c.standing;
     let mut charted = Vec::new();
     for cog in cogs {
         if cog.session.kind != CrewKind::Navigator || cog.session.ended_at.is_some() {
             continue;
         }
         let Some(convoy) = &cog.session.convoy else { continue };
-        let navigated = active.iter().any(|c| &c.key == convoy && c.navigation);
+        let navigated = active.iter().any(|c| &c.key == convoy && navigable(c));
         let done = ReportRepo::latest(ledger, &cog.session.id)?.is_some_and(|r| r.state.is_done());
         if cog.session.anchored_at.is_none() && (done || cog.liveness == Liveness::Dead || !navigated) {
             actions.push(Action::StandDownNavigator { convoy: convoy.0.clone() });
             charted.push(convoy);
         }
     }
-    for convoy in active.iter().filter(|c| c.navigation && c.goal.is_some() && c.anchored_at.is_none() && !c.standing) {
+    for convoy in active.iter().filter(|c| navigable(c)) {
         let live = charted.contains(&&convoy.key)
             || cogs.iter().any(|c| {
                 c.session.kind == CrewKind::Navigator
@@ -364,7 +365,12 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
                     && c.liveness != Liveness::Dead
                     && c.session.convoy.as_ref() == Some(&convoy.key)
             });
-        if !live && rested(ledger.last_navigator_finish(&convoy.key)?.as_deref(), navigator_sleep_secs) {
+        let finished = ledger.last_navigator_finish(&convoy.key)?;
+        let moved = match finished.as_deref() {
+            Some(at) => ledger.convoy_changed_since(&convoy.key, at)?,
+            None => true,
+        };
+        if !live && moved && rested(finished.as_deref(), navigator_sleep_secs) {
             actions.push(Action::LaunchNavigator { convoy: convoy.key.0.clone() });
         }
     }
@@ -435,7 +441,9 @@ pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Res
         }
         let Some(tkey) = &cog.session.ticket else { continue };
         let grooming = ledger.not_ready(tkey)?.is_some_and(|(at, _)| domain::after(&cog.session.created_at, &at));
-        if cog.liveness == Liveness::Dead || !grooming {
+        let open = TicketRepo::get(ledger, tkey)?.is_some_and(|t| !matches!(t.status, Some(TicketStatus::Done | TicketStatus::Cancelled)));
+        let done = ReportRepo::latest(ledger, &cog.session.id)?.is_some_and(|r| r.state.is_done());
+        if cog.liveness == Liveness::Dead || !grooming || !open || done {
             actions.push(Action::StandDown { ticket: tkey.0.clone(), kind: CrewKind::Boatswain.as_str().into() });
         } else {
             seated += 1;
@@ -1874,8 +1882,8 @@ fn launch_boatswain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, ti
         Some(id) => id,
         None => return Ok(()),
     };
-    let why = ledger.held_reason(&TicketKey(ticket.to_string()))?.unwrap_or_default();
-    let order = format!("Groom {ticket} to Ready: its captain held it as not Ready ({why}). Fix it, judge it by the captain's bar, then weigh it back.");
+    let why = ledger.not_ready_reason(&TicketKey(ticket.to_string()))?.unwrap_or_default();
+    let order = format!("Groom {ticket} to Ready, to its brief: {why}. Then weigh it back, or leave it held, and report done.");
     let order = order.replace('\'', r"'\''");
     let cmd = format!("{}{}{} -- '{order}'", rig.env, skill_env(skills), launch_cmd("boatswain", Launch::Fresh(&hid), rig.effort));
     host.spawn(&tmux_session, Path::new(project), &cmd)?;
@@ -4776,8 +4784,9 @@ mod tests {
 
     fn not_ready(db: &Ledger, key: &str, at: &str) {
         let k = TicketKey(key.into());
-        TicketRepo::set_held(db, &k, true, Some("AC-GAP: AC2 doesn't say what 'done' is"), at).unwrap();
-        db.append(at, EventKind::TicketNotReady, EntityKind::Ticket, key, &serde_json::json!({})).unwrap();
+        let why = "AC-GAP: AC2 doesn't say what 'done' is";
+        TicketRepo::set_held(db, &k, true, Some(why), at).unwrap();
+        db.append(at, EventKind::TicketNotReady, EntityKind::Ticket, key, &serde_json::json!({ "reason": why })).unwrap();
     }
 
     #[test]
@@ -4840,6 +4849,48 @@ mod tests {
     }
 
     #[test]
+    fn a_boatswain_that_reports_done_stands_down_and_leaves_its_hold_to_the_navigator() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::Todo, false, vec![]);
+        not_ready(&db, "PROJ-1", "2026-01-01T00:01:00Z");
+        let b = boatswain(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Active);
+        let state = CogState::Boatswain(domain::BoatswainState::Done);
+        ReportRepo::record(&db, &Report { session: b.session.id.clone(), state, last_action: Some("left held: the brief drops the AC proving the goal".into()), reported_at: "2026-01-01T00:03:00Z".into() }).unwrap();
+        let levers = Levers { boatswains: 3, ..LIVE };
+        assert_eq!(plan(&db, std::slice::from_ref(&b), true, &levers).unwrap(), [Action::StandDown { ticket: "PROJ-1".into(), kind: "boatswain".into() }], "done, though still held");
+        SessionRepo::end(&db, &b.session.id, "2026-01-01T00:04:00Z").unwrap();
+        assert!(convened(plan(&db, &[], true, &levers).unwrap()).is_empty(), "its hold is groomed: never convened again on it");
+    }
+
+    #[test]
+    fn a_boatswain_sunk_without_done_leaves_its_ticket_due_again() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::Todo, false, vec![]);
+        not_ready(&db, "PROJ-1", "2026-01-01T00:01:00Z");
+        let b = boatswain(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Active);
+        let state = CogState::Boatswain(domain::BoatswainState::Escalated);
+        ReportRepo::record(&db, &Report { session: b.session.id.clone(), state, last_action: None, reported_at: "2026-01-01T00:03:00Z".into() }).unwrap();
+        SessionRepo::end(&db, &b.session.id, "2026-01-01T00:04:00Z").unwrap();
+        assert_eq!(convened(plan(&db, &[], true, &Levers { boatswains: 3, ..LIVE }).unwrap()), ["PROJ-1"], "groomed fresh");
+    }
+
+    #[test]
+    fn a_closed_ticket_gets_no_boatswain_and_stands_its_boatswain_down() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::Cancelled, false, vec![]);
+        ticket(&db, "PROJ-2", TicketStatus::Todo, false, vec![]);
+        ticket(&db, "PROJ-3", TicketStatus::InProgress, false, vec![]);
+        for key in ["PROJ-1", "PROJ-2", "PROJ-3"] {
+            not_ready(&db, key, "2026-01-01T00:01:00Z");
+        }
+        let levers = Levers { boatswains: 3, ..LIVE };
+        assert_eq!(convened(plan(&db, &[], true, &levers).unwrap()), ["PROJ-2"], "a cancelled ticket isn't groomed, nor one under an MR");
+        let b = boatswain(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Active);
+        let down = plan(&db, &[b], true, &levers).unwrap();
+        assert!(down.contains(&Action::StandDown { ticket: "PROJ-1".into(), kind: "boatswain".into() }), "{down:?}");
+    }
+
+    #[test]
     fn an_admiral_left_from_before_is_never_healed_only_stood_down_once_dead() {
         let db = db();
         let w = judged(&db, "PROJ-1", Verdict::Confirm, "2026-01-01T00:01:00Z");
@@ -4888,7 +4939,7 @@ mod tests {
         let (name, cwd, cmd) = host.spawned.borrow()[0].clone();
         assert_eq!((name.as_str(), cwd.as_str()), ("boatswain-PROJ-1", "/project"));
         assert!(cmd.starts_with("FLEET_GROOM_SKILL=groom-ticket FLEET_ASSESS_SKILL=assess-ticket claude "), "the project's skills ride in: {cmd}");
-        assert!(cmd.contains("--agent boatswain -- 'Groom PROJ-1 to Ready: its captain held it as not Ready (AC-GAP: AC2 doesn'\\''t say"), "{cmd}");
+        assert!(cmd.contains("--agent boatswain -- 'Groom PROJ-1 to Ready, to its brief: AC-GAP: AC2 doesn'\\''t say"), "{cmd}");
         assert!(!cmd.contains("FLEET_TICKET"), "a boatswain keeps the operator's verbs: {cmd}");
         let live = SessionRepo::live(&db).unwrap();
         assert!(live.iter().any(|s| s.kind == CrewKind::Boatswain && s.ticket == Some(TicketKey("PROJ-1".into()))));
@@ -4944,15 +4995,20 @@ mod tests {
         assert!(spawned[0].2.starts_with("FLEET_CONVOY=PROJ-100 claude --effort xhigh --session-id "), "{}", spawned[0].2);
     }
 
-    fn navigated(db: &Ledger, on: bool, goal: bool) -> ConvoyKey {
+    fn navigated(db: &Ledger, goal: bool, standing: bool) -> ConvoyKey {
         let c = ConvoyKey("PROJ-100".into());
-        db.open(&c, None, false, "t1").unwrap();
+        db.open(&c, None, standing, "t1").unwrap();
         convoy_ticket(db, "PROJ-1", "PROJ-100", TicketStatus::InProgress);
         if goal {
             db.set_goal(&c, &TicketKey("PROJ-1".into()), "t1").unwrap();
         }
-        db.set_navigation(&c, on, "t1").unwrap();
         c
+    }
+
+    fn navigator_pass(db: &Ledger, ended: &str) {
+        let pass = Session { kind: CrewKind::Navigator, tmux_session: "navigator-PROJ-100".into(), ..captain_cog("PROJ-100").session };
+        let id = SessionRepo::start(db, &pass).unwrap().expect("session start");
+        SessionRepo::end(db, &id, ended).unwrap();
     }
 
     fn navigator_cogs(plan: Vec<Action>) -> Vec<Action> {
@@ -4960,30 +5016,61 @@ mod tests {
     }
 
     #[test]
-    fn a_navigator_charts_only_a_navigated_convoy_with_a_goal_and_rests_between_passes() {
+    fn every_convoy_with_a_goal_has_a_navigator_but_a_standing_or_anchored_one() {
         let launch = vec![Action::LaunchNavigator { convoy: "PROJ-100".into() }];
-        for (on, goal) in [(false, true), (true, false)] {
+        for (goal, standing) in [(false, false), (true, true)] {
             let db = db();
-            navigated(&db, on, goal);
-            assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "navigation {on}, goal {goal}: none");
+            navigated(&db, goal, standing);
+            assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "goal {goal}, standing {standing}: none");
         }
         let db = db();
-        let c = navigated(&db, true, true);
-        assert_eq!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()), launch, "off by default, on by the switch");
-
-        let pass = Session { kind: CrewKind::Navigator, tmux_session: "navigator-PROJ-100".into(), ..captain_cog("PROJ-100").session };
-        let id = SessionRepo::start(&db, &pass).unwrap().expect("session start");
-        SessionRepo::end(&db, &id, &now_rfc3339()).unwrap();
-        let rest = Levers { navigator_sleep_secs: 3600, ..LIVE };
-        assert!(navigator_cogs(plan(&db, &[], true, &rest).unwrap()).is_empty(), "resting after its pass");
+        let c = navigated(&db, true, false);
+        assert_eq!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()), launch, "no pass yet: due");
         ConvoyRepo::anchor(&db, &c, "t2").unwrap();
         assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "an anchored convoy holds it");
     }
 
     #[test]
-    fn a_navigator_stands_down_when_done_dead_or_switched_off_but_waits_escalated() {
+    fn a_navigator_passes_again_only_once_its_convoy_moved_and_it_rested() {
+        let launch = vec![Action::LaunchNavigator { convoy: "PROJ-100".into() }];
         let db = db();
-        let c = navigated(&db, true, true);
+        navigated(&db, true, false);
+        convoy_ticket(&db, "PROJ-2", "PROJ-100", TicketStatus::Todo);
+        navigator_pass(&db, "2026-01-01T00:10:00Z");
+        assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "nothing moved since its pass: idle");
+
+        TicketRepo::set_held(&db, &TicketKey("PROJ-2".into()), true, Some("not Ready"), "2026-01-01T00:05:00Z").unwrap();
+        assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "a hold before its finish was its own pass's");
+        TicketRepo::set_held(&db, &TicketKey("PROJ-2".into()), false, None, "2026-01-01T00:20:00Z").unwrap();
+        assert_eq!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()), launch, "a weigh since: due");
+        let rest = Levers { navigator_sleep_secs: 3600, ..LIVE };
+        navigator_pass(&db, &now_rfc3339());
+        TicketRepo::set_held(&db, &TicketKey("PROJ-2".into()), true, Some("not Ready"), "2999-01-01T00:00:00Z").unwrap();
+        assert!(navigator_cogs(plan(&db, &[], true, &rest).unwrap()).is_empty(), "moved, but resting after its pass");
+        assert_eq!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()), launch, "moved and rested");
+
+    }
+
+    #[test]
+    fn a_boatswain_finishing_on_a_convoys_ticket_makes_its_navigator_due() {
+        let db = db();
+        navigated(&db, true, false);
+        navigator_pass(&db, "2026-01-01T00:10:00Z");
+        convoy_ticket(&db, "PROJ-3", "PROJ-100", TicketStatus::Todo);
+        let b = boatswain(&db, "PROJ-3", "2026-01-01T00:11:00Z", Liveness::Active);
+        assert!(navigator_cogs(plan(&db, std::slice::from_ref(&b), true, &LIVE).unwrap()).is_empty(), "a boatswain grooming: not yet");
+        SessionRepo::end(&db, &b.session.id, "2026-01-01T00:12:00Z").unwrap();
+        assert_eq!(
+            navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()),
+            [Action::LaunchNavigator { convoy: "PROJ-100".into() }],
+            "its boatswain finished: the path is re-checked"
+        );
+    }
+
+    #[test]
+    fn a_navigator_stands_down_when_done_or_dead_but_waits_escalated() {
+        let db = db();
+        let c = navigated(&db, true, false);
         let pass = Session { kind: CrewKind::Navigator, tmux_session: "navigator-PROJ-100".into(), ..captain_cog("PROJ-100").session };
         let id = SessionRepo::start(&db, &pass).unwrap().expect("session start");
         let cog = |liveness| Cog { session: Session { id: id.clone(), ..pass.clone() }, liveness };
@@ -4997,14 +5084,14 @@ mod tests {
         report(domain::NavigatorState::Done);
         assert_eq!(navigator_cogs(plan(&db, &[cog(Liveness::Active)], true, &LIVE).unwrap()), down, "done");
         report(domain::NavigatorState::Escalated);
-        db.set_navigation(&c, false, "t2").unwrap();
-        assert_eq!(navigator_cogs(plan(&db, &[cog(Liveness::Active)], true, &LIVE).unwrap()), down, "switched off");
+        ConvoyRepo::anchor(&db, &c, "t2").unwrap();
+        assert_eq!(navigator_cogs(plan(&db, &[cog(Liveness::Active)], true, &LIVE).unwrap()), down, "its convoy anchored");
     }
 
     #[test]
     fn a_navigator_launches_in_the_project_with_its_convoy_its_kind_and_the_projects_skills() {
         let db = db();
-        navigated(&db, true, true);
+        navigated(&db, true, false);
         let host = FakeHost::new();
         let levers = Levers { path_skill: Some("assess-epic".into()), groom_skill: Some("groom-ticket".into()), ..LIVE };
         execute(&Action::LaunchNavigator { convoy: "PROJ-100".into() }, &db, &FakeTracker::new(), &host, &FakeForge::new(), "/project", &levers).unwrap();

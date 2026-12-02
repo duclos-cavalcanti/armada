@@ -32,7 +32,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc status   --cog <kind> [--ticket <KEY-N>|--convoy <KEY>] --state <state> [--last-action <text>]\n  \
      fleetc dispatch --ticket <KEY-N> --ac <summary> [--hand] [--fork-from <ref>] [--worktree <path>] [--park-at <where>]\n  \
      fleetc hand     [--worktree <path>]   (ticketless operator-driven hand in a worktree; defaults to cwd)\n  \
-     fleetc convoy   open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] [--navigation on|off] | close [<KEY>]   (the plan ties its tickets together; the goal proves its outcome, and its critical path is all it waits on; standing: fleet-wide work, never delivered; delegation: its captain rules each confirmed escalation, referring to you only what has no way out; navigation: a navigator keeps its critical path groomed, a pass every navigator_sleep_secs; re-opening keeps what you leave out; a teammate's ticket in the epic is an ally: never dispatched, still a blocker)\n  \
+     fleetc convoy   open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] | close [<KEY>]   (the plan ties its tickets together; the goal proves its outcome, and its critical path is all it waits on; standing: fleet-wide work, never delivered; delegation: its captain rules each confirmed escalation, referring to you only what has no way out; a convoy with a goal, under way and not standing, has a navigator, which keeps its critical path groomed; re-opening keeps what you leave out; a teammate's ticket in the epic is an ally: never dispatched, still a blocker)\n  \
      fleetc convoy   add <KEY> <KEY-N> [--hand] | remove <KEY> <KEY-N>   (a ticket joins the convoy — its only one, for a hand with --hand — or an added one leaves; only one that's yours or nobody's, assigned to you: a teammate's is refused NOT-OURS)\n  \
      fleetc convoy   list | plan [<KEY>] [--history]   (the active convoys + their open tickets | a convoy's plan; --history: each change as a diff)\n  \
      fleetc anchor   <KEY-N> [--reason <why>] [--not-ready]   (hold everything on it: off the frontier, its cogs stopped, its MR disarmed + drafted; --not-ready: a captain's Ready check failed it, and a boatswain is convened to groom it)\n  \
@@ -193,7 +193,7 @@ fn status(args: &[String]) -> Result<()> {
     let target = wire::CogTarget { cog: kind.as_str().into(), ticket, convoy, iid };
     validate_cog_target(&target, "status")?;
     let parsed = CogState::parse(kind, &state)
-        .ok_or_else(|| anyhow!("invalid state '{state}' for cog '{cog}'"))?;
+        .ok_or_else(|| anyhow!("invalid state '{state}' for cog '{cog}': one of {}", CogState::names(kind).join(", ")))?;
 
     // An escalation's reply says what it did to the cog's case: print it, so the cog knows to wait.
     let report = wire::StatusReport { target, state: parsed.as_str().into(), last_action };
@@ -282,7 +282,7 @@ fn on_off(v: &str, flag: &str) -> Result<bool> {
 fn convoy(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("open") => {
-            let (mut key, mut title, mut plan, mut goal, mut standing, mut delegation, mut navigation) = (None, None, None, None, false, None, None);
+            let (mut key, mut title, mut plan, mut goal, mut standing, mut delegation) = (None, None, None, None, false, None);
             let mut it = args[1..].iter();
             while let Some(a) = it.next() {
                 let mut take = || it.next().cloned().ok_or_else(|| anyhow!("{a} needs a value"));
@@ -292,18 +292,17 @@ fn convoy(args: &[String]) -> Result<()> {
                     "--goal" => goal = Some(ticket_key(&take()?, "convoy open --goal")?),
                     "--standing" => standing = true,
                     "--delegation" => delegation = Some(on_off(&take()?, "--delegation")?),
-                    "--navigation" => navigation = Some(on_off(&take()?, "--navigation")?),
                     other => key = Some(other.to_string()),
                 }
             }
             let key = convoy_key(&key.ok_or_else(|| anyhow!("convoy open needs <KEY>"))?, "convoy open")?;
-            post_and_print("/convoy-open", &wire::ConvoyCmd { key, title, plan, goal, standing, delegation, navigation, captain: false })
+            post_and_print("/convoy-open", &wire::ConvoyCmd { key, title, plan, goal, standing, delegation, captain: false })
         }
         Some("close") => {
             let key = args.get(1).cloned().or_else(|| own("FLEET_CONVOY")).ok_or_else(|| anyhow!("convoy close needs <KEY>"))?;
             let key = convoy_key(&key, "convoy close")?;
             let captain = captain_convoy().is_some();
-            submit("/convoy-close", &wire::ConvoyCmd { key, title: None, plan: None, goal: None, standing: false, delegation: None, navigation: None, captain })
+            submit("/convoy-close", &wire::ConvoyCmd { key, title: None, plan: None, goal: None, standing: false, delegation: None, captain })
         }
         Some(verb @ ("add" | "remove")) => {
             let hand = verb == "add" && args.iter().any(|a| a == "--hand");
@@ -319,7 +318,7 @@ fn convoy(args: &[String]) -> Result<()> {
             let key = args[1..].iter().find(|a| *a != "--history").cloned().or_else(|| own("FLEET_CONVOY"));
             convoy_plan(&convoy_key(&key.ok_or_else(|| anyhow!("convoy plan needs <KEY>"))?, "convoy plan")?, history)
         }
-        _ => bail!("usage: fleetc convoy open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] [--navigation on|off] | close [<KEY>] | add <KEY> <KEY-N> [--hand] | remove <KEY> <KEY-N> | list | plan [<KEY>] [--history]"),
+        _ => bail!("usage: fleetc convoy open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] | close [<KEY>] | add <KEY> <KEY-N> [--hand] | remove <KEY> <KEY-N> | list | plan [<KEY>] [--history]"),
     }
 }
 
@@ -340,7 +339,7 @@ fn convoy_list() -> Result<()> {
                 })
                 .collect();
             let title = c.title.unwrap_or_default();
-            let marks: String = [(c.standing, " (standing)"), (c.delegation, " (delegated)"), (c.navigation, " (navigated)")].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
+            let marks: String = [(c.standing, " (standing)"), (c.delegation, " (delegated)"), (c.goal.is_some() && !c.standing && c.anchored_at.is_none(), " (navigated)")].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
             (c.no, c.key.0, format!("{title}{marks}"), tickets)
         })
         .collect();
@@ -920,9 +919,6 @@ fn render_convoy_table(json: &str) -> Result<String> {
     }
     if v["delegation"] == true {
         out.insert_str(0, "delegated: its captain rules its confirmed escalations\n");
-    }
-    if v["navigation"] == true {
-        out.insert_str(0, "navigated: a navigator keeps its critical path groomed\n");
     }
     out += &format!("{:<12} {:<12} {:<8} {:<10} {:<8} {:<8} {}\n", "TICKET", "STATUS", "CLASS", "DISPATCH", "COG", "SHIP", "WAITING");
     for t in tickets {
@@ -2435,7 +2431,7 @@ mod tests {
         let export = root.join("snapshot.db");
         ledger::snapshot(&p.ledger(), &export.to_string_lossy()).unwrap();
         let v1 = "ALTER TABLE ship_snapshots DROP COLUMN total_threads; ALTER TABLE ship_snapshots DROP COLUMN blocked_by_json; \
-                  ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE convoys DROP COLUMN navigation; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 1;";
+                  ALTER TABLE ships DROP COLUMN rounds; ALTER TABLE inspections DROP COLUMN case_id; ALTER TABLE ship_snapshots DROP COLUMN threads_changed_at; DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 1;";
         assert!(std::process::Command::new("sqlite3").arg(&export).arg(v1).status().unwrap().success());
 
         import_into(&p, &export).unwrap();

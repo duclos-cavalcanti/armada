@@ -97,7 +97,8 @@ hand's).
 3. **BLOCKED, UNCLEAR, INVARIANT-GAP or AC-GAP** → **anchor it**, don't dispatch guesswork:
    `fleetc anchor <TICKET> --not-ready --reason "<VERDICT>: <the findings, tersely>"`. The anchor
    drops the ticket off the frontier, and `--not-ready` sends it to a boatswain: fleetd convenes one
-   with your verdict, which grooms the ticket and weighs it back for your next pass. If `fleetc
+   with your verdict as its brief, which grooms the ticket and weighs it back for your next pass;
+   the convoy's navigator, if it has one, re-checks the path once it's done. If `fleetc
    anchor` fails, it says which step didn't happen.
 4. **Refused `NOT-OURS`** → a teammate holds it (assigned to them, or their MR open on it), and the
    fleet takes on only a ticket that's ours or nobody's. Leave it, never anchor it (that would

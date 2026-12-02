@@ -409,7 +409,7 @@ impl Fleet {
     }
 
     pub fn navigated(&self) -> impl Iterator<Item = &Convoy> {
-        self.convoys.iter().filter(|c| c.navigation || self.navigator_of(&c.key).is_some())
+        self.convoys.iter().filter(|c| (c.goal.is_some() && !c.standing) || self.navigator_of(&c.key).is_some())
     }
 
     pub fn path_of(&self, convoy: &domain::ConvoyKey) -> Vec<&Ticket> {
@@ -564,7 +564,6 @@ mod tests {
             goal: None,
             standing: false,
             delegation: false,
-            navigation: false,
         }
     }
 
