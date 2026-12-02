@@ -151,8 +151,8 @@ make run FLEET_PROJECT=$NAME        # in a tmux pane
 ```
 
 And remind them: if the harness profile's auto-mode context doesn't yet name this repo as
-trusted infrastructure, add it to their profile (`harness/profiles/<name>.json`) and re-apply
-it themselves (`harness/apply.sh …`) — the cogs' pushes and PRs may be blocked otherwise.
+trusted infrastructure, add it to their profile (`harness/profile.json`) and re-run
+`make install` themselves — the cogs' pushes and PRs may be blocked otherwise.
 
 ## Boundaries
 

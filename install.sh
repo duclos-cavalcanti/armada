@@ -6,7 +6,8 @@
 # harness-neutral, and are COPIED into whichever provider you name (claude default; pi,
 # gpt, … → ~/.<harness>): an edit in the repo reaches the fleet only on the next install, the
 # deploy. For the CLAUDE harness only, it additionally stows (links) the loose Claude config
-# (.claude/*) into ~/.claude. The fleet's state isn't installed: each
+# (.claude/*) into ~/.claude and writes its settings.json there, the deployment's profile
+# (harness/profile.json) merged over the repo's. The fleet's state isn't installed: each
 # project keeps its own, in projects/<name>/.fleet/ (fleetd creates it on first run).
 #
 # Usage:
@@ -25,9 +26,10 @@
 #   <harness-home>/.armada-manifest names every path copied: uninstall, and the next install,
 #   remove exactly those. A path there that isn't the kit's is never replaced.
 #   CLAUDE HARNESS ONLY, additionally:
-#   .claude/*          → ~/.claude/   (loose config: CLAUDE.md, settings.json,
-#                        keybindings.json, scripts/; agent-memory/ + settings.local.json
-#                        are never stowed — project-/machine-scoped)
+#   .claude/*          → ~/.claude/   (loose config: CLAUDE.md, keybindings.json, scripts/;
+#                        agent-memory/ + settings.local.json are never stowed —
+#                        project-/machine-scoped)
+#   .claude/settings.json + harness/profile.json → ~/.claude/settings.json (written)
 #
 # HARNESS RESOLUTION — <harness-home> defaults to ~/.<harness> (claude → ~/.claude).
 # Override per-run with --home, or (claude) via $CLAUDE_HOME.
@@ -137,18 +139,38 @@ unlink_stowed() {
 
 # ---- claude-only: the loose .claude/ root config → ~/.claude ----
 # agents/skills live top-level now (own phases above); agent-memory/ (project-scoped)
-# + settings.local.json (per-machine) never leave the repo.
+# + settings.local.json (per-machine) never leave the repo; settings.json is written, not linked.
 stow_claude_global() {
     stow --dir "$REPO" --target "$CLAUDE_TARGET" \
         --restow --no-folding --verbose \
-        --ignore='^agent-memory$' --ignore='^settings\.local\.json$' --ignore='^\.stow-manifest' \
+        --ignore='^agent-memory$' --ignore='^settings(\.local)?\.json$' --ignore='^\.stow-manifest' \
         .claude
 }
 unstow_claude_global() {
     stow --dir "$REPO" --target "$CLAUDE_TARGET" \
         --delete --no-folding --verbose \
-        --ignore='^agent-memory$' --ignore='^settings\.local\.json$' --ignore='^\.stow-manifest' \
+        --ignore='^agent-memory$' --ignore='^settings(\.local)?\.json$' --ignore='^\.stow-manifest' \
         .claude
+}
+
+# The repo's settings.json with the deployment's profile merged over it: objects merge deeply,
+# arrays concatenate without duplicates. No profile, the repo's alone.
+# shellcheck disable=SC2016 # jq program, not shell expansion
+MERGE='
+def merge($a; $b):
+  if ($a | type) == "object" and ($b | type) == "object" then
+    reduce ($b | keys_unsorted[]) as $k ($a; .[$k] = merge($a[$k]; $b[$k]))
+  elif ($a | type) == "array" and ($b | type) == "array" then
+    reduce ($a + $b)[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end)
+  elif $b == null then $a
+  else $b end;
+merge(.[0]; .[1])'
+write_settings() {
+    local dst="$CLAUDE_TARGET/settings.json" profile="$REPO/harness/profile.json"
+    [[ -f "$profile" ]] || profile=/dev/null
+    rm -f "$dst"
+    jq -s "$MERGE" "$REPO/.claude/settings.json" "$profile" >"$dst"
+    echo "wrote settings.json (+ ${profile#"$REPO"/})"
 }
 
 # ---- fleetc: the fleet's client, onto PATH ----
@@ -166,6 +188,7 @@ install() {
     copy_kit
     if [[ "$HARNESS" == "claude" ]]; then
         stow_claude_global
+        write_settings
         install_fleetc
     fi
 }
@@ -176,6 +199,7 @@ uninstall() {
     if [[ "$HARNESS" == "claude" ]]; then
         cargo uninstall fleetc || true
         unstow_claude_global
+        rm -f "$CLAUDE_TARGET/settings.json"
     fi
     remove_kit
     unlink_stowed
