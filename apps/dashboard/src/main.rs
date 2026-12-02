@@ -27,25 +27,25 @@ struct Cli {
     dir: Option<PathBuf>,
 }
 
-/// Top-level tabs, cycled by `Tab` / `S-Tab`. Fleet (the line, top-down by phase), Readiness
-/// (what isn't Ready yet: the navigators keeping each path Ready, the proposals, the held tickets and who moves each next, the
-/// boatswains grooming them), Health (the health check, check by check), Log (fleetd's log).
+/// Top-level tabs, cycled by `Tab` / `S-Tab`. Fleet (the line, top-down by phase), Tickets
+/// (what isn't Ready yet: the proposals, the held tickets and who moves each next, the boatswains
+/// grooming them), Health (the health check, check by check), Log (fleetd's log).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TabId {
     Fleet,
-    Readiness,
+    Tickets,
     Health,
     Log,
 }
 
 impl TabId {
     pub fn all() -> [TabId; 4] {
-        [TabId::Fleet, TabId::Readiness, TabId::Health, TabId::Log]
+        [TabId::Fleet, TabId::Tickets, TabId::Health, TabId::Log]
     }
     pub fn label(self) -> &'static str {
         match self {
             TabId::Fleet => "Fleet",
-            TabId::Readiness => "Readiness",
+            TabId::Tickets => "Tickets",
             TabId::Health => "Health",
             TabId::Log => "Log",
         }
@@ -58,8 +58,8 @@ impl TabId {
     /// opens on the open convoys, then what waits on the operator before it can enter the line.
     pub fn panes(self) -> &'static [Pane] {
         match self {
-            TabId::Fleet => &[Pane::Convoys, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
-            TabId::Readiness => &[Pane::Navigators, Pane::Proposals, Pane::Held, Pane::Boatswains],
+            TabId::Fleet => &[Pane::Convoys, Pane::Navigators, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
+            TabId::Tickets => &[Pane::Proposals, Pane::Held, Pane::Boatswains],
             TabId::Health => &[Pane::Health],
             TabId::Log => &[Pane::Log],
         }
@@ -111,8 +111,8 @@ impl Pane {
             Pane::Merge => "fleet/merge",
             Pane::Reviews => "fleet/reviews",
             Pane::Convoys => "fleet/convoys",
-            Pane::Navigators => "readiness/navigators",
-            Pane::Proposals | Pane::Held => "readiness/proposals", // the row's kind tells them apart
+            Pane::Navigators => "fleet/navigators",
+            Pane::Proposals | Pane::Held => "tickets/proposals", // the row's kind tells them apart
             Pane::Health => "health/checks",
             Pane::Log => "log/fleetd",
         }
@@ -263,8 +263,8 @@ impl App {
     ///   fleet/merge        ticket  mr_iid  url  sailor_tmux  sailor_state
     ///   fleet/reviews      mr_iid  url  lookout_tmux
     ///   fleet/convoys      key  title  captain_tmux  navigator_tmux
-    ///   readiness/navigators key  title  navigator_tmux
-    ///   readiness/proposals  kind(proposal|anchored)  ref(proposal id | ticket key)
+    ///   fleet/navigators   key  title  navigator_tmux
+    ///   tickets/proposals  kind(proposal|anchored)  ref(proposal id | ticket key)
     fn focused_action(&self) -> Option<(String, Vec<String>)> {
         let pane = self.pane();
         let i = self.cursor(pane);
