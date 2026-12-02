@@ -22,7 +22,7 @@
 #   agents/<name>.md   → <harness-home>/agents/<name>.md  (copied, per file; the dir is shared
 #                        with the operator's own agents)
 #   skills/<name>/     → <harness-home>/skills/<name>/    (copied, per skill)
-#   local/skills/<name>/ → the same: the operator's own skills, gitignored — never committed
+#   skills/local/<name>/ → the same: the operator's own skills
 #   <harness-home>/.armada-manifest names every path copied: uninstall, and the next install,
 #   remove exactly those. A path there that isn't the kit's is never replaced.
 #   CLAUDE HARNESS ONLY, additionally:
@@ -100,15 +100,15 @@ place() {
     echo "$2" >>"$MANIFEST"
     echo "installed $2"
 }
-# The kit's agents and skills, then the operator's own skills (local/skills/, never committed).
+# The kit's agents and skills, then the operator's own skills (skills/local/).
 copy_kit() {
     local src dir
     for src in "$REPO"/agents/*.md; do
         [[ -f "$src" ]] && place "$src" "agents/${src##*/}"
     done
-    for dir in "$REPO/skills" "$REPO/local/skills"; do
+    for dir in "$REPO/skills" "$REPO/skills/local"; do
         for src in "$dir"/*/; do
-            [[ -d "$src" ]] || continue
+            [[ -f "$src/SKILL.md" ]] || continue
             src="${src%/}"
             place "$src" "skills/${src##*/}"
         done

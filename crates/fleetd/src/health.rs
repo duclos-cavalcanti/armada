@@ -115,7 +115,7 @@ fn kit_installed() -> [HealthCheck; 2] {
     let (missing, differs) = audit("agents", |p| p.extension().is_some_and(|x| x == "md"));
     let status = if missing.iter().any(|m| REVIEW_AGENTS.contains(&m.as_str())) { HealthStatus::Fail } else { HealthStatus::Warn };
     let agents = verdict("Kit", "agents", "each kit agent is installed in ~/.claude/agents as the repo has it", status, detail(&missing, &differs));
-    let (missing, differs) = audit("skills", Path::is_dir);
+    let (missing, differs) = audit("skills", |p| p.join("SKILL.md").is_file());
     let skills = verdict("Kit", "skills", "each kit skill is installed in ~/.claude/skills as the repo has it", HealthStatus::Warn, detail(&missing, &differs));
     [agents, skills]
 }
