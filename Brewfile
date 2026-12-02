@@ -20,15 +20,10 @@ brew "gh"              # GitHub CLI — the GitHub forge adapter
 brew "jira-cli"        # Jira CLI (ankitpokhrel/jira-cli) — fleetd's Jira tracker adapter
                        # shells out to it.
 
-# --- Demos (open-slide presentation decks under demos/) ---
-brew "node"            # Node.js + npm/npx — builds & serves the open-slide decks
-                       # (`cd demos && npm install && npm run dev`); also the tools/viz app
-                       # and the notes site (site/, `make serve`).
-
 # --- Optional analytics (mirrors .claude-otel/ recipe) ---
 # brew "duckdb"        # Parquet + SQL for usage / cost rollups
 
 # --- Not on Homebrew — install separately ---
-# npm install -g @excalidraw/cli   # optional: renders demos/*/drawings/ (README, Notes)
+# npm install -g @excalidraw/cli   # optional, needs Node: renders demos/*/views/
 # (The kit's Jira CLI need is met by `jira-cli` above. Atlassian's official `acli` is an
 #  alternative but not preferred — ankitpokhrel/jira-cli is more mature for headless use.)

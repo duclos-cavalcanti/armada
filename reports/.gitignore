@@ -1,4 +1,4 @@
-# The reports the skills write (convoy progress, fleet spend, …): reports/<project>/, served by
-# `make serve`, never committed.
+# The reports the skills write (convoy progress, fleet spend, …): reports/<project>/, each a
+# self-contained HTML page, never committed.
 /*
 !/.gitignore
