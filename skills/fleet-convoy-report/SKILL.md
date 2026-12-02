@@ -3,9 +3,9 @@ description: >-
   Report a convoy's progress as one self-contained HTML page: how far it has moved (a % grade, the
   convoy's and its critical path's), what it has cost so far (USD by role), a board of its tickets (To-Do, In-Progress, In-QA, Blocked,
   Done; the critical path's in red, and a diagram of it) and the proposals waiting to join it, its plan (folded), then each column's tickets linked to the tracker: what the blocked ones wait
-  on, why the anchored ones are held, which are worked by hand. Read-only. For the shipwright, on the
-  operator's order.
-argument-hint: "<convoy KEY|#N> [projects/<p>]"
+  on, why the anchored ones are held, which are worked by hand. With --path, its critical path alone:
+  the goal's forecast date and the path's diagram. Read-only. For the shipwright, on the operator's order.
+argument-hint: "<convoy KEY|#N> [projects/<p>] [--path]"
 allowed-tools: Bash(${CLAUDE_SKILL_DIR}/scripts/report.sh *)
 ---
 
@@ -17,11 +17,12 @@ two runs on the same state give the same page.
 ## Run
 
 ```bash
-${CLAUDE_SKILL_DIR}/scripts/report.sh projects/<p> <KEY|#N> [<out.html>]
+${CLAUDE_SKILL_DIR}/scripts/report.sh projects/<p> <KEY|#N> [--path] [<out.html>]
 ```
 
-It prints the page's path (default `reports/<p>/convoys/<convoy-title>_<UTC date>.html`; a
-second run that day replaces it), then the summary as JSON. Open the page (`open <path>`).
+It prints the page's path (default `reports/<p>/convoys/<convoy-title>_<UTC date>.html`, or
+`<convoy-title>_critical-path_<UTC date>.html` with `--path`; a second run that day replaces it),
+then the summary as JSON. Open the page (`open <path>`).
 
 - `scripts/report.sh` gathers: `fleetc context --convoy` (each ticket's status, open blockers, hold,
   live cog, MR state, critical path, as fleetd derives them), the ledger read-only
@@ -41,6 +42,15 @@ each column, and a diagram of it (folded): the path's tickets and their edges, t
 red, each blocker in another convoy dashed with its number, and each ally dashed with its owner. The page is self-contained but for that
 diagram: opening it loads mermaid (pinned) from jsDelivr; offline, it shows the diagram's source. A
 convoy with no goal has none.
+
+**The forecast.** When the goal lands: the generation date plus max(depth × link, open ÷ pace), in
+whole days. Depth is the longest chain of open tickets to the goal; link, the median days from a
+ticket's first dispatch to its merge over the convoy's tickets merged in the last 14 days (those the
+fleet dispatched); open, the path's open tickets and its open blockers outside the convoy; pace,
+the convoy's tickets merged in the last 14 days, a day. None when the goal is done or nothing merged.
+
+**`--path`.** The critical path alone, as its own page: the convoy's title and key, the date, the
+legend, the forecast's date (how it's reckoned, folded) and the diagram, drawn at once.
 
 **Escalations.** Each escalation of a convoy ticket's cog, as its inspection judged it: refuted (an
 option cleared it, sent back to the cog) or confirmed (it went to the operator), with their shares,
@@ -63,3 +73,5 @@ The path, then one line: `#N KEY: G% moved (C% critical path, d/c Done) · D/T D
 In-Progress · B Blocked · H by hand · R proposed · E escalations, F% refuted · $U spent`. Add one more line naming what holds the convoy back most: the blocker the most tickets wait
 on, or the hold that keeps the most tickets off the frontier. That line is your judgement; the page
 is measured.
+
+With `--path`: the path, then `#N KEY: forecast <date> (depth D × link L d, open O ÷ P a day)`.

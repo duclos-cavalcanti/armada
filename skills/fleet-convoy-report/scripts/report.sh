@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 # report.sh — render a convoy's progress report: one self-contained HTML file.
-#   usage: report.sh <project-dir> <convoy KEY|#N> [<out.html>]
+#   usage: report.sh <project-dir> <convoy KEY|#N> [--path] [<out.html>]
 # Reads only: `fleetc context` + the project's ledger and telemetry, read-only. Prints the report's
-# path, then its summary (counts, grade, the critical path's, the spend) as JSON.
+# path, then its summary (counts, grade, the critical path's and its forecast, the spend) as JSON.
+# --path: the critical path alone (its forecast and diagram), not the whole report.
 set -euo pipefail
 
 die() { echo "report.sh: $*" >&2; exit 1; }
 
 main() {
-  [[ $# -ge 2 ]] || die "usage: report.sh <project-dir> <convoy KEY|#N> [<out.html>]"
-  local proj=$1 convoy=$2 out=${3:-}
+  local view=report suffix='' args=() a
+  for a in "$@"; do
+    if [[ $a == --path ]]; then view=path suffix=_critical-path; else args+=("$a"); fi
+  done
+  [[ ${#args[@]} -ge 2 ]] || die "usage: report.sh <project-dir> <convoy KEY|#N> [--path] [<out.html>]"
+  local proj=${args[0]} convoy=${args[1]} out=${args[2]:-}
   local here ledger ctx key first led url now spend data name tmp
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   name=$(basename "$(cd "$proj" && pwd)")
@@ -39,15 +44,15 @@ main() {
   printf '%s' "$led" > "$tmp/led.json"
   printf '%s' "$spend" > "$tmp/spend.json"
   data=$(jq -n --slurpfile ctx "$tmp/ctx.json" --slurpfile led "$tmp/led.json" --slurpfile spend "$tmp/spend.json" \
-           --arg url "$url" --arg now "$now" --arg project "$name" -f "$here/summary.jq")
+           --arg url "$url" --arg now "$now" --arg project "$name" --arg view "$view" -f "$here/summary.jq")
 
   if [[ -z $out ]]; then
-    # The repo's reports/, beside projects/: <convoy title>_<UTC date>.html, the title made a file
-    # name (lowercase, hyphenated).
+    # The repo's reports/, beside projects/: <convoy title>[_critical-path]_<UTC date>.html, the
+    # title made a file name (lowercase, hyphenated).
     out="$(cd "$proj/../.." && pwd)/reports/$name/convoys"
     mkdir -p "$out"
     out="$out/$(jq -r '.convoy.title // .convoy.key' <<<"$data" | tr '[:upper:]' '[:lower:]' \
-          | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')_$(date -u +%Y-%m-%d).html"
+          | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')${suffix}_$(date -u +%Y-%m-%d).html"
   fi
   # `</` escaped so no ticket text can close the data's <script>.
   printf '%s\n' "${data//<\//<\\/}" > "$tmp/data.json"
@@ -55,7 +60,7 @@ main() {
     "$here/../template.html" > "$out"
 
   echo "$out"
-  jq '{convoy: .convoy | {key, no, title}, total, cancelled, grade, counts, critical: (.critical | if . then del(.edges, .outside) else . end), escalations, spend: {usd: (.spend.usd * 100 | round / 100)}}' <<<"$data"
+  jq '{convoy: .convoy | {key, no, title}, total, cancelled, grade, counts, critical: (.critical | if . then del(.edges, .outside, .forecast.chain) else . end), escalations, spend: {usd: (.spend.usd * 100 | round / 100)}}' <<<"$data"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

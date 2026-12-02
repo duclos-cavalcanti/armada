@@ -29,6 +29,16 @@ SELECT json_object(
                   FROM inspections i JOIN sessions s ON s.id = i.session_id JOIN tickets t ON t.key = s.ticket
                   LEFT JOIN convoy_members m ON m.ticket = t.key
                   WHERE coalesce(m.convoy, t.convoy) = :convoy),
+  -- The convoy's tickets whose MR merged in the last 14 days: the forecast's pace, and each one's
+  -- days from its first dispatch to the merge (null when the fleet never dispatched it).
+  'merges', (SELECT json_group_array(json_object('key', ticket, 'days', round(julianday(merged) - julianday(d.at), 2)))
+             FROM (SELECT s.ticket, max(s.ended_at) AS merged
+                   FROM ships s JOIN ship_snapshots ss ON ss.ship_id = s.id AND ss.state = 'merged'
+                   JOIN tickets t ON t.key = s.ticket LEFT JOIN convoy_members m ON m.ticket = t.key
+                   WHERE coalesce(m.convoy, t.convoy) = :convoy GROUP BY s.ticket)
+             LEFT JOIN (SELECT entity_ref, min(created_at) AS at FROM events
+                        WHERE entity_kind = 'ticket' AND kind = 'dispatched' GROUP BY entity_ref) d ON d.entity_ref = ticket
+             WHERE merged >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-14 days')),
   -- Outside the convoy until accepted: never in its count or grade.
   'proposals', (SELECT json_group_array(json_object('id', id, 'key', key, 'title', title, 'from', from_ticket))
                 FROM (SELECT p.id, p.existing AS key, coalesce(t.title, p.title) AS title, p.from_ticket
