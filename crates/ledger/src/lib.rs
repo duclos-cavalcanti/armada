@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use domain::ports::{
-    AmendmentRepo, CaseRepo, ConvoyRepo, EventLog, InspectionRepo, LookoutRepo, MemoryRepo, OrderRepo, ProposalRepo, ReportRepo,
+    AmendmentRepo, CaseRepo, ConvoyRepo, EventLog, InspectionRepo, Ledger, LookoutRepo, MemoryRepo, OrderRepo, ProposalRepo, ReportRepo,
     SessionRepo, ShipRepo, TicketRepo,
 };
 use domain::*;
@@ -21,11 +21,11 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 pub mod telemetry;
 
 /// The ledger — a single-writer SQLite connection with the schema applied.
-pub struct Ledger {
+pub struct SqliteLedger {
     conn: Connection,
 }
 
-impl Ledger {
+impl SqliteLedger {
     /// Open (or create) the ledger at `path`: WAL mode, FKs on, schema applied.
     pub fn open(path: &str) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -107,26 +107,21 @@ impl Ledger {
         Ok(Self { conn })
     }
 
-    /// Total row changes on this connection since it opened — the tick version-span:
-    /// if it doesn't move across a tick, the tick wrote nothing (no-op detection).
-    pub fn total_changes(&self) -> u64 {
+}
+
+impl Ledger for SqliteLedger {
+    fn total_changes(&self) -> u64 {
         self.conn.total_changes()
     }
 
-    // ── settings (the live-config KV; see `schema.sql` and fleetd's `settings` module) ──
-
-    /// Read a live-config value. `None` = absent → the caller falls through to its base
-    /// (fleet.toml/default). A general KV read: any key, not just the known levers.
-    pub fn setting_get(&self, key: &str) -> Result<Option<String>> {
+    fn setting_get(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
             .optional()?)
     }
 
-    /// Overwrite a live-config value (upsert). Validation (known lever + parseable) is the
-    /// writer's job before this call; the table itself is a general string KV.
-    pub fn setting_set(&self, key: &str, value: &str) -> Result<()> {
+    fn setting_set(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO settings(key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -405,7 +400,7 @@ fn row_to_ticket(r: &rusqlite::Row) -> rusqlite::Result<Ticket> {
 const TICKET_READ: &str = "SELECT t.key, coalesce(m.convoy, t.convoy) AS convoy, t.held, t.created_at, t.title, \
      t.assignee, t.status, t.synced_at FROM tickets t LEFT JOIN convoy_members m ON m.ticket = t.key";
 
-impl Ledger {
+impl SqliteLedger {
     fn blockers_of(&self, key: &TicketKey) -> Result<Vec<TicketKey>> {
         let mut stmt = self
             .conn
@@ -415,7 +410,7 @@ impl Ledger {
     }
 }
 
-impl TicketRepo for Ledger {
+impl TicketRepo for SqliteLedger {
     fn not_ready(&self, key: &TicketKey) -> Result<Option<(String, u64)>> {
         Ok(self
             .conn
@@ -659,7 +654,7 @@ fn row_to_session(r: &rusqlite::Row) -> rusqlite::Result<Session> {
     })
 }
 
-impl SessionRepo for Ledger {
+impl SessionRepo for SqliteLedger {
     fn lookouts_launched(&self, ship: &ShipId) -> Result<u64> {
         let n: i64 = self.conn.query_row(
             "SELECT count(*) FROM sessions WHERE kind = 'lookout' AND ship = ?1",
@@ -802,7 +797,7 @@ fn row_to_report(r: &rusqlite::Row) -> rusqlite::Result<Report> {
     })
 }
 
-impl ReportRepo for Ledger {
+impl ReportRepo for SqliteLedger {
     fn record(&self, r: &Report) -> Result<()> {
         // Latest-row upsert + history event in one txn — they never diverge.
         let payload =
@@ -885,7 +880,7 @@ mod tests {
 
     #[test]
     fn the_latest_tick_is_reconciles_never_a_syncs() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         assert!(db.latest_tick().unwrap().is_none());
         db.append("t1", EventKind::TickRan, EntityKind::Ticker, "reconcile", &serde_json::json!({ "dry_run": false })).unwrap();
         db.append("t2", EventKind::TickRan, EntityKind::Ticker, "sync", &serde_json::json!({ "tickets": 3 })).unwrap();
@@ -899,13 +894,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ledger.db").to_string_lossy().into_owned();
-        drop(Ledger::open(&path).unwrap());
+        drop(SqliteLedger::open(&path).unwrap());
         assert_eq!(schema_version(&path).unwrap(), SCHEMA_VERSION, "stamped on first open");
 
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
         drop(conn);
-        let e = Ledger::open(&path).err().unwrap().to_string();
+        let e = SqliteLedger::open(&path).err().unwrap().to_string();
         let (newer, current) = (format!("schema v{}", SCHEMA_VERSION + 1), format!("expects v{SCHEMA_VERSION}"));
         assert!(e.contains(&newer) && e.contains(&current), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -918,7 +913,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ledger.db").to_string_lossy().into_owned();
-        drop(Ledger::open(&path).unwrap());
+        drop(SqliteLedger::open(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "ALTER TABLE ship_snapshots DROP COLUMN total_threads; ALTER TABLE ship_snapshots DROP COLUMN blocked_by_json; \
@@ -927,7 +922,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        drop(Ledger::open(&path).unwrap());
+        drop(SqliteLedger::open(&path).unwrap());
         assert_eq!(schema_version(&path).unwrap(), SCHEMA_VERSION, "stamped current");
         let conn = Connection::open(&path).unwrap();
         let has: bool = conn
@@ -943,7 +938,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ledger.db").to_string_lossy().into_owned();
-        drop(Ledger::open(&path).unwrap());
+        drop(SqliteLedger::open(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "DROP INDEX convoy_no; ALTER TABLE convoys DROP COLUMN no; ALTER TABLE convoys DROP COLUMN goal; ALTER TABLE convoys DROP COLUMN standing; ALTER TABLE convoys DROP COLUMN delegation; ALTER TABLE cases DROP COLUMN ruled_by; ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at;
@@ -952,7 +947,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let db = Ledger::open(&path).unwrap();
+        let db = SqliteLedger::open(&path).unwrap();
         let numbered: Vec<_> = (1..=3).map(|n| db.convoy_by_no(n).unwrap().unwrap().0).collect();
         assert_eq!(numbered, ["PROJ-5", "PROJ-9", "PROJ-7"], "by the order they opened");
         db.open(&ConvoyKey("PROJ-1".into()), None, false, "t4").unwrap();
@@ -966,7 +961,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ledger.db").to_string_lossy().into_owned();
-        let db = Ledger::open(&path).unwrap();
+        let db = SqliteLedger::open(&path).unwrap();
         let ship = |iid, current| {
             let s = Ship {
                 id: ShipId(0), ticket: None, iid, url: "u".into(), target: "master".into(), source: String::new(),
@@ -987,7 +982,7 @@ mod tests {
         conn.execute_batch("ALTER TABLE ship_snapshots DROP COLUMN approved_at; ALTER TABLE ships DROP COLUMN trials; ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 14;").unwrap();
         drop(conn);
 
-        let db = Ledger::open(&path).unwrap();
+        let db = SqliteLedger::open(&path).unwrap();
         assert_eq!(db.approved_at(&approved).unwrap().as_deref(), Some("t1"), "approved at its last sync");
         assert_eq!(db.approved_at(&unapproved).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -999,7 +994,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ledger.db").to_string_lossy().into_owned();
-        drop(Ledger::open(&path).unwrap());
+        drop(SqliteLedger::open(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "INSERT INTO convoys(key, created_at) VALUES ('PROJ-100', 't1');
@@ -1009,7 +1004,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let db = Ledger::open(&path).unwrap();
+        let db = SqliteLedger::open(&path).unwrap();
         let history = db.plan_history(&ConvoyKey("PROJ-100".into())).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!((history[0].created_at.as_str(), &history[0].payload["plan"]), ("t2", &serde_json::json!("ship the seed")));
@@ -1022,7 +1017,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ledger.db").to_string_lossy().into_owned();
-        let db = Ledger::open(&path).unwrap();
+        let db = SqliteLedger::open(&path).unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
         let worker = db.start(&worker_on("PROJ-1")).unwrap().expect("a session");
         let state = CogState::Worker(WorkerState::Escalated);
@@ -1035,7 +1030,7 @@ mod tests {
             .unwrap();
         drop(conn);
 
-        let db = Ledger::open(&path).unwrap();
+        let db = SqliteLedger::open(&path).unwrap();
         assert_eq!(schema_version(&path).unwrap(), SCHEMA_VERSION, "stamped current");
         assert_eq!(ReportRepo::latest(&db, &worker).unwrap().map(|r| r.state), Some(state), "rows kept");
         let admiral = Session { kind: CrewKind::Admiral, tmux_session: "admiral-PROJ-1".into(), ..worker_on("PROJ-1") };
@@ -1050,12 +1045,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (live, copy) = (dir.join("ledger.db"), dir.join("copy.db"));
         let (live, copy) = (live.to_string_lossy().into_owned(), copy.to_string_lossy().into_owned());
-        let db = Ledger::open(&live).unwrap(); // stays open, as fleetd's writer would
+        let db = SqliteLedger::open(&live).unwrap(); // stays open, as fleetd's writer would
         db.setting_set("poll_secs", "9").unwrap();
         snapshot(&live, &copy).unwrap();
         assert!(!std::path::Path::new(&format!("{copy}-wal")).exists(), "no WAL beside the copy");
         assert_eq!(schema_version(&copy).unwrap(), SCHEMA_VERSION);
-        let restored = Ledger::open_readonly(&copy).unwrap();
+        let restored = SqliteLedger::open_readonly(&copy).unwrap();
         assert_eq!(restored.setting_get("poll_secs").unwrap().as_deref(), Some("9"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1108,7 +1103,7 @@ mod tests {
 
     #[test]
     fn the_memory_sets_by_id_keeps_its_order_and_its_history() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let refused = |id: &str, why: &str| Refused { id: id.into(), what: "a batch create".into(), why: why.into(), ruling: "operator".into() };
         let ruling = StandingRuling { id: "rev-race".into(), when: "master took the revs".into(), then: "re-stamp".into(), why: "bookkeeping".into(), ruling: "operator".into() };
         let first = Memory { refused: vec![refused("batch", "one at a time"), refused("tenant", "operators live home")], rulings: vec![ruling.clone()] };
@@ -1133,7 +1128,7 @@ mod tests {
 
     #[test]
     fn ticket_round_trips_with_edges_and_cache() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let mut t = bare_ticket("PROJ-1");
         t.title = Some("Do X".into());
         t.assignee = Some("me".into());
@@ -1154,7 +1149,7 @@ mod tests {
 
     #[test]
     fn upsert_updates_the_cache_in_place() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
         let mut t = bare_ticket("PROJ-1");
         t.status = Some(TicketStatus::Done);
@@ -1168,7 +1163,7 @@ mod tests {
 
     #[test]
     fn session_start_live_end_roundtrip() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
         let id = db.start(&worker_on("PROJ-1")).unwrap().expect("a new session");
         assert_eq!(db.live().unwrap().len(), 1);
@@ -1180,7 +1175,7 @@ mod tests {
 
     #[test]
     fn spawn_lock_skips_a_second_live_worker() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
         let id = db.start(&worker_on("PROJ-1")).unwrap().expect("a new session");
         assert!(
@@ -1196,14 +1191,14 @@ mod tests {
 
     #[test]
     fn fk_rejects_a_session_for_an_unknown_ticket() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         assert!(db.start(&worker_on("NOPE")).is_err(), "FK should reject a dangling ticket ref");
     }
 
     #[test]
     fn captain_starts_ticketless_on_a_convoy() {
         // No ticket row needed: a captain has no ticket (and convoy carries no FK).
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let id = db.start(&captain_on("PROJ-100")).unwrap().expect("a captain session");
         let got = SessionRepo::get(&db, &id).unwrap().unwrap();
         assert_eq!(got.kind, CrewKind::Captain);
@@ -1213,7 +1208,7 @@ mod tests {
 
     #[test]
     fn a_convoys_last_captain_launch_and_finish_are_its_newest() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let convoy = ConvoyKey("PROJ-100".into());
         assert_eq!(db.last_captain_launch(&convoy).unwrap(), None, "never launched");
         let first = db.start(&Session { created_at: "2026-01-01T00:00:00Z".into(), ..captain_on("PROJ-100") }).unwrap().unwrap();
@@ -1228,7 +1223,7 @@ mod tests {
 
     #[test]
     fn syncing_a_product_owner_ticket_marks_it_for_a_hand() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let t = |key: &str, labels: Vec<String>| TrackerTicket {
             key: TicketKey(key.into()),
             title: "T".into(),
@@ -1246,7 +1241,7 @@ mod tests {
 
     #[test]
     fn check_rejects_a_ticketless_worker() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let mut s = worker_on("PROJ-1");
         s.ticket = None; // the per-kind CHECK fires before any FK check
         assert!(db.start(&s).is_err(), "a worker with no ticket violates the per-kind CHECK");
@@ -1254,7 +1249,7 @@ mod tests {
 
     #[test]
     fn check_rejects_a_convoyless_captain() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let mut s = captain_on("PROJ-100");
         s.convoy = None;
         assert!(db.start(&s).is_err(), "a captain with no convoy violates the per-kind CHECK");
@@ -1262,7 +1257,7 @@ mod tests {
 
     #[test]
     fn one_live_captain_per_convoy() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let id = db.start(&captain_on("PROJ-100")).unwrap().expect("first captain");
         assert!(
             db.start(&captain_on("PROJ-100")).unwrap().is_none(),
@@ -1281,7 +1276,7 @@ mod tests {
 
     #[test]
     fn convoy_open_is_active_and_close_deactivates() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         db.open(&ConvoyKey("PROJ-100".into()), Some("auth"), false, "t1").unwrap();
         let active = db.active().unwrap();
         assert_eq!(active.len(), 1);
@@ -1294,7 +1289,7 @@ mod tests {
 
     #[test]
     fn a_ticket_is_in_one_convoy_the_one_it_was_added_to_else_its_epics() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let epic_child = |key: &str, epic: &str| TrackerTicket {
             key: TicketKey(key.into()),
             title: "T".into(),
@@ -1307,7 +1302,7 @@ mod tests {
         db.sync(&epic_child("PROJ-1", "PROJ-50"), "t").unwrap();
         let (ours, other) = (ConvoyKey("PROJ-90".into()), ConvoyKey("PROJ-91".into()));
         let k = TicketKey("PROJ-1".into());
-        let convoy_of = |db: &Ledger| TicketRepo::get(db, &k).unwrap().unwrap().convoy;
+        let convoy_of = |db: &SqliteLedger| TicketRepo::get(db, &k).unwrap().unwrap().convoy;
 
         assert_eq!(db.add_member(&ConvoyKey("PROJ-50".into()), &k, "t").unwrap(), None, "its epic's: already a member");
         assert_eq!(db.add_member(&ours, &k, "t").unwrap(), Some(ConvoyKey("PROJ-50".into())), "left its epic's");
@@ -1328,7 +1323,7 @@ mod tests {
 
     #[test]
     fn a_convoy_plan_is_set_replaced_and_cleared_and_never_blank() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let k = ConvoyKey("PROJ-100".into());
         db.open(&k, None, false, "t1").unwrap();
         assert_eq!(db.plan(&k).unwrap(), None, "no plan until one is given");
@@ -1342,7 +1337,7 @@ mod tests {
 
     #[test]
     fn a_convoy_plan_keeps_its_history_and_an_unchanged_one_logs_nothing() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let k = ConvoyKey("PROJ-100".into());
         db.open(&k, None, false, "t1").unwrap();
         db.set_plan(&k, Some("ship the seed"), "t2").unwrap();
@@ -1364,7 +1359,7 @@ mod tests {
 
     #[test]
     fn a_convoy_goal_is_one_of_its_live_tickets_and_stays_until_another_is_set() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let ticket = |key: &str, epic: &str, status: TicketStatus| TrackerTicket {
             key: TicketKey(key.into()),
             title: "T".into(),
@@ -1402,7 +1397,7 @@ mod tests {
 
     #[test]
     fn convoy_reopen_clears_ended_at() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let k = ConvoyKey("PROJ-100".into());
         db.open(&k, None, false, "t1").unwrap();
         db.close(&k, "t2").unwrap();
@@ -1414,7 +1409,7 @@ mod tests {
 
     #[test]
     fn delegation_turns_on_and_off_and_logs_only_a_change() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let k = ConvoyKey("PROJ-100".into());
         assert!(db.set_delegation(&k, true, "t0").is_err(), "no convoy yet");
         db.open(&k, None, false, "t1").unwrap();
@@ -1430,7 +1425,7 @@ mod tests {
 
     #[test]
     fn convoy_open_and_close_log_cdc_events_and_a_noop_close_logs_nothing() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let k = ConvoyKey("PROJ-100".into());
         db.open(&k, None, false, "t1").unwrap();
         db.close(&k, "t2").unwrap();
@@ -1446,7 +1441,7 @@ mod tests {
 
     #[test]
     fn anchor_sets_the_flag_weigh_clears_it_and_both_log_cdc_once() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
         let id = db.start(&worker_on("PROJ-1")).unwrap().expect("a session");
 
@@ -1473,7 +1468,7 @@ mod tests {
 
     #[test]
     fn set_held_flips_the_flag_logs_cdc_once_each_way_and_carries_the_reason() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
         let key = TicketKey("PROJ-1".into());
 
@@ -1498,7 +1493,7 @@ mod tests {
 
     #[test]
     fn report_keeps_latest_and_logs_history() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
         let id = db.start(&worker_on("PROJ-1")).unwrap().expect("a new session");
 
@@ -1587,7 +1582,7 @@ fn row_to_snapshot(r: &rusqlite::Row) -> rusqlite::Result<ShipSnapshot> {
     })
 }
 
-impl ShipRepo for Ledger {
+impl ShipRepo for SqliteLedger {
     fn upsert(&self, s: &Ship) -> Result<ShipId> {
         let id: i64 = self.conn.query_row(
             "INSERT INTO ships(ticket, iid, url, target, source, pilot, created_at, ended_at)
@@ -1745,7 +1740,7 @@ fn row_to_order(r: &rusqlite::Row) -> rusqlite::Result<Order> {
     })
 }
 
-impl OrderRepo for Ledger {
+impl OrderRepo for SqliteLedger {
     fn dispatch(&self, o: &Order) -> Result<()> {
         // Upsert the order + append a Dispatched event in one txn (CDC — the order
         // and the change-log never diverge; the follow-stream sees the new order).
@@ -1850,7 +1845,7 @@ fn row_to_convoy(r: &rusqlite::Row) -> rusqlite::Result<Convoy> {
     })
 }
 
-impl ConvoyRepo for Ledger {
+impl ConvoyRepo for SqliteLedger {
     fn convoy_by_no(&self, no: i64) -> Result<Option<ConvoyKey>> {
         let key: Option<String> =
             self.conn.query_row("SELECT key FROM convoys WHERE no = ?1", params![no], |r| r.get(0)).optional()?;
@@ -2093,7 +2088,7 @@ impl ConvoyRepo for Ledger {
 
 // ── lookout (the review loop's one control row) ──────────────────────────────────────────
 
-impl LookoutRepo for Ledger {
+impl LookoutRepo for SqliteLedger {
     fn anchor(&self, at: &str) -> Result<()> {
         // Set anchored_at on the one row + LookoutAnchored (CDC, same txn). No-op logs nothing.
         let tx = self.conn.unchecked_transaction()?;
@@ -2138,7 +2133,7 @@ impl LookoutRepo for Ledger {
 
 // ── inspections ─────────────────────────────────────────────────────────────────
 
-impl InspectionRepo for Ledger {
+impl InspectionRepo for SqliteLedger {
     fn verdicts(&self) -> Result<Vec<(ConvoyKey, i64, i64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT coalesce(m.convoy, t.convoy) AS convoy,
@@ -2240,7 +2235,7 @@ fn row_to_case(r: &rusqlite::Row) -> rusqlite::Result<Case> {
     })
 }
 
-impl CaseRepo for Ledger {
+impl CaseRepo for SqliteLedger {
     fn open_case(&self, session: &SessionId) -> Result<Option<Case>> {
         let sql = format!("{CASE_SELECT} WHERE c.session_id = ?1 AND c.settled_at IS NULL");
         Ok(self.conn.query_row(&sql, params![session.0], row_to_case).optional()?)
@@ -2402,7 +2397,7 @@ fn row_to_proposal(r: &rusqlite::Row) -> rusqlite::Result<Proposal> {
     })
 }
 
-impl ProposalRepo for Ledger {
+impl ProposalRepo for SqliteLedger {
     fn propose(&self, p: &Proposal) -> Result<ProposalId> {
         let from = p.from_ticket.as_ref().map(|k| &k.0);
         match &p.proposed {
@@ -2464,7 +2459,7 @@ fn row_to_amendment(r: &rusqlite::Row) -> rusqlite::Result<Amendment> {
     })
 }
 
-impl AmendmentRepo for Ledger {
+impl AmendmentRepo for SqliteLedger {
     fn file(&self, a: &Amendment) -> Result<(AmendmentId, Option<AmendmentId>)> {
         let tx = self.conn.unchecked_transaction()?;
         let replaced: Option<i64> = tx
@@ -2533,7 +2528,7 @@ fn memory_rows(m: &Memory) -> Vec<MemoryRow> {
     refused.chain(rulings).collect()
 }
 
-impl MemoryRepo for Ledger {
+impl MemoryRepo for SqliteLedger {
     fn memory(&self) -> Result<Memory> {
         // Each entry where it was first set, so updating one doesn't move it.
         let mut stmt = self.conn.prepare(
@@ -2600,7 +2595,7 @@ fn row_to_event(r: &rusqlite::Row) -> rusqlite::Result<Event> {
     })
 }
 
-impl EventLog for Ledger {
+impl EventLog for SqliteLedger {
     fn latest_tick(&self) -> Result<Option<Event>> {
         Ok(self
             .conn
@@ -2693,8 +2688,8 @@ mod repo_tests {
     use super::*;
     use super::tests::{bare_ticket, captain_on, worker_on};
 
-    fn db_with(key: &str) -> Ledger {
-        let db = Ledger::in_memory().unwrap();
+    fn db_with(key: &str) -> SqliteLedger {
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(
             &db,
             &Ticket {
@@ -2841,12 +2836,12 @@ mod repo_tests {
         assert!(db.inspect(&Inspection { body: " ".into(), ..at("t3", Verdict::Confirm) }).is_err(), "a verdict says why");
     }
 
-    fn escalate(db: &Ledger, session: &SessionId, question: &str, at: &str) {
+    fn escalate(db: &SqliteLedger, session: &SessionId, question: &str, at: &str) {
         let state = CogState::Worker(WorkerState::Escalated);
         db.record(&Report { session: session.clone(), state, last_action: Some(question.into()), reported_at: at.into() }).unwrap();
     }
 
-    fn verdict_on(db: &Ledger, case: &Case, verdict: Verdict) {
+    fn verdict_on(db: &SqliteLedger, case: &Case, verdict: Verdict) {
         let session = case.session.clone().unwrap();
         db.inspect(&Inspection { session, case: Some(case.id.clone()), reported_at: "t".into(), verdict, body: "**Verdict:** x".into(), inspected_at: "t".into() })
             .unwrap();
@@ -2899,7 +2894,7 @@ mod repo_tests {
 
     #[test]
     fn a_case_is_among_its_tickets_convoy_the_one_it_was_added_to_else_its_epics() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let tracked = |key: &str, epic: Option<&str>| TrackerTicket {
             key: TicketKey(key.into()),
             title: "T".into(),
@@ -2910,7 +2905,7 @@ mod repo_tests {
             labels: vec![],
         };
         let (epic, ours) = (ConvoyKey("PROJ-50".into()), ConvoyKey("PROJ-90".into()));
-        let ids = |db: &Ledger, convoy: Option<&ConvoyKey>, ticket: &str| -> Vec<CaseId> {
+        let ids = |db: &SqliteLedger, convoy: Option<&ConvoyKey>, ticket: &str| -> Vec<CaseId> {
             db.cases(convoy, &TicketKey(ticket.into())).unwrap().into_iter().map(|c| c.id).collect()
         };
 
@@ -2948,7 +2943,7 @@ mod repo_tests {
         escalate(&db, &id, "which auth?", "t1");
         let case = db.open_case(&id).unwrap().unwrap();
         let key = TicketKey("PROJ-1".into());
-        let pending = |db: &Ledger| db.pending_case(&key).unwrap().map(|c| c.id);
+        let pending = |db: &SqliteLedger| db.pending_case(&key).unwrap().map(|c| c.id);
         assert_eq!(pending(&db), Some(case.id.clone()), "awaiting its answer");
         let ruling = Ruling { question: "Which auth does an admin route take?".into(), answer: "Rev 4's".into(), ruled_at: "t5".into(), by: Ruler::Captain };
         assert!(db.rule(&case.id, &ruling).is_err(), "not inspected yet");
@@ -2996,7 +2991,7 @@ mod repo_tests {
 
     #[test]
     fn a_navigator_charts_one_convoy_at_a_time() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let k = ConvoyKey("PROJ-100".into());
         db.open(&k, None, false, "t1").unwrap();
 
@@ -3024,7 +3019,7 @@ mod repo_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ledger.db").to_string_lossy().into_owned();
-        let db = Ledger::open(&path).unwrap();
+        let db = SqliteLedger::open(&path).unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
         let worker = db.start(&worker_on("PROJ-1")).unwrap().expect("a session");
         escalate(&db, &worker, "which auth?", "t1");
@@ -3044,7 +3039,7 @@ mod repo_tests {
         conn.execute_batch(&format!("PRAGMA foreign_keys = OFF; {v16} ALTER TABLE ship_snapshots DROP COLUMN notes; ALTER TABLE ship_snapshots DROP COLUMN head_changed_at; PRAGMA user_version = 16;")).unwrap();
         drop(conn);
 
-        let db = Ledger::open(&path).unwrap();
+        let db = SqliteLedger::open(&path).unwrap();
         assert_eq!(schema_version(&path).unwrap(), SCHEMA_VERSION, "stamped current");
         assert_eq!(db.case(&case.id).unwrap().unwrap().ruling, Some(ruling.clone()), "rows kept");
         let boatswain = Session { kind: CrewKind::Boatswain, tmux_session: "boatswain-PROJ-1".into(), ..worker_on("PROJ-1") };
@@ -3056,7 +3051,7 @@ mod repo_tests {
 
     #[test]
     fn rulings_since_weigh_counts_the_operators_rulings_and_a_weigh_restarts_it() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
         let key = TicketKey("PROJ-1".into());
         let rule = |at: &str| db.rule_alone(&key, &Ruling { question: "q".into(), answer: "a".into(), ruled_at: at.into(), by: Ruler::Operator }).unwrap();
@@ -3077,7 +3072,7 @@ mod repo_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ledger.db").to_string_lossy().into_owned();
-        let db = Ledger::open(&path).unwrap();
+        let db = SqliteLedger::open(&path).unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-1")).unwrap();
         TicketRepo::upsert(&db, &bare_ticket("PROJ-2")).unwrap();
         let (one, two) = (db.start(&worker_on("PROJ-1")).unwrap().unwrap(), db.start(&worker_on("PROJ-2")).unwrap().unwrap());
@@ -3107,7 +3102,7 @@ mod repo_tests {
         .unwrap();
         drop(conn);
 
-        let db = Ledger::open(&path).unwrap();
+        let db = SqliteLedger::open(&path).unwrap();
         let ones = db.cases(None, &TicketKey("PROJ-1".into())).unwrap();
         let shape: Vec<_> = ones.iter().map(|c| (c.question.as_str(), c.reports, c.settled_at.is_some())).collect();
         assert_eq!(shape, vec![("Y?", 1, false), ("X?", 2, true)], "one case per question; the standing one open");
@@ -3120,7 +3115,7 @@ mod repo_tests {
 
     #[test]
     fn a_convoy_takes_the_next_number_and_keeps_it_when_reopened() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let (a, b) = (ConvoyKey("PROJ-100".into()), ConvoyKey("PROJ-200".into()));
         db.open(&a, None, false, "t1").unwrap();
         db.open(&b, Some("Second"), false, "t2").unwrap();
@@ -3221,7 +3216,7 @@ mod repo_tests {
 
     #[test]
     fn events_append_and_follow_by_cursor() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let s1 = db
             .append("t", EventKind::TickRan, EntityKind::Ticker, "reconcile",
                     &serde_json::json!({"before": 1, "after": 1}))
@@ -3242,7 +3237,7 @@ mod repo_tests {
 
     #[test]
     fn tracker_sync_updates_cache_but_preserves_held_and_created_at() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         // An existing ticket we've marked held, with our own created_at.
         TicketRepo::upsert(
             &db,
@@ -3303,7 +3298,7 @@ mod repo_tests {
 
     #[test]
     fn sync_wires_known_blockers_skips_dangling_and_clears_removed() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let tt = |key: &str, blocked_by: Vec<&str>| TrackerTicket {
             key: TicketKey(key.into()),
             title: "T".into(),
@@ -3331,7 +3326,7 @@ mod repo_tests {
 
     #[test]
     fn settings_kv_roundtrips_and_overwrites() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         assert_eq!(db.setting_get("poll_secs").unwrap(), None, "absent by default");
         db.setting_set("poll_secs", "9").unwrap();
         assert_eq!(db.setting_get("poll_secs").unwrap().as_deref(), Some("9"));

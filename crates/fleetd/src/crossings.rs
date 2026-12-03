@@ -6,14 +6,13 @@
 
 use crate::reconcile;
 use anyhow::{anyhow, Result};
-use domain::ports::{ConvoyRepo, Forge, ShipRepo, TicketRepo, Tracker};
+use domain::ports::{Ledger, ConvoyRepo, Forge, ShipRepo, TicketRepo, Tracker};
 use domain::{Crossing, Crossings, TicketStatus};
-use ledger::Ledger;
 use std::collections::BTreeSet;
 
 /// The crossings of MR `iid`: our open tickets (in an active convoy, or carried by one of our open
 /// MRs), its own ticket aside. `brief` leaves the tickets' text out (and the tracker unread).
-pub fn crossings(ledger: &Ledger, tracker: &dyn Tracker, forge: &dyn Forge, iid: i64, brief: bool) -> Result<Crossings> {
+pub fn crossings(ledger: &impl Ledger, tracker: &dyn Tracker, forge: &dyn Forge, iid: i64, brief: bool) -> Result<Crossings> {
     let armada = ShipRepo::armada(ledger)?;
     let open = |s: &&domain::Ship| s.ended_at.is_none();
     let ship = armada.iter().filter(open).find(|s| s.iid == iid).ok_or_else(|| anyhow!("!{iid}: not in the armada (synced yet?)"))?;

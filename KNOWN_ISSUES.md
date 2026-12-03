@@ -63,6 +63,21 @@ Accepted edge cases: understood, not fixed, each with its workaround.
   for debugging (`fleetc ledger`). Then: which reads move first, whether the TUI migrates, and what
   of the telemetry DB fleetd serves. Parked with the browser-dashboard idea, which depends on it.
 
+- **The single-writer rule is enforced at runtime, not compile time.**
+  *Scenario:* `domain::ports::Ledger` is one trait spanning reads and writes; logic takes `&impl Ledger`
+  and `SqliteLedger` implements it. Only fleetd opens the ledger writable (`open`); every reader opens
+  it `open_readonly` (SQLite's `SQLITE_OPEN_READ_ONLY`). So a stray write on a reader's handle fails at
+  execution time ("attempt to write a readonly database"), and the single-writer invariant holds across
+  processes — but by convention + the connection flag, not by types. A write wrongly placed in fleetd's
+  own read path (fleetd holds a writable handle) isn't caught at all.
+  *Cost:* the invariant isn't visible in signatures; `fn plan(l: &impl Ledger)` could call `set_held`
+  and only fail at run time (or silently succeed in fleetd).
+  *To decide:* split the port into `LedgerRO` (reads) + `Ledger: LedgerRO` (reads + writes), with each
+  repo trait halved into `*Read`/`*Write`. Then `open_readonly -> impl LedgerRO` makes a write in a
+  read path a compile error, and read-only signatures (`&impl LedgerRO`) prove it. Deferred: ~13 extra
+  repo-trait halves for one writer and one reader surface; the runtime guard covers the cross-process
+  case today. Worth it if single-writer should be a type-level guarantee rather than a convention.
+
 - **`fleetc`'s `import_restores_a_snapshot_and_drops_the_stale_wal` test is flaky.**
   *Scenario:* it builds a throwaway project under the temp dir and binds `.fleet/fleetd.sock`
   there. Two failures seen: (1) with a long `TMPDIR` (a sandboxed agent's), the socket path

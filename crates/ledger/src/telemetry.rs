@@ -343,7 +343,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("telemetry-segments-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (tdb, ldb) = (dir.join("t.db").to_string_lossy().into_owned(), dir.join("l.db").to_string_lossy().into_owned());
-        let ledger = crate::Ledger::open(&ldb).unwrap();
+        let ledger = crate::SqliteLedger::open(&ldb).unwrap();
         let hand = domain::Session {
             id: domain::SessionId(0),
             kind: domain::CrewKind::Hand,

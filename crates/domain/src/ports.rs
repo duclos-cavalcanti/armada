@@ -252,6 +252,26 @@ pub trait EventLog {
     fn plan_history(&self, convoy: &ConvoyKey) -> Result<Vec<Event>>;
 }
 
+pub trait Ledger:
+    TicketRepo
+    + SessionRepo
+    + ShipRepo
+    + OrderRepo
+    + ConvoyRepo
+    + LookoutRepo
+    + ReportRepo
+    + InspectionRepo
+    + CaseRepo
+    + MemoryRepo
+    + ProposalRepo
+    + AmendmentRepo
+    + EventLog
+{
+    fn setting_get(&self, key: &str) -> Result<Option<String>>;
+    fn setting_set(&self, key: &str, value: &str) -> Result<()>;
+    fn total_changes(&self) -> u64;
+}
+
 // ── external ports (implemented by drivers — a later increment) ──────────────────
 
 pub trait Forge {

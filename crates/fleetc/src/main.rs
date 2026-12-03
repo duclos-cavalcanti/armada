@@ -326,7 +326,7 @@ fn convoy(args: &[String]) -> Result<()> {
 /// title): what the fleet is building now. Reads the ledger read-only (like `plan`).
 fn convoy_list() -> Result<()> {
     use domain::ports::{ConvoyRepo, ShipRepo, TicketRepo};
-    let ledger = ledger::Ledger::open_readonly(&project_dir().ledger())?;
+    let ledger = ledger::SqliteLedger::open_readonly(&project_dir().ledger())?;
     let (board, armada) = (TicketRepo::board(&ledger)?, ShipRepo::armada(&ledger)?);
     let convoys: Vec<ConvoyRow> = ConvoyRepo::active(&ledger)?
         .into_iter()
@@ -368,7 +368,7 @@ fn render_convoy_list(convoys: &[ConvoyRow]) -> String {
 /// first set, then each change as a unified diff against the one before. Reads the ledger read-only.
 fn convoy_plan(key: &str, history: bool) -> Result<()> {
     use domain::ports::EventLog;
-    let ledger = ledger::Ledger::open_readonly(&project_dir().ledger())?;
+    let ledger = ledger::SqliteLedger::open_readonly(&project_dir().ledger())?;
     let convoy = domain::ConvoyKey(key.to_string());
     if !history {
         match domain::ports::ConvoyRepo::plan(&ledger, &convoy)? {
@@ -495,7 +495,7 @@ fn rounds(args: &[String]) -> Result<()> {
     use domain::ports::ShipRepo;
     let [key] = args else { bail!("usage: fleetc rounds <KEY-N>") };
     let ticket = ticket_key(key, "rounds")?;
-    let ledger = ledger::Ledger::open_readonly(&project_dir().ledger())?;
+    let ledger = ledger::SqliteLedger::open_readonly(&project_dir().ledger())?;
     let ship = ShipRepo::armada(&ledger)?
         .into_iter()
         .find(|s| s.ticket.as_ref().is_some_and(|t| t.0 == ticket) && s.ended_at.is_none())
@@ -527,7 +527,7 @@ fn inspection(args: &[String]) -> Result<()> {
 fn print_inspection(ticket: &str) -> Result<()> {
     use domain::ports::{InspectionRepo, SessionRepo};
     let db = project_dir().ledger();
-    let ledger = ledger::Ledger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
+    let ledger = ledger::SqliteLedger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
     let mut latest: Option<domain::Inspection> = None;
     for s in SessionRepo::for_ticket(&ledger, &domain::TicketKey(ticket.to_string()))? {
         if let Some(i) = ledger.inspection(&s.id)? {
@@ -559,7 +559,7 @@ fn escalations(args: &[String]) -> Result<()> {
         }
     }
     let db = project_dir().ledger();
-    let ledger = ledger::Ledger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
+    let ledger = ledger::SqliteLedger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
     let convoy_of = |k: &TicketKey| -> Result<Option<ConvoyKey>> { Ok(TicketRepo::get(&ledger, k)?.and_then(|t| t.convoy)) };
     // A cog's scope: its ticket's convoy (the ticket alone, outside any), or a captain's convoy.
     let own_ticket = own("FLEET_TICKET").map(TicketKey);
@@ -718,7 +718,7 @@ fn memory(args: &[String]) -> Result<()> {
     };
     let read = |part: Part| -> Result<()> {
         let db = project_dir().ledger();
-        let ledger = ledger::Ledger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
+        let ledger = ledger::SqliteLedger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
         print!("{}", render_memory(&domain::ports::MemoryRepo::memory(&ledger)?, part)?);
         Ok(())
     };
@@ -814,7 +814,7 @@ fn withdraw(args: &[String], verb: &str) -> Result<()> {
 fn withdraw_preview(ticket: &str, verb: &str, weigh: bool) -> Result<String> {
     use domain::ports::{OrderRepo, SessionRepo, ShipRepo};
     let db = project_dir().ledger();
-    let ledger = ledger::Ledger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
+    let ledger = ledger::SqliteLedger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
     let key = domain::TicketKey(ticket.to_string());
     let recall = verb == "recall";
     let mut out = if recall { format!("recall {ticket} — its work forgotten:\n") } else { format!("decommission {ticket} — for good:\n") };
@@ -1009,7 +1009,7 @@ fn convoy_key(c: &str, verb: &str) -> Result<String> {
         return domain::ConvoyKey::parse(c).map(|k| k.0).map_err(|e| anyhow!("{verb}: {e}"));
     };
     let db = project_dir().ledger();
-    let ledger = ledger::Ledger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
+    let ledger = ledger::SqliteLedger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
     let key = ledger.convoy_by_no(no)?.ok_or_else(|| anyhow!("{verb}: no convoy #{no} (fleetc convoy list)"))?;
     Ok(key.0)
 }
@@ -1125,7 +1125,7 @@ fn plan(args: &[String]) -> Result<()> {
         bail!("unknown flag: {flag}");
     }
     let db = project_dir().ledger();
-    let ledger = match ledger::Ledger::open_readonly(&db) {
+    let ledger = match ledger::SqliteLedger::open_readonly(&db) {
         Ok(l) => l,
         Err(_) => {
             println!("no ledger yet ({db})");
@@ -1187,7 +1187,7 @@ fn transcript(args: &[String]) -> Result<()> {
     let target = require_cog_target(&rest, "transcript")?;
 
     let db = project_dir().ledger();
-    let ledger = ledger::Ledger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
+    let ledger = ledger::SqliteLedger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
 
     let kind = CrewKind::parse(&target.cog).ok_or_else(|| anyhow!("unknown --cog {:?}", target.cog))?;
     let ship = match target.iid {
@@ -1820,7 +1820,7 @@ fn propose_amendment(args: &[String]) -> Result<()> {
 
 fn amendments(args: &[String]) -> Result<()> {
     let db = project_dir().ledger();
-    let ledger = ledger::Ledger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
+    let ledger = ledger::SqliteLedger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
     let scope = match args {
         [flag, key] if flag == "--ticket" => Scope::Ticket(ticket_key(key, "amendments")?),
         [flag, key] if flag == "--convoy" => Scope::Convoy(convoy_key(key, "amendments")?),
@@ -1918,7 +1918,7 @@ fn proposal(args: &[String]) -> Result<()> {
         Some("--convoy") => {
             let c = args.get(1).ok_or_else(|| anyhow!("usage: fleetc proposal --convoy <KEY>"))?;
             let convoy = domain::ConvoyKey(convoy_key(c, "proposal --convoy")?);
-            let ledger = ledger::Ledger::open_readonly(&project_dir().ledger())?;
+            let ledger = ledger::SqliteLedger::open_readonly(&project_dir().ledger())?;
             let board = domain::ports::TicketRepo::board(&ledger)?;
             print!("{}", render_proposals(&bound_for(pending_proposals()?, &board, &convoy)));
         }
@@ -1943,7 +1943,7 @@ fn proposal(args: &[String]) -> Result<()> {
 
 fn pending_proposals() -> Result<Vec<domain::Proposal>> {
     let db = project_dir().ledger();
-    let ledger = ledger::Ledger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
+    let ledger = ledger::SqliteLedger::open_readonly(&db).map_err(|_| anyhow!("no ledger yet ({db})"))?;
     domain::ports::ProposalRepo::pending(&ledger)
 }
 
@@ -2269,6 +2269,7 @@ fn cost(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::ports::Ledger;
 
     #[test]
     fn the_memory_prints_as_the_toml_it_sets_back_from() {
@@ -2383,7 +2384,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".fleet")).unwrap();
         let p = project::Project { root: root.clone() };
-        let db = ledger::Ledger::open(&p.ledger()).unwrap();
+        let db = ledger::SqliteLedger::open(&p.ledger()).unwrap();
         db.setting_set("poll_secs", "7").unwrap();
         (p, root)
     }
@@ -2394,13 +2395,13 @@ mod tests {
         let (p, root) = project("ok");
         let export = root.join("snapshot.db");
         ledger::snapshot(&p.ledger(), &export.to_string_lossy()).unwrap();
-        ledger::Ledger::open(&p.ledger()).unwrap().setting_set("poll_secs", "99").unwrap(); // the state moves on
+        ledger::SqliteLedger::open(&p.ledger()).unwrap().setting_set("poll_secs", "99").unwrap(); // the state moves on
         std::fs::write(format!("{}-wal", p.ledger()), b"stale").unwrap();
         std::os::unix::net::UnixListener::bind(p.socket()).map(drop).unwrap(); // a crash-leftover socket file
 
         import_into(&p, &export).unwrap();
         assert!(!std::path::Path::new(&format!("{}-wal", p.ledger())).exists(), "the stale WAL is gone");
-        let restored = ledger::Ledger::open_readonly(&p.ledger()).unwrap();
+        let restored = ledger::SqliteLedger::open_readonly(&p.ledger()).unwrap();
         assert_eq!(restored.setting_get("poll_secs").unwrap().as_deref(), Some("7"), "back to the snapshot");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -2436,7 +2437,7 @@ mod tests {
 
         import_into(&p, &export).unwrap();
         assert_eq!(ledger::schema_version(&p.ledger()).unwrap(), 1);
-        drop(ledger::Ledger::open(&p.ledger()).unwrap());
+        drop(ledger::SqliteLedger::open(&p.ledger()).unwrap());
         assert_eq!(ledger::schema_version(&p.ledger()).unwrap(), ledger::SCHEMA_VERSION);
         let _ = std::fs::remove_dir_all(root);
     }

@@ -6,9 +6,8 @@
 
 use crate::Cog;
 use anyhow::Result;
-use domain::ports::{EventLog, Harness, SessionHost, SessionRepo};
+use domain::ports::{Ledger, Harness, SessionHost};
 use domain::{CrewKind, EntityKind, EventKind, HealthCheck, HealthStatus, Liveness, Session};
-use ledger::Ledger;
 
 pub const MSG: &str = "Please continue.";
 
@@ -21,7 +20,7 @@ pub struct Levers {
 }
 
 /// Refloat each cog that's due; the count refloated (dry-run: planned, none sent).
-pub fn tick(ledger: &Ledger, host: &dyn SessionHost, harness: &dyn Harness, cogs: &[Cog], levers: &Levers) -> Result<usize> {
+pub fn tick(ledger: &impl Ledger, host: &dyn SessionHost, harness: &dyn Harness, cogs: &[Cog], levers: &Levers) -> Result<usize> {
     let due = plan(ledger, host, harness, cogs, levers, crate::now_epoch())?;
     for (session, error) in &due {
         if levers.dry_run {
@@ -36,7 +35,7 @@ pub fn tick(ledger: &Ledger, host: &dyn SessionHost, harness: &dyn Harness, cogs
 /// The cogs to refloat now, each with the error it's aground on. Cheapest checks first: the
 /// ledger, then tmux, then the transcript.
 fn plan<'a>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     host: &dyn SessionHost,
     harness: &dyn Harness,
     cogs: &'a [Cog],
@@ -66,7 +65,7 @@ fn plan<'a>(
     Ok(due)
 }
 
-fn refloat(ledger: &Ledger, host: &dyn SessionHost, s: &Session, error: &str) -> Result<()> {
+fn refloat(ledger: &impl Ledger, host: &dyn SessionHost, s: &Session, error: &str) -> Result<()> {
     host.send(&s.tmux_session, MSG)?;
     tracing::warn!("refloated {}: {error}", s.tmux_session);
     ledger.append(
@@ -81,7 +80,7 @@ fn refloat(ledger: &Ledger, host: &dyn SessionHost, s: &Session, error: &str) ->
 
 /// The health check's word on a lookout's berth: each live lookout whose clone Claude Code doesn't
 /// hold trusted waits at its trust prompt, and reviews nothing (KNOWN_ISSUES).
-pub fn untrusted(ledger: &Ledger) -> Result<HealthCheck> {
+pub fn untrusted(ledger: &impl Ledger) -> Result<HealthCheck> {
     let waiting: Vec<String> = ledger
         .live()?
         .into_iter()
@@ -96,7 +95,7 @@ pub fn untrusted(ledger: &Ledger) -> Result<HealthCheck> {
 }
 
 /// The health check's word on the crew: each live cog its `cap` tries left aground, and the error.
-pub fn health(ledger: &Ledger, cap: u64) -> Result<HealthCheck> {
+pub fn health(ledger: &impl Ledger, cap: u64) -> Result<HealthCheck> {
     let mut stranded = Vec::new();
     for s in ledger.live()? {
         let tries = ledger.refloats(&s.id)?;
@@ -115,7 +114,8 @@ pub fn health(ledger: &Ledger, cap: u64) -> Result<HealthCheck> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::ports::ReportRepo;
+    use ledger::SqliteLedger;
+    use domain::ports::{EventLog, ReportRepo, SessionRepo};
     use domain::{CogState, Report, SailorState, SessionId, TicketKey};
     use std::cell::RefCell;
     use std::path::Path;
@@ -165,7 +165,7 @@ mod tests {
 
     const LEVERS: Levers = Levers { dry_run: false, after_secs: 300, cap: 3 };
 
-    fn sailor(db: &Ledger, kind: CrewKind) -> Cog {
+    fn sailor(db: &impl Ledger, kind: CrewKind) -> Cog {
         let key = TicketKey("PROJ-1".into());
         let ticket = domain::Ticket {
             key: key.clone(),
@@ -196,12 +196,12 @@ mod tests {
         Cog { session: Session { id, ..s }, liveness: Liveness::Idle }
     }
 
-    fn due(db: &Ledger, host: &Host, harness: &Aground, cog: &Cog, now: i64) -> usize {
+    fn due(db: &impl Ledger, host: &Host, harness: &Aground, cog: &Cog, now: i64) -> usize {
         plan(db, host, harness, std::slice::from_ref(cog), &LEVERS, now).unwrap().len()
     }
 
     /// A refloat recorded `secs_ago` before `NOW`.
-    fn refloated(db: &Ledger, cog: &Cog, secs_ago: i64) {
+    fn refloated(db: &impl Ledger, cog: &Cog, secs_ago: i64) {
         let at = time::OffsetDateTime::from_unix_timestamp(NOW - secs_ago).unwrap();
         let at = at.format(&time::format_description::well_known::Rfc3339).unwrap();
         db.append(&at, EventKind::CogRefloated, EntityKind::Session, &cog.session.id.0.to_string(), &serde_json::json!({ "error": "API Error: x" }))
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn only_a_cog_aground_untended_and_quiet_is_refloated() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let cog = sailor(&db, CrewKind::Sailor);
         let quiet = Host { quiet_for: 600, ..Host::default() };
         assert_eq!(due(&db, &quiet, &Aground(Some("API Error: x")), &cog, NOW), 1);
@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn tries_back_off_threefold_up_to_the_cap_and_a_report_starts_afresh() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let cog = sailor(&db, CrewKind::Sailor);
         let (host, harness) = (Host { quiet_for: 600, ..Host::default() }, Aground(Some("API Error: x")));
         refloated(&db, &cog, 600);
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_refloat_sends_the_nudge_and_records_it_and_a_dry_run_sends_nothing() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let cogs = [sailor(&db, CrewKind::Admiral)];
         let host = Host { quiet_for: 10_000_000_000, ..Host::default() };
         let dry = Levers { dry_run: true, ..LEVERS };

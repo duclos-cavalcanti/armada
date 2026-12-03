@@ -12,8 +12,8 @@ use crate::settings;
 use crate::tmux::TmuxHost;
 use crate::{context, now_rfc3339, reconcile, refloat, sync, Snapshot};
 use anyhow::{anyhow, bail, Context, Result};
-use domain::ports::{
-    AmendmentRepo, CaseRepo, ConvoyRepo, EventLog, Forge, LookoutRepo, MemoryRepo, OrderRepo, ProposalRepo, ReportRepo, SessionHost, SessionRepo,
+use domain::ports::{Ledger, 
+    ConvoyRepo, Forge, LookoutRepo, MemoryRepo, OrderRepo, ProposalRepo, SessionHost, SessionRepo,
     InspectionRepo, ShipRepo, TicketRepo, Tracker,
 };
 use domain::{
@@ -22,7 +22,7 @@ use domain::{
     LivenessThresholds, MrDraft, Order, Packet, Proposal, ProposalId, Proposed, Report, Session, Ship, ShipState, TicketDraft,
     TicketKey, TicketStatus, WorkerState,
 };
-use ledger::Ledger;
+use ledger::SqliteLedger;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -111,7 +111,7 @@ impl Pulse {
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    ledger: Ledger,
+    ledger: SqliteLedger,
     host: TmuxHost,
     forge: Box<dyn Forge + Send>,
     tracker: Box<dyn Tracker + Send>,
@@ -218,7 +218,7 @@ const WEIGH_MSG: &str = "⚓ weigh anchor — resume work.";
 /// anchor holds it. An off-sprint / not-yet-synced ticket (one filed a moment ago) won't be there
 /// (the board sync pulls only open sprints), so fetch it from the tracker and upsert via the same
 /// mapping the sync uses. A synced ticket is left untouched.
-fn ensure_ticket(ledger: &Ledger, tracker: &dyn Tracker, key: &TicketKey) -> Result<()> {
+fn ensure_ticket(ledger: &impl Ledger, tracker: &dyn Tracker, key: &TicketKey) -> Result<()> {
     if TicketRepo::get(ledger, key)?.is_some() {
         return Ok(());
     }
@@ -230,7 +230,7 @@ fn ensure_ticket(ledger: &Ledger, tracker: &dyn Tracker, key: &TicketKey) -> Res
 /// `NOT-OURS` while a teammate holds it ([`held_by_peers`]). Nobody's and `assign` (it's joining a
 /// convoy): assigned to the operator now. A dispatch leaves that to the claim. Syncs it first: the
 /// gate reads it fresh.
-fn own(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, assign: bool) -> Result<()> {
+fn own(ledger: &impl Ledger, tracker: &dyn Tracker, ticket: &TicketKey, assign: bool) -> Result<()> {
     let fresh = tracker.get(ticket)?;
     sync::record(ledger, tracker, std::slice::from_ref(&fresh), &now_rfc3339())?;
     if let Some(held) = held_by_peers(ledger, std::slice::from_ref(ticket))?.pop() {
@@ -243,7 +243,7 @@ fn own(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, assign: bool)
     Ok(())
 }
 
-fn held_by_peers(ledger: &Ledger, keys: &[TicketKey]) -> Result<Vec<String>> {
+fn held_by_peers(ledger: &impl Ledger, keys: &[TicketKey]) -> Result<Vec<String>> {
     let armada = ShipRepo::armada(ledger)?;
     let mut held = Vec::new();
     for key in keys {
@@ -257,12 +257,12 @@ fn held_by_peers(ledger: &Ledger, keys: &[TicketKey]) -> Result<Vec<String>> {
 
 /// Queue the order — a hand's for a hand-marked ticket, whatever the producer asked: whether a
 /// ticket gets a hand is the ledger's call, not the captain's.
-fn dispatch(ledger: &Ledger, order: Order) -> Result<()> {
+fn dispatch(ledger: &impl Ledger, order: Order) -> Result<()> {
     let auto_impl = order.auto_impl && !TicketRepo::is_hand(ledger, &order.ticket)?;
     ledger.dispatch(&Order { auto_impl, ..order })
 }
 
-fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Forge, cfg: &Config, cmd: Command) {
+fn apply(ledger: &impl Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Forge, cfg: &Config, cmd: Command) {
     match cmd {
         Command::RecordStatus { target, state, last_action, polled, reply } => {
             let res = record_status(ledger, &target, state, last_action, polled)
@@ -437,7 +437,7 @@ fn apply(ledger: &Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &dyn Fo
 /// `TicketLabel::Proposed` and outside any convoy, so no captain dispatches it before it's accepted. It's then
 /// held like an existing ticket. Either lands in the proposing ticket's convoy on accept unless it
 /// names one; the ticket is pulled onto the board if it's off-sprint (the ledger's FK).
-fn propose(ledger: &Ledger, tracker: &dyn Tracker, from: Option<TicketKey>, proposed: Proposed) -> Result<(ProposalId, TicketKey)> {
+fn propose(ledger: &impl Ledger, tracker: &dyn Tracker, from: Option<TicketKey>, proposed: Proposed) -> Result<(ProposalId, TicketKey)> {
     let from_convoy = match &from {
         Some(t) => TicketRepo::get(ledger, t)?.ok_or_else(|| anyhow!("{} isn't on the board", t.0))?.convoy,
         None => None,
@@ -462,7 +462,7 @@ fn propose(ledger: &Ledger, tracker: &dyn Tracker, from: Option<TicketKey>, prop
 /// Close a convoy, unless an open proposal is still bound for it: accepting one would add a ticket to
 /// a convoy already signed off. The operator settles them first. Its captain never closes a standing
 /// one: only the operator retires it.
-fn close_convoy(ledger: &Ledger, key: &ConvoyKey, captain: bool) -> Result<()> {
+fn close_convoy(ledger: &impl Ledger, key: &ConvoyKey, captain: bool) -> Result<()> {
     let standing = ConvoyRepo::active(ledger)?.iter().any(|c| &c.key == key && c.standing);
     anyhow::ensure!(!(captain && standing), "{} is standing: it's never delivered, so it stays open; report done", key.0);
     let open: Vec<String> = ProposalRepo::pending(ledger)?
@@ -484,7 +484,7 @@ fn is_proposed(tracker: &dyn Tracker, key: &TicketKey) -> Result<bool> {
 
 /// Comment `why` on the ticket and move it to Cancelled. The ledger learns it now, so the reap
 /// never moves it to Done.
-fn cancel(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, why: &str) -> Result<()> {
+fn cancel(ledger: &impl Ledger, tracker: &dyn Tracker, ticket: &TicketKey, why: &str) -> Result<()> {
     tracker.comment(ticket, why)?;
     tracker.transition(ticket, TicketStatus::Cancelled)?;
     let mut t = tracker.get(ticket)?;
@@ -497,7 +497,7 @@ fn cancel(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, why: &str)
 /// its cogs, removes its worktree and retires its order. Refused, before any change, once an MR of
 /// it has merged. Each step is idempotent, so a run cut short is safe to repeat. Says what it did.
 fn decommission<H: SessionHost>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     forge: &dyn Forge,
     tracker: &dyn Tracker,
     host: &H,
@@ -552,7 +552,7 @@ fn decommission<H: SessionHost>(
 /// the reason commented. It stays anchored, so no captain dispatches it again until it's weighed;
 /// `weigh` releases it at once (any hold on it too), its blocker edges alone gating its next dispatch.
 /// Refused once its MR has merged: that work landed.
-fn ours_to_recall(ledger: &Ledger, forge: &dyn Forge, tracker: &dyn Tracker, ticket: &TicketKey) -> Result<()> {
+fn ours_to_recall(ledger: &impl Ledger, forge: &dyn Forge, tracker: &dyn Tracker, ticket: &TicketKey) -> Result<()> {
     anyhow::ensure!(OrderRepo::get(ledger, ticket)?.is_some(), "{} has no order of the fleet's: nothing dispatched to recall", ticket.0);
     let fresh = tracker.get(ticket)?;
     sync::record(ledger, tracker, std::slice::from_ref(&fresh), &now_rfc3339())?;
@@ -577,7 +577,7 @@ fn ours_to_recall(ledger: &Ledger, forge: &dyn Forge, tracker: &dyn Tracker, tic
 
 #[allow(clippy::too_many_arguments)]
 fn recall<H: SessionHost>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     forge: &dyn Forge,
     tracker: &dyn Tracker,
     host: &H,
@@ -653,7 +653,7 @@ fn recall<H: SessionHost>(
 
 /// Put a ticket in a convoy — its only one (an off-sprint ticket is pulled onto the board first).
 /// Says what happened, naming the epic's convoy it left, if any.
-fn add_to_convoy(ledger: &Ledger, tracker: &dyn Tracker, convoy: &ConvoyKey, ticket: &TicketKey) -> Result<String> {
+fn add_to_convoy(ledger: &impl Ledger, tracker: &dyn Tracker, convoy: &ConvoyKey, ticket: &TicketKey) -> Result<String> {
     own(ledger, tracker, ticket, true)?;
     Ok(match ledger.add_member(convoy, ticket, &now_rfc3339())? {
         Some(epic) => format!("{} is in convoy {} (moved from {}, its epic's)", ticket.0, convoy.0, epic.0),
@@ -661,13 +661,13 @@ fn add_to_convoy(ledger: &Ledger, tracker: &dyn Tracker, convoy: &ConvoyKey, tic
     })
 }
 
-fn open_proposal(ledger: &Ledger, id: &ProposalId) -> Result<Proposal> {
+fn open_proposal(ledger: &impl Ledger, id: &ProposalId) -> Result<Proposal> {
     ProposalRepo::get(ledger, id)?.filter(|p| p.ended_at.is_none()).ok_or_else(|| anyhow!("proposal {} isn't open", id.0))
 }
 
 /// Accept an open proposal and settle it as its ticket, landing it in its convoy (`convoy` when
 /// given, else the one it carries). A ticket filed for it loses its `TicketLabel::Proposed`: it's official.
-fn accept_proposal(ledger: &Ledger, tracker: &dyn Tracker, id: &ProposalId, convoy: Option<ConvoyKey>) -> Result<TicketKey> {
+fn accept_proposal(ledger: &impl Ledger, tracker: &dyn Tracker, id: &ProposalId, convoy: Option<ConvoyKey>) -> Result<TicketKey> {
     let mut p = open_proposal(ledger, id)?;
     p.proposed.override_convoy(convoy);
     let key = match p.proposed {
@@ -687,7 +687,7 @@ fn accept_proposal(ledger: &Ledger, tracker: &dyn Tracker, id: &ProposalId, conv
 }
 
 /// Drop an open proposal. A ticket filed for it is cancelled; an existing one is left as it was.
-fn drop_proposal(ledger: &Ledger, tracker: &dyn Tracker, id: &ProposalId) -> Result<String> {
+fn drop_proposal(ledger: &impl Ledger, tracker: &dyn Tracker, id: &ProposalId) -> Result<String> {
     let p = open_proposal(ledger, id)?;
     let mut said = format!("dropped proposal {}", id.0);
     if let Proposed::Existing { ticket, .. } = &p.proposed {
@@ -703,7 +703,7 @@ fn drop_proposal(ledger: &Ledger, tracker: &dyn Tracker, id: &ProposalId) -> Res
 /// Launch a ship: open the MR for the worktree's branch. The target is the explicit one, else the
 /// ticket's order fork base (a stacked child targets its parent), else origin's default branch.
 /// A ticket whose MR is already open (a rework relaunching) gets it rewritten, not a second one.
-fn launch(ledger: &Ledger, forge: &dyn Forge, l: Launch) -> Result<String> {
+fn launch(ledger: &impl Ledger, forge: &dyn Forge, l: Launch) -> Result<String> {
     if let Some(ship) = l.ticket.as_ref().map(|k| open_ship(ledger, k)).transpose()?.flatten() {
         forge.describe_mr(ship.iid, &l.title, &l.description)?;
         return Ok(ship.url);
@@ -734,7 +734,7 @@ fn iid_of(url: &str) -> Result<i64> {
 /// Post a lookout's review — a summary comment, or one finding as a resolvable thread — approving
 /// or requesting changes only on an ally's MR: our own merges on the team's approvals, never on the
 /// fleet's own say, and is held by its open threads.
-pub(crate) fn post_review(ledger: &Ledger, forge: &dyn Forge, cmd: &wire::ReviewPostCmd) -> Result<()> {
+pub(crate) fn post_review(ledger: &impl Ledger, forge: &dyn Forge, cmd: &wire::ReviewPostCmd) -> Result<()> {
     if cmd.thread {
         return forge.post_thread(cmd.iid, &cmd.body);
     }
@@ -755,7 +755,7 @@ pub(crate) fn post_review(ledger: &Ledger, forge: &dyn Forge, cmd: &wire::Review
     forge.post_review(cmd.iid, &cmd.body, cmd.approve)
 }
 
-pub(crate) fn ship_view(ledger: &Ledger, forge: &dyn Forge, iid: i64) -> Result<domain::ShipView> {
+pub(crate) fn ship_view(ledger: &impl Ledger, forge: &dyn Forge, iid: i64) -> Result<domain::ShipView> {
     let ship = ShipRepo::get_by_iid(ledger, iid)?.ok_or_else(|| anyhow!("!{iid}: not in the armada (synced yet?)"))?;
     let snapshot = ShipRepo::snapshot(ledger, &ship.id)?;
     let ours = reconcile::is_ours(ledger, &ship)?;
@@ -763,7 +763,7 @@ pub(crate) fn ship_view(ledger: &Ledger, forge: &dyn Forge, iid: i64) -> Result<
 }
 
 /// A ticket's full text from the tracker, plus the fleet's hold on it from the ledger.
-pub(crate) fn read_ticket(ledger: &Ledger, tracker: &dyn Tracker, key: &TicketKey) -> Result<domain::TicketDetail> {
+pub(crate) fn read_ticket(ledger: &impl Ledger, tracker: &dyn Tracker, key: &TicketKey) -> Result<domain::TicketDetail> {
     let mut detail = tracker.read(key)?;
     if TicketRepo::get(ledger, key)?.is_some_and(|t| t.held) {
         detail.held = Some(ledger.held_reason(key)?.unwrap_or_default());
@@ -775,7 +775,7 @@ pub(crate) fn read_ticket(ledger: &Ledger, tracker: &dyn Tracker, key: &TicketKe
 /// already exists, an omitted title or plan keeps its own, so re-opening to change one never
 /// blanks the other.
 fn open_convoy(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     tracker: &dyn Tracker,
     key: &ConvoyKey,
     title: Option<&str>,
@@ -817,25 +817,25 @@ pub struct Amend {
     pub by: CrewKind,
 }
 
-pub(crate) fn delegated(ledger: &Ledger, convoy: &ConvoyKey) -> Result<()> {
+pub(crate) fn delegated(ledger: &impl Ledger, convoy: &ConvoyKey) -> Result<()> {
     let on = ConvoyRepo::active(ledger)?.iter().any(|c| &c.key == convoy && c.delegation);
     anyhow::ensure!(on, "convoy {} isn't delegated: that call is the operator's", convoy.0);
     Ok(())
 }
 
-fn delegated_on(ledger: &Ledger, captain: Option<&ConvoyKey>, ticket: &TicketKey) -> Result<()> {
+fn delegated_on(ledger: &impl Ledger, captain: Option<&ConvoyKey>, ticket: &TicketKey) -> Result<()> {
     match captain {
         Some(c) => delegated(ledger, c).and_then(|()| in_convoy(ledger, c, ticket)),
         None => Ok(()),
     }
 }
 
-fn standing_holds(ledger: &Ledger, ticket: &TicketKey) -> Result<bool> {
+fn standing_holds(ledger: &impl Ledger, ticket: &TicketKey) -> Result<bool> {
     let theirs = TicketRepo::get(ledger, ticket)?.and_then(|t| t.convoy);
     Ok(ConvoyRepo::active(ledger)?.iter().any(|c| c.standing && Some(&c.key) == theirs.as_ref()))
 }
 
-fn settles(ledger: &Ledger, lane: Option<&Lane>, id: &ProposalId, into: Option<&ConvoyKey>) -> Result<()> {
+fn settles(ledger: &impl Ledger, lane: Option<&Lane>, id: &ProposalId, into: Option<&ConvoyKey>) -> Result<()> {
     let Some(l) = lane else { return Ok(()) };
     let c = &l.convoy;
     let p = open_proposal(ledger, id)?;
@@ -857,7 +857,7 @@ fn settles(ledger: &Ledger, lane: Option<&Lane>, id: &ProposalId, into: Option<&
     Ok(())
 }
 
-fn settled(ledger: &Ledger, id: &ProposalId, lane: Option<&Lane>, accepted_as: Option<&TicketKey>) -> Result<()> {
+fn settled(ledger: &impl Ledger, id: &ProposalId, lane: Option<&Lane>, accepted_as: Option<&TicketKey>) -> Result<()> {
     let Some(l) = lane else { return Ok(()) };
     ledger.append(
         &now_rfc3339(),
@@ -869,7 +869,7 @@ fn settled(ledger: &Ledger, id: &ProposalId, lane: Option<&Lane>, accepted_as: O
     Ok(())
 }
 
-fn recommend(ledger: &Ledger, captain: &ConvoyKey, ticket: &TicketKey, body: String) -> Result<String> {
+fn recommend(ledger: &impl Ledger, captain: &ConvoyKey, ticket: &TicketKey, body: String) -> Result<String> {
     in_convoy(ledger, captain, ticket)?;
     let case = ledger.pending_case(ticket)?.ok_or_else(|| anyhow!("{} has no escalation awaiting its answer", ticket.0))?;
     ledger.recommend(&case.id, &domain::Recommendation { body: body.trim().into(), recommended_at: now_rfc3339() })?;
@@ -877,7 +877,7 @@ fn recommend(ledger: &Ledger, captain: &ConvoyKey, ticket: &TicketKey, body: Str
 }
 
 /// A captain changes only its own convoy's tickets: `ticket` must be in `convoy`.
-pub(crate) fn in_convoy(ledger: &Ledger, convoy: &ConvoyKey, ticket: &TicketKey) -> Result<()> {
+pub(crate) fn in_convoy(ledger: &impl Ledger, convoy: &ConvoyKey, ticket: &TicketKey) -> Result<()> {
     let theirs = TicketRepo::get(ledger, ticket)?.and_then(|t| t.convoy);
     anyhow::ensure!(
         theirs.as_ref() == Some(convoy),
@@ -891,7 +891,7 @@ pub(crate) fn in_convoy(ledger: &Ledger, convoy: &ConvoyKey, ticket: &TicketKey)
 /// A captain amends a ticket in its convoy: the description is replaced, and the change goes on the
 /// ticket as a comment (the diff, why, the case it settles) and in the ledger, so the operator can
 /// review it afterwards and reverse it with a ruling.
-fn amend_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, description: &str, a: &Amend) -> Result<()> {
+fn amend_ticket(ledger: &impl Ledger, tracker: &dyn Tracker, ticket: &TicketKey, description: &str, a: &Amend) -> Result<()> {
     let before = tracker.read(ticket)?.description;
     tracker.edit(ticket, description)?;
     let diff = similar::TextDiff::from_lines(before.trim_end(), description.trim_end()).unified_diff().context_radius(2).to_string();
@@ -921,7 +921,7 @@ fn amended_note(head: &str, diff: &str) -> String {
     format!("{head}\n\n```diff\n{cut}\n{tail}")
 }
 
-fn file_amendment(ledger: &Ledger, tracker: &dyn Tracker, from: TicketKey, ticket: TicketKey, edit: String, threads: Vec<String>) -> Result<String> {
+fn file_amendment(ledger: &impl Ledger, tracker: &dyn Tracker, from: TicketKey, ticket: TicketKey, edit: String, threads: Vec<String>) -> Result<String> {
     anyhow::ensure!(from != ticket, "{} can't amend itself: a change to its own ACs is an escalation", ticket.0);
     anyhow::ensure!(!edit.trim().is_empty(), "an amendment carries the exact edit");
     ensure_ticket(ledger, tracker, &ticket)?;
@@ -945,7 +945,7 @@ fn file_amendment(ledger: &Ledger, tracker: &dyn Tracker, from: TicketKey, ticke
     Ok(format!("amendment {} on {}{replaced}: pending its convoy's captain", id.0, ticket.0))
 }
 
-fn edit_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, description: &str, amend: Option<&Amend>, amendment: Option<&AmendmentId>) -> Result<()> {
+fn edit_ticket(ledger: &impl Ledger, tracker: &dyn Tracker, ticket: &TicketKey, description: &str, amend: Option<&Amend>, amendment: Option<&AmendmentId>) -> Result<()> {
     let applying = amendment.map(|id| open_amendment_on(ledger, id, ticket)).transpose()?;
     match amend {
         Some(a) if a.by == CrewKind::Navigator => {
@@ -966,7 +966,7 @@ fn edit_ticket(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, descr
     }
 }
 
-fn amendable(ledger: &Ledger, tracker: &dyn Tracker, captain: &ConvoyKey, asked: &Amendment) -> Result<()> {
+fn amendable(ledger: &impl Ledger, tracker: &dyn Tracker, captain: &ConvoyKey, asked: &Amendment) -> Result<()> {
     in_convoy(ledger, captain, &asked.from_ticket)?;
     own(ledger, tracker, &asked.ticket, false)?;
     let convoyless_ours = TicketRepo::get(ledger, &asked.ticket)?.is_some_and(|t| t.convoy.is_none() && t.assignee.is_some());
@@ -976,13 +976,13 @@ fn amendable(ledger: &Ledger, tracker: &dyn Tracker, captain: &ConvoyKey, asked:
     in_convoy(ledger, captain, &asked.ticket)
 }
 
-fn open_amendment_on(ledger: &Ledger, id: &AmendmentId, ticket: &TicketKey) -> Result<Amendment> {
+fn open_amendment_on(ledger: &impl Ledger, id: &AmendmentId, ticket: &TicketKey) -> Result<Amendment> {
     let a = ledger.amendment(id)?.filter(|a| a.ended_at.is_none()).ok_or_else(|| anyhow!("amendment {} isn't open", id.0))?;
     anyhow::ensure!(&a.ticket == ticket, "amendment {} is on {}, not {}", id.0, a.ticket.0, ticket.0);
     Ok(a)
 }
 
-fn applied_amendment(ledger: &Ledger, id: &AmendmentId, why: &str, captain: Option<&ConvoyKey>) -> Result<String> {
+fn applied_amendment(ledger: &impl Ledger, id: &AmendmentId, why: &str, captain: Option<&ConvoyKey>) -> Result<String> {
     anyhow::ensure!(!why.trim().is_empty(), "say how it was applied (--why): it goes back to the reviewer's thread");
     let a = ledger.amendment(id)?.filter(|a| a.ended_at.is_none()).ok_or_else(|| anyhow!("amendment {} isn't open", id.0))?;
     if let Some(c) = captain {
@@ -992,7 +992,7 @@ fn applied_amendment(ledger: &Ledger, id: &AmendmentId, why: &str, captain: Opti
     Ok(format!("amendment {} on {} applied", id.0, a.ticket.0))
 }
 
-fn settle_amendment(ledger: &Ledger, id: &AmendmentId, refer: bool, why: &str, captain: Option<&ConvoyKey>) -> Result<String> {
+fn settle_amendment(ledger: &impl Ledger, id: &AmendmentId, refer: bool, why: &str, captain: Option<&ConvoyKey>) -> Result<String> {
     anyhow::ensure!(!why.trim().is_empty(), "say why (--why): it goes back to the reviewer's thread");
     let a = ledger.amendment(id)?.filter(|a| a.ended_at.is_none()).ok_or_else(|| anyhow!("amendment {} isn't open", id.0))?;
     match captain {
@@ -1014,7 +1014,7 @@ pub struct Lane {
     pub by: CrewKind,
 }
 
-fn lane_link(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, other: &TicketKey, link: domain::TicketLink, on: bool, l: &Lane) -> Result<()> {
+fn lane_link(ledger: &impl Ledger, tracker: &dyn Tracker, ticket: &TicketKey, other: &TicketKey, link: domain::TicketLink, on: bool, l: &Lane) -> Result<()> {
     in_convoy(ledger, &l.convoy, ticket)?;
     let blocks = link == domain::TicketLink::BlockedBy;
     match link {
@@ -1041,7 +1041,7 @@ fn lane_link(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, other: 
 
 /// Add or remove a link between two tickets in the tracker. A blocking edge goes into the ledger
 /// too, so the line holds (or frees) the ticket now, not at the next sync.
-fn link_ticket(ledger: &Ledger, tracker: &dyn Tracker, key: &TicketKey, other: &TicketKey, link: domain::TicketLink, on: bool) -> Result<()> {
+fn link_ticket(ledger: &impl Ledger, tracker: &dyn Tracker, key: &TicketKey, other: &TicketKey, link: domain::TicketLink, on: bool) -> Result<()> {
     let blocks = link == domain::TicketLink::BlockedBy;
     tracker.link(key, other, link, on)?;
     if blocks {
@@ -1059,13 +1059,13 @@ fn link_ticket(ledger: &Ledger, tracker: &dyn Tracker, key: &TicketKey, other: &
 
 /// Move a ticket under `epic` in the tracker, then re-read it into the ledger: its epic shows at
 /// once, not at the next sync. A convoy's own membership (`convoy add`) is a separate matter.
-fn set_epic(ledger: &Ledger, tracker: &dyn Tracker, ticket: &TicketKey, epic: &ConvoyKey) -> Result<()> {
+fn set_epic(ledger: &impl Ledger, tracker: &dyn Tracker, ticket: &TicketKey, epic: &ConvoyKey) -> Result<()> {
     tracker.set_epic(ticket, epic)?;
     TicketRepo::sync(ledger, &tracker.get(ticket)?, &now_rfc3339())
 }
 
 /// The blockers of `ticket` not yet Done/Cancelled.
-fn waiting_on(ledger: &Ledger, blockers: &[TicketKey]) -> Result<Vec<TicketKey>> {
+fn waiting_on(ledger: &impl Ledger, blockers: &[TicketKey]) -> Result<Vec<TicketKey>> {
     let mut open = Vec::new();
     for b in blockers {
         let status = TicketRepo::get(ledger, b)?.and_then(|t| t.status);
@@ -1079,7 +1079,7 @@ fn waiting_on(ledger: &Ledger, blockers: &[TicketKey]) -> Result<Vec<TicketKey>>
 /// Arm a ticket's open MR to merge once its gates pass. Refused while the ticket is held or has an
 /// open blocker: the fleet's gates must hold at the moment the arm happens, not only when the sailor
 /// launched (a hold or a blocker can land mid-sweep).
-fn arm(ledger: &Ledger, forge: &dyn Forge, key: &TicketKey, merges: bool) -> Result<()> {
+fn arm(ledger: &impl Ledger, forge: &dyn Forge, key: &TicketKey, merges: bool) -> Result<()> {
     let ticket = TicketRepo::get(ledger, key)?.ok_or_else(|| anyhow!("{}: not on the board", key.0))?;
     anyhow::ensure!(!ticket.held, "{} is anchored — not arming (fleetc weigh it first)", key.0);
     anyhow::ensure!(!TicketRepo::is_moored(ledger, key)?, "{} is moored — not arming (fleetc unmoor it to land)", key.0);
@@ -1101,7 +1101,7 @@ fn arm(ledger: &Ledger, forge: &dyn Forge, key: &TicketKey, merges: bool) -> Res
 
 /// Moor a ticket — its MR keeps its sailor (rebase, parley, repair) but `arm` refuses it — or cast
 /// it off. Mooring disarms an armed MR; casting off clears `swept`, so the next pass sweeps and arms.
-fn moor(ledger: &Ledger, forge: &dyn Forge, key: &TicketKey, moored: bool) -> Result<()> {
+fn moor(ledger: &impl Ledger, forge: &dyn Forge, key: &TicketKey, moored: bool) -> Result<()> {
     TicketRepo::set_moored(ledger, key, moored, &now_rfc3339())?;
     let Some(ship) = open_ship(ledger, key)? else { return Ok(()) };
     if moored {
@@ -1116,12 +1116,12 @@ fn moor(ledger: &Ledger, forge: &dyn Forge, key: &TicketKey, moored: bool) -> Re
 /// Re-read a ship the fleet just changed on the forge (armed, disarmed, drafted), so the ledger — and
 /// the dashboard — show it now, not at the next sync. Best-effort: the sync catches up regardless.
 /// The ticket's open MR, if it has one.
-fn open_ship(ledger: &Ledger, ticket: &TicketKey) -> Result<Option<Ship>> {
+fn open_ship(ledger: &impl Ledger, ticket: &TicketKey) -> Result<Option<Ship>> {
     Ok(ledger.armada()?.into_iter().find(|s| s.ticket.as_ref() == Some(ticket) && s.ended_at.is_none()))
 }
 
 /// Keep an MR from merging: disarm it, clear `swept` so the next sweep re-arms, and draft it.
-fn hold_ship(ledger: &Ledger, forge: &dyn Forge, ship: &Ship) -> Result<()> {
+fn hold_ship(ledger: &impl Ledger, forge: &dyn Forge, ship: &Ship) -> Result<()> {
     let iid = ship.iid;
     forge.disarm(iid).with_context(|| format!("disarming !{iid} failed"))?;
     ShipRepo::set_swept(ledger, &ship.id, None)?;
@@ -1130,7 +1130,7 @@ fn hold_ship(ledger: &Ledger, forge: &dyn Forge, ship: &Ship) -> Result<()> {
 
 /// Record a verdict on the open case of the ticket's escalated worker or sailor. A re-report of the
 /// same question stays judged; a new question is a new case, uninspected until it's judged in turn.
-fn inspect(ledger: &Ledger, ticket: &TicketKey, verdict: Verdict, body: String) -> Result<()> {
+fn inspect(ledger: &impl Ledger, ticket: &TicketKey, verdict: Verdict, body: String) -> Result<()> {
     let (session, report) = reconcile::escalation(ledger, ticket)?
         .ok_or_else(|| anyhow!("{} has no escalated worker or sailor to inspect", ticket.0))?;
     let case = ledger.open_case(&session.id)?.ok_or_else(|| anyhow!("{}: its escalation has no open case", ticket.0))?;
@@ -1139,14 +1139,14 @@ fn inspect(ledger: &Ledger, ticket: &TicketKey, verdict: Verdict, body: String) 
 }
 
 /// Set entries of the project's memory, each checked whole first: a bad edit changes nothing.
-fn remember(ledger: &Ledger, memory: &domain::Memory) -> Result<String> {
+fn remember(ledger: &impl Ledger, memory: &domain::Memory) -> Result<String> {
     memory.validate()?;
     let n = MemoryRepo::remember(ledger, memory, &now_rfc3339())?;
     held(ledger, &format!("{n} set"))
 }
 
 /// What the memory holds now, after `done`.
-fn held(ledger: &Ledger, done: &str) -> Result<String> {
+fn held(ledger: &impl Ledger, done: &str) -> Result<String> {
     let m = MemoryRepo::memory(ledger)?;
     Ok(format!("{done}: the memory holds {} refused, {} standing rulings", m.refused.len(), m.rulings.len()))
 }
@@ -1156,7 +1156,7 @@ fn held(ledger: &Ledger, done: &str) -> Result<String> {
 /// it; with none, it stands alone. Either way it goes to the worker or sailor on the ticket, if one
 /// is. Nothing is ruled while the lookout is still judging. A ruling on the ruling cap's escalation
 /// weighs the ticket too: its sailor goes on, and the count restarts.
-fn rule<H: SessionHost>(ledger: &Ledger, host: &H, ticket: TicketKey, question: String, answer: String, by: Ruler) -> Result<String> {
+fn rule<H: SessionHost>(ledger: &impl Ledger, host: &H, ticket: TicketKey, question: String, answer: String, by: Ruler) -> Result<String> {
     anyhow::ensure!(!question.trim().is_empty() && !answer.trim().is_empty(), "a ruling has a question and an answer");
     let ruling = Ruling { question: question.trim().into(), answer: answer.trim().into(), ruled_at: now_rfc3339(), by };
     let pending = ledger.pending_case(&ticket)?;
@@ -1195,7 +1195,7 @@ fn rule<H: SessionHost>(ledger: &Ledger, host: &H, ticket: TicketKey, question: 
 /// the ticket is. Its live cogs are sunk and its MR held as a draft; the order is re-dated, so
 /// reconcile launches the builder in the same worktree, on the same branch and MR.
 fn rework<H: SessionHost>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     tracker: &dyn Tracker,
     forge: &dyn Forge,
     host: &H,
@@ -1220,7 +1220,7 @@ fn rework<H: SessionHost>(
     OrderRepo::rework(ledger, ticket, !hand, &now_rfc3339())
 }
 
-fn refresh(ledger: &Ledger, forge: &dyn Forge, ship: &Ship) {
+fn refresh(ledger: &impl Ledger, forge: &dyn Forge, ship: &Ship) {
     if let Err(e) = reconcile::fresh_snapshot(ledger, forge, ship) {
         tracing::warn!("!{} not refreshed: {e:#}", ship.iid);
     }
@@ -1235,7 +1235,7 @@ fn refresh(ledger: &Ledger, forge: &dyn Forge, ship: &Ship) {
 /// until it concludes. Then it resumes the cogs. A forge step that fails is reported with what already happened, so the
 /// caller can react (e.g. a forge without drafts).
 fn anchor_ticket<H: SessionHost>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     forge: &dyn Forge,
     host: &H,
     ticket: &TicketKey,
@@ -1271,7 +1271,7 @@ fn anchor_ticket<H: SessionHost>(
 /// Compose a captain's convoy slice: every ticket in the convoy, each marked `ready` (fleetd's
 /// `is_ready` frontier) + `dispatched` (an order exists), plus a light cog/ship awareness. The
 /// captain dispatches `ready && !dispatched` and closes the convoy once every ticket is terminal.
-pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: bool) -> Result<ConvoyView> {
+pub(crate) fn build_convoy_view(ledger: &impl Ledger, convoy: &ConvoyKey, stacks: bool) -> Result<ConvoyView> {
     let armada = ShipRepo::armada(ledger)?;
     let board = TicketRepo::board(ledger)?;
     let goal = ConvoyRepo::goal(ledger, convoy)?;
@@ -1335,7 +1335,7 @@ pub(crate) fn build_convoy_view(ledger: &Ledger, convoy: &ConvoyKey, stacks: boo
 /// Compose a cog's work-packet from the ledger: its dispatch order, its open ship + the ship's
 /// latest snapshot, the cached ticket, and which of its blockers are still open. A pure read (the fresh-poll that keeps the snapshot
 /// current happens at LaunchSailor); the sailor calls this at boot to decide its sweep.
-pub(crate) fn build_packet(ledger: &Ledger, ticket: &TicketKey) -> Result<Packet> {
+pub(crate) fn build_packet(ledger: &impl Ledger, ticket: &TicketKey) -> Result<Packet> {
     let order = OrderRepo::get(ledger, ticket)?;
     let ship = ShipRepo::armada(ledger)?
         .into_iter()
@@ -1353,7 +1353,7 @@ pub(crate) fn build_packet(ledger: &Ledger, ticket: &TicketKey) -> Result<Packet
 }
 
 /// The live cog(s) on a ticket (sessions not yet ended).
-fn live_cogs_on(ledger: &Ledger, ticket: &TicketKey) -> Result<Vec<Session>> {
+fn live_cogs_on(ledger: &impl Ledger, ticket: &TicketKey) -> Result<Vec<Session>> {
     Ok(SessionRepo::for_ticket(ledger, ticket)?.into_iter().filter(|s| s.ended_at.is_none()).collect())
 }
 
@@ -1425,7 +1425,7 @@ impl ControlTarget {
 /// The live session(s) a control/send verb targets — the ONE resolution shared by anchor/weigh/sink
 /// and send. Worker/sailor/hand/admiral resolve by (ticket, kind); a captain by its convoy; a lookout
 /// by its ship (every lookout, when none is named).
-fn live_sessions_for(ledger: &Ledger, target: &ControlTarget) -> Result<Vec<Session>> {
+fn live_sessions_for(ledger: &impl Ledger, target: &ControlTarget) -> Result<Vec<Session>> {
     Ok(match target {
         ControlTarget::Cog { cog, ticket } => {
             live_cogs_on(ledger, ticket)?.into_iter().filter(|s| s.kind == *cog).collect()
@@ -1450,7 +1450,7 @@ fn live_sessions_for(ledger: &Ledger, target: &ControlTarget) -> Result<Vec<Sess
 /// Push an operator message into the target cog's tmux pane(s), submitted as a prompt to its claude
 /// session. No DB gate (it's a nudge, not a hold); a no-live-cog match is a benign no-op, but a pane
 /// that won't take it is an error the operator sees. Shares `live_sessions_for` with the control verbs.
-fn send<H: SessionHost>(ledger: &Ledger, host: &H, target: &ControlTarget, message: &str) -> Result<()> {
+fn send<H: SessionHost>(ledger: &impl Ledger, host: &H, target: &ControlTarget, message: &str) -> Result<()> {
     for s in live_sessions_for(ledger, target)? {
         host.send(&s.tmux_session, message)?;
     }
@@ -1461,7 +1461,7 @@ fn send<H: SessionHost>(ledger: &Ledger, host: &H, target: &ControlTarget, messa
 /// ticketed cog's hold is its own session, a captain's is the convoy, the lookouts' is their one
 /// control row — but the session-reaching half (the graceful nudge, or the sink teardown) is uniform
 /// (`signal`). The gate lives on the TRIGGER SOURCE so the cold cogs don't relaunch under anchor.
-fn control<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, target: &ControlTarget) -> Result<()> {
+fn control<H: SessionHost>(ledger: &impl Ledger, host: &H, verb: Verb, target: &ControlTarget) -> Result<()> {
     match target {
         ControlTarget::Cog { cog, ticket } => control_cog(ledger, host, verb, *cog, ticket),
         ControlTarget::Captain { convoy } => control_captain(ledger, host, verb, convoy),
@@ -1473,13 +1473,13 @@ fn control<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, target: &Contr
 /// Worker/sailor/hand — the homogeneous ticketed surface, whose DB gate IS the session. anchor/weigh
 /// set it on the live cog of that kind on the ticket; sink has no gate (the ended row blocks the
 /// re-spawn). Then `signal` that same session. A no-live-cog match is a benign no-op.
-fn control_cog<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, cog: CrewKind, ticket: &TicketKey) -> Result<()> {
+fn control_cog<H: SessionHost>(ledger: &impl Ledger, host: &H, verb: Verb, cog: CrewKind, ticket: &TicketKey) -> Result<()> {
     hold_sessions(ledger, host, verb, live_sessions_for(ledger, &ControlTarget::Cog { cog, ticket: ticket.clone() })?)
 }
 
 /// Apply a control verb to ticketed sessions, whose DB gate IS the session: anchor/weigh set or clear
 /// it, sink has none (the ended row blocks the re-spawn); then `signal` each.
-fn hold_sessions<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, sessions: Vec<Session>) -> Result<()> {
+fn hold_sessions<H: SessionHost>(ledger: &impl Ledger, host: &H, verb: Verb, sessions: Vec<Session>) -> Result<()> {
     for s in sessions {
         match verb {
             Verb::Anchor => SessionRepo::anchor(ledger, &s.id, &now_rfc3339())?,
@@ -1494,7 +1494,7 @@ fn hold_sessions<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, sessions
 /// A captain — the hold lives on the CONVOY (the trigger source), not the cold session. anchor/sink
 /// set the convoy gate (reconcile won't relaunch) + weigh clears it; a convoy with no live captain
 /// still takes the gate (it holds the next launch). Then `signal` the live captain on that convoy.
-fn control_captain<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, convoy: &ConvoyKey) -> Result<()> {
+fn control_captain<H: SessionHost>(ledger: &impl Ledger, host: &H, verb: Verb, convoy: &ConvoyKey) -> Result<()> {
     let now = now_rfc3339();
     match verb {
         Verb::Anchor | Verb::Sink => ConvoyRepo::anchor(ledger, convoy, &now)?,
@@ -1512,7 +1512,7 @@ fn control_captain<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, convoy
 /// the convoy's reason. Its weigh releases exactly those: a ticket already anchored for a reason of
 /// its own is left as it is, either way. Best-effort per ticket: one that fails is named, the rest
 /// still hold. A no-op for any target but a captain.
-fn hold_convoy<H: SessionHost>(ledger: &Ledger, forge: &dyn Forge, host: &H, target: &ControlTarget, anchor: bool) -> Result<()> {
+fn hold_convoy<H: SessionHost>(ledger: &impl Ledger, forge: &dyn Forge, host: &H, target: &ControlTarget, anchor: bool) -> Result<()> {
     let ControlTarget::Captain { convoy } = target else { return Ok(()) };
     let reason = format!("convoy {} anchored", convoy.0);
     let mut failed = Vec::new();
@@ -1537,7 +1537,7 @@ fn hold_convoy<H: SessionHost>(ledger: &Ledger, forge: &dyn Forge, host: &H, tar
 /// The lookouts — their hold lives on the `lookout` row, over them all. anchor/sink set it + weigh
 /// clears it; then `signal` every live lookout. Sinking ONE (its MR's `iid`) ends just that review:
 /// its MR is marked reviewed, so it waits for its next push.
-fn control_lookout<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, iid: Option<i64>) -> Result<()> {
+fn control_lookout<H: SessionHost>(ledger: &impl Ledger, host: &H, verb: Verb, iid: Option<i64>) -> Result<()> {
     let now = now_rfc3339();
     match (verb, iid) {
         (Verb::Anchor | Verb::Weigh, Some(_)) => bail!("anchor / weigh hold every lookout: drop --iid"),
@@ -1554,7 +1554,7 @@ fn control_lookout<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, iid: O
 /// The session-reaching half of a control verb, uniform across every target: anchor pushes the
 /// graceful stop, weigh the resume nudge, sink ends the row + kills the tmux + logs the CDC (the
 /// payload keyed off whichever of ticket/convoy the session carries). The DB gate is the caller's.
-fn signal<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, s: &Session) -> Result<()> {
+fn signal<H: SessionHost>(ledger: &impl Ledger, host: &H, verb: Verb, s: &Session) -> Result<()> {
     match verb {
         // The hold is the ledger's; the nudge is best-effort (a dead pane can't take it).
         Verb::Anchor => {
@@ -1594,7 +1594,7 @@ fn signal<H: SessionHost>(ledger: &Ledger, host: &H, verb: Verb, s: &Session) ->
 /// The fresh poll a worker's `trials` or `concluded` is checked against: its open MR as the forge
 /// has it now. A read, run off the loop on the server's thread. `None`: the report needs none, or
 /// the poll failed (then the check falls back to the last sync).
-pub(crate) fn status_poll(ledger: &Ledger, forge: &dyn Forge, target: &ControlTarget, state: CogState) -> Option<domain::ShipSnapshot> {
+pub(crate) fn status_poll(ledger: &impl Ledger, forge: &dyn Forge, target: &ControlTarget, state: CogState) -> Option<domain::ShipSnapshot> {
     let (CogState::Worker(WorkerState::Trials | WorkerState::Concluded), ControlTarget::Cog { ticket, .. }) = (state, target) else {
         return None;
     };
@@ -1604,7 +1604,7 @@ pub(crate) fn status_poll(ledger: &Ledger, forge: &dyn Forge, target: &ControlTa
 
 /// Record a cog's report, checked against `polled` (`status_poll`) where its state needs the MR.
 fn record_status(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     target: &ControlTarget,
     state: CogState,
     last_action: Option<String>,
@@ -1683,7 +1683,7 @@ fn record_status(
     Ok(format!("case #{} raised: a captain inspects it. Wait in your pane for the answer.", case.id.0))
 }
 
-fn tick_liveness(ledger: &Ledger, host: &TmuxHost, snapshot: &Snapshot, thresholds: &LivenessThresholds) {
+fn tick_liveness(ledger: &impl Ledger, host: &TmuxHost, snapshot: &Snapshot, thresholds: &LivenessThresholds) {
     match context(ledger, host, thresholds) {
         Ok(cogs) => *snapshot.lock().unwrap() = cogs,
         Err(e) => tracing::error!("liveness tick error: {e:#}"),
@@ -1692,7 +1692,7 @@ fn tick_liveness(ledger: &Ledger, host: &TmuxHost, snapshot: &Snapshot, threshol
 
 /// Sync the board + armada, then record a `TickRan` event carrying the change-count
 /// span (no-op detection) and the counts. Trait objects so it's testable with fakes.
-pub fn tick_sync(ledger: &Ledger, forge: &dyn Forge, tracker: &dyn Tracker, reach: &mut crate::health::Reach) -> Result<()> {
+pub fn tick_sync(ledger: &impl Ledger, forge: &dyn Forge, tracker: &dyn Tracker, reach: &mut crate::health::Reach) -> Result<()> {
     let now = now_rfc3339();
     let before = ledger.total_changes();
     // Each remote on its own: a tracker that fails doesn't keep the forge's MRs from syncing.
@@ -1738,7 +1738,7 @@ fn prune(cmd: &str, checkout: &str) -> std::thread::JoinHandle<()> {
 /// `health_checked` event, every named check in it, which the dashboard's `fleet:` light and Health
 /// tab read, and logged: a failure loudly, as it holds the lookouts until it passes.
 fn tick_health(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     cfg: &Config,
     reach: &crate::health::Reach,
     backlog: Option<&std::sync::Mutex<crate::grafana::Backlog>>,
@@ -1779,6 +1779,8 @@ fn tick_health(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::ports::{AmendmentRepo, CaseRepo, ReportRepo};
+    use ledger::SqliteLedger;
     const LEVERS: reconcile::Levers = reconcile::Levers {
         dry_run: false,
         healthy: true,
@@ -1813,7 +1815,7 @@ mod tests {
     use domain::*;
 
     /// A report as the server relays it: polled for the MR where its state needs it, then recorded.
-    fn status(db: &Ledger, forge: &dyn Forge, target: &ControlTarget, state: CogState, last_action: Option<String>) -> Result<String> {
+    fn status(db: &impl Ledger, forge: &dyn Forge, target: &ControlTarget, state: CogState, last_action: Option<String>) -> Result<String> {
         record_status(db, target, state, last_action, status_poll(db, forge, target, state))
     }
 
@@ -2054,7 +2056,7 @@ mod tests {
 
     #[test]
     fn a_convoy_opens_on_an_epic_holding_a_teammates_ticket_and_names_it_an_ally() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let epic = ConvoyKey("PROJ-50".into());
         let child = |k: &str, who: Option<&str>, status| TrackerTicket { convoy: Some(epic.clone()), assignee: who.map(String::from), ..tt(k, status) };
         let tracker = FakeTracker::new(vec![
@@ -2078,7 +2080,7 @@ mod tests {
 
     #[test]
     fn a_teammates_todo_ticket_in_a_convoy_is_an_ally_never_dispatched_that_still_blocks() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let epic = ConvoyKey("PROJ-50".into());
         let child = |k: &str, who: &str, blockers: &[&str]| TrackerTicket {
             convoy: Some(epic.clone()),
@@ -2109,13 +2111,13 @@ mod tests {
 
     #[test]
     fn re_opening_a_convoy_keeps_the_title_plan_or_goal_it_leaves_out() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let c9 = ConvoyKey("PROJ-9".into());
         let mut proof = tt("PROJ-1", TicketStatus::Todo);
         proof.convoy = Some(c9.clone());
         let tracker = FakeTracker::new(vec![proof]);
         let goal = TicketKey("PROJ-1".into());
-        let title = |db: &Ledger| ConvoyRepo::active(db).unwrap()[0].title.clone();
+        let title = |db: &SqliteLedger| ConvoyRepo::active(db).unwrap()[0].title.clone();
         open_convoy(&db, &tracker, &c9, Some("Seed"), Some("ship the seed"), Some(&goal), false).unwrap();
         open_convoy(&db, &tracker, &c9, None, Some("ship the seed, then the gate"), None, false).unwrap();
         assert_eq!(title(&db).as_deref(), Some("Seed"), "a new plan keeps the title");
@@ -2128,7 +2130,7 @@ mod tests {
 
     #[test]
     fn a_captain_changes_only_its_convoys_tickets_and_each_amendment_is_recorded() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let c9 = ConvoyKey("PROJ-9".into());
         let mut mine = tt("PROJ-1", TicketStatus::Todo);
         mine.convoy = Some(c9.clone());
@@ -2155,7 +2157,7 @@ mod tests {
 
     #[test]
     fn a_navigator_never_edits_a_tickets_text() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let c9 = ConvoyKey("PROJ-9".into());
         let tracker = FakeTracker::new(vec![TrackerTicket { convoy: Some(c9.clone()), ..tt("PROJ-1", TicketStatus::Todo) }]);
         sync::sync_board(&db, &tracker, "now").unwrap();
@@ -2167,7 +2169,7 @@ mod tests {
 
     #[test]
     fn an_amendment_records_its_whole_diff_and_comments_one_that_fits() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let c9 = ConvoyKey("PROJ-9".into());
         let tracker = FakeTracker::new(vec![TrackerTicket { convoy: Some(c9.clone()), ..tt("PROJ-1", TicketStatus::Todo) }]);
         sync::sync_board(&db, &tracker, "now").unwrap();
@@ -2187,7 +2189,7 @@ mod tests {
 
     #[test]
     fn a_navigator_settles_its_convoys_proposals_into_it_and_says_why() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let (c9, c8) = (ConvoyKey("PROJ-9".into()), ConvoyKey("PROJ-8".into()));
         db.open(&c9, None, false, "t1").unwrap();
         db.open(&c8, None, false, "t1").unwrap();
@@ -2215,7 +2217,7 @@ mod tests {
 
     #[test]
     fn a_delegated_captain_rules_settles_and_recommends_only_within_its_convoy() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let (c9, tender) = (ConvoyKey("PROJ-9".into()), ConvoyKey("PROJ-50".into()));
         db.open(&c9, None, false, "t1").unwrap();
         db.open(&tender, None, true, "t1").unwrap();
@@ -2266,7 +2268,7 @@ mod tests {
 
     #[test]
     fn a_new_proposal_is_filed_labelled_outside_its_convoy_and_made_official_on_accept() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let mut t = tt("PROJ-1", TicketStatus::InProgress);
         t.convoy = Some(ConvoyKey("PROJ-9".into()));
         let tracker = FakeTracker::new(vec![t]);
@@ -2294,7 +2296,7 @@ mod tests {
 
     #[test]
     fn a_blocking_link_reaches_the_ledger_at_once_a_relation_never_does() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let tracker = FakeTracker::new(vec![tt("PROJ-1", TicketStatus::Todo), tt("PROJ-2", TicketStatus::Todo)]);
         sync::sync_board(&db, &tracker, "now").unwrap();
         let (one, two) = (TicketKey("PROJ-1".into()), TicketKey("PROJ-2".into()));
@@ -2314,7 +2316,7 @@ mod tests {
 
     #[test]
     fn a_lane_edge_drops_any_blocker_off_its_convoys_ticket_adds_only_within_it_and_says_why() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let (nine, eight) = (ConvoyKey("PROJ-9".into()), ConvoyKey("PROJ-8".into()));
         let in_ = |key: &str, c: &ConvoyKey| TrackerTicket { convoy: Some(c.clone()), ..tt(key, TicketStatus::Todo) };
         let tracker = FakeTracker::new(vec![in_("PROJ-1", &nine), in_("PROJ-2", &nine), in_("PROJ-3", &eight)]);
@@ -2339,7 +2341,7 @@ mod tests {
 
     #[test]
     fn an_amendment_is_marked_applied_with_no_edit_by_its_convoys_captain() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let nine = ConvoyKey("PROJ-9".into());
         let from = TrackerTicket { convoy: Some(nine.clone()), ..tt("PROJ-1", TicketStatus::InQa) };
         let tracker = FakeTracker::new(vec![from, tt("PROJ-2", TicketStatus::Todo)]);
@@ -2356,7 +2358,7 @@ mod tests {
 
     #[test]
     fn an_amendment_is_filed_on_our_ticket_settled_by_its_convoys_captain_or_the_operator() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let mut from = tt("PROJ-1", TicketStatus::InQa);
         from.convoy = Some(ConvoyKey("PROJ-9".into()));
         let mut target = tt("PROJ-2", TicketStatus::Todo);
@@ -2391,7 +2393,7 @@ mod tests {
 
     #[test]
     fn a_captain_applies_an_amendment_on_the_operators_ticket_in_no_convoy() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let nine = ConvoyKey("PROJ-9".into());
         let from = TrackerTicket { convoy: Some(nine.clone()), ..tt("PROJ-1", TicketStatus::InQa) };
         let mine = TrackerTicket { assignee: Some("me".into()), ..tt("PROJ-2", TicketStatus::Todo) };
@@ -2418,7 +2420,7 @@ mod tests {
 
     #[test]
     fn a_convoy_with_an_open_proposal_bound_for_it_wont_close() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let c9 = ConvoyKey("PROJ-9".into());
         let mut t = tt("PROJ-1", TicketStatus::Done);
         t.convoy = Some(c9.clone());
@@ -2439,7 +2441,7 @@ mod tests {
 
     #[test]
     fn a_standing_convoy_stays_open_for_its_captain_and_closes_for_the_operator() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let c9 = ConvoyKey("PROJ-9".into());
         let tracker = FakeTracker::new(vec![]);
         open_convoy(&db, &tracker, &c9, Some("Keep master green"), None, None, true).unwrap();
@@ -2456,7 +2458,7 @@ mod tests {
 
     #[test]
     fn a_builder_cant_conclude_while_a_blocker_is_open() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let tracker = FakeTracker::new(vec![
             tt("PROJ-2", TicketStatus::InQa),
             TrackerTicket { blocked_by: vec![TicketKey("PROJ-2".into())], ..tt("PROJ-1", TicketStatus::InProgress) },
@@ -2490,7 +2492,7 @@ mod tests {
 
     #[test]
     fn an_escalation_is_told_its_case_and_a_second_one_to_wait() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         let worker = Session {
             id: SessionId(0),
@@ -2517,7 +2519,7 @@ mod tests {
         assert_eq!(status(&db, &forge, &me, implementing, None).unwrap(), "ok");
     }
 
-    fn dispatched(db: &Ledger, key: &str) {
+    fn dispatched(db: &impl Ledger, key: &str) {
         db.dispatch(&Order {
             ticket: TicketKey(key.into()),
             auto_impl: true,
@@ -2531,7 +2533,7 @@ mod tests {
     }
 
     /// Our ship on `key` at `iid`, its ticket dispatched (an order), so the fleet owns it.
-    fn our_ship(db: &Ledger, key: &str, iid: i64) -> ShipId {
+    fn our_ship(db: &impl Ledger, key: &str, iid: i64) -> ShipId {
         dispatched(db, key);
         ShipRepo::upsert(
             db,
@@ -2557,9 +2559,9 @@ mod tests {
     fn each_change_in_health_is_recorded_once_for_the_dashboards_light() {
         let (dir, checkout, _) = crate::git::fixture::checkout("tick-health", &[]);
         let cfg = crate::health::tests::cfg(&checkout);
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let mut last = None;
-        let checks = |db: &Ledger| db.events_of(EventKind::HealthChecked).unwrap();
+        let checks = |db: &SqliteLedger| db.events_of(EventKind::HealthChecked).unwrap();
         let settings = |e: &Event| e.payload["checks"].as_array().unwrap().iter().find(|c| c["name"] == "git-settings").unwrap()["status"].clone();
         let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&checkout).args(args).status().unwrap().success());
         git(&["config", "user.name", "test"]);
@@ -2578,7 +2580,7 @@ mod tests {
 
     #[test]
     fn crossings_set_an_mr_beside_our_open_tickets_and_what_their_mrs_share_with_it() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let c9 = ConvoyKey("PROJ-9".into());
         let in_c9 = |key, status| TrackerTicket { convoy: Some(c9.clone()), ..tt(key, status) };
         let tracker = FakeTracker::new(vec![
@@ -2627,7 +2629,7 @@ mod tests {
     #[test]
     fn a_worker_goes_on_trials_at_its_pushed_head_and_never_reports_review() {
         let (dir, checkout, sha) = crate::git::fixture::checkout("trials", &[]);
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         let key = TicketKey("PROJ-1".into());
         let worker = Session {
@@ -2661,7 +2663,7 @@ mod tests {
 
     #[test]
     fn a_worker_concludes_only_once_a_lookout_reviewed_its_head_clean() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         let key = TicketKey("PROJ-1".into());
         let worker = Session {
@@ -2709,7 +2711,7 @@ mod tests {
 
     #[test]
     fn a_lookout_never_approves_our_own_mr() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         our_ship(&db, "PROJ-1", 7);
         let post = |iid, approve| wire::ReviewPostCmd { iid, body: "clean".into(), approve, thread: false, request_changes: false, unapprove: false };
@@ -2720,7 +2722,7 @@ mod tests {
 
     #[test]
     fn a_lookout_requests_changes_only_on_an_allys_mr() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         our_ship(&db, "PROJ-1", 7);
         let refuse = |iid| wire::ReviewPostCmd { iid, body: "refused: x".into(), approve: false, thread: false, request_changes: true, unapprove: false };
@@ -2734,7 +2736,7 @@ mod tests {
 
     #[test]
     fn a_lookout_withdraws_its_approval_only_on_an_allys_mr() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         our_ship(&db, "PROJ-1", 7);
         let revoke = |iid| wire::ReviewPostCmd { iid, body: "Approval withdrawn: x".into(), approve: false, thread: false, request_changes: false, unapprove: true };
@@ -2747,7 +2749,7 @@ mod tests {
 
     #[test]
     fn an_inspection_judges_the_cogs_current_escalation() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         let key = TicketKey("PROJ-1".into());
         let worker = Session {
@@ -2770,7 +2772,7 @@ mod tests {
         ReportRepo::record(&db, &report(CogState::Worker(WorkerState::Escalated), "t2")).unwrap();
         let convoy = ConvoyKey("PROJ-100".into());
         add_to_convoy(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), &convoy, &key).unwrap();
-        let flagged = |db: &Ledger| build_convoy_view(db, &convoy, true).unwrap().tickets[0].inspect;
+        let flagged = |db: &SqliteLedger| build_convoy_view(db, &convoy, true).unwrap().tickets[0].inspect;
         assert!(flagged(&db), "escalated, unjudged: the captain inspects it");
         inspect(&db, &key, Verdict::Confirm, "**Verdict:** CONFIRM".into()).unwrap();
         let got = db.inspection(&id).unwrap().unwrap();
@@ -2786,7 +2788,7 @@ mod tests {
 
     #[test]
     fn a_hand_is_done_only_with_no_mr_to_land() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         let key = TicketKey("PROJ-1".into());
         let hand = Session {
@@ -2829,7 +2831,7 @@ mod tests {
 
     #[test]
     fn a_ticketless_cog_reports_by_its_convoy_or_as_the_lookout() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         ConvoyRepo::open(&db, &ConvoyKey("PROJ-100".into()), None, false, "t").unwrap();
         let captain = start_ticketless(&db, CrewKind::Captain, Some("PROJ-100"), "captain-PROJ-100");
         let lookout = start_ticketless(&db, CrewKind::Lookout, None, "lookout");
@@ -2845,7 +2847,7 @@ mod tests {
 
     #[test]
     fn a_lookout_reports_on_its_own_ship_among_several() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let on = |iid: i64| {
             let ship = Ship {
                 id: ShipId(0),
@@ -2876,7 +2878,7 @@ mod tests {
 
     #[test]
     fn dropping_a_proposal_cancels_the_ticket_filed_for_it_but_never_an_existing_one() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let tracker = FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress), tt("PROJ-7", TicketStatus::Todo)]);
         sync::sync_board(&db, &tracker, "now").unwrap();
         let from = Some(TicketKey("PROJ-1".into()));
@@ -2899,7 +2901,7 @@ mod tests {
 
     #[test]
     fn a_ticket_added_from_another_epic_is_in_our_convoys_view_not_its_epics() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let mut other = tt("PROJ-7", TicketStatus::Todo);
         other.convoy = Some(ConvoyKey("PROJ-50".into()));
         let tracker = FakeTracker::new(vec![other]);
@@ -2915,7 +2917,7 @@ mod tests {
 
     #[test]
     fn a_convoy_takes_only_a_ticket_thats_ours_or_nobodys_and_makes_it_ours() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let assigned = |k: &str, who: Option<&str>| TrackerTicket { assignee: who.map(String::from), ..tt(k, TicketStatus::Todo) };
         let tracker = FakeTracker::new(vec![
             assigned("PROJ-1", None),
@@ -2951,7 +2953,7 @@ mod tests {
 
     #[test]
     fn an_existing_ticket_lands_in_the_proposing_tickets_convoy_on_accept() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let mut from_ticket = tt("PROJ-1", TicketStatus::InQa);
         from_ticket.convoy = Some(ConvoyKey("PROJ-9".into()));
         let tracker = FakeTracker::new(vec![from_ticket.clone(), tt("PROJ-7", TicketStatus::Todo), tt("PROJ-8", TicketStatus::Todo)]);
@@ -2989,7 +2991,7 @@ mod tests {
 
     #[test]
     fn set_epic_moves_the_ticket_in_the_tracker_and_the_ledger_at_once() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let tracker = FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]);
         let key = TicketKey("PROJ-1".into());
         sync::sync_board(&db, &tracker, "t").unwrap();
@@ -3002,7 +3004,7 @@ mod tests {
     fn ensure_ticket_self_fetches_an_unsynced_ticket() {
         // An off-sprint ticket isn't in the ledger; ensure_ticket pulls it from the tracker so the
         // order FK holds.
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let key = TicketKey("PROJ-9".into());
         assert!(TicketRepo::get(&db, &key).unwrap().is_none(), "not synced yet");
         ensure_ticket(&db, &FakeTracker::new(vec![tt("PROJ-9", TicketStatus::Todo)]), &key).unwrap();
@@ -3011,7 +3013,7 @@ mod tests {
 
     #[test]
     fn rework_sends_the_ticket_back_to_a_builder_in_its_worktree_once_its_blockers_are_done() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let blocked = TrackerTicket { blocked_by: vec![TicketKey("PROJ-2".into())], ..tt("PROJ-1", TicketStatus::InQa) };
         let tracker = FakeTracker::new(vec![blocked, tt("PROJ-2", TicketStatus::InProgress)]);
         sync::sync_board(&db, &tracker, "now").unwrap();
@@ -3092,7 +3094,7 @@ mod tests {
 
     #[test]
     fn a_convoy_anchor_holds_its_captain_and_open_tickets_and_its_weigh_releases_just_those() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let c9 = ConvoyKey("PROJ-9".into());
         let in_c9 = |key: &str, status| TrackerTicket { convoy: Some(c9.clone()), ..tt(key, status) };
         let tracker = FakeTracker::new(vec![
@@ -3162,7 +3164,7 @@ mod tests {
         // An armed MR merges on the forge's own say — so anchoring the ticket disarms it, clears
         // `swept` so the first pass after weigh re-sweeps (a fresh sailor re-arms), and drafts it;
         // its live cog is anchored too.
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InQa)]), "now").unwrap();
         let ship = Ship {
             id: ShipId(0),
@@ -3199,7 +3201,7 @@ mod tests {
         sailor.id = SessionRepo::start(&db, &sailor).unwrap().expect("session start");
         let boatswain = Session { kind: CrewKind::Boatswain, tmux_session: "boatswain-PROJ-1".into(), ..sailor.clone() };
         let boatswain = SessionRepo::start(&db, &boatswain).unwrap().expect("session start");
-        let (host, anchored) = (FakeHost::new(), |db: &Ledger| SessionRepo::get(db, &sailor.id).unwrap().unwrap().anchored_at.is_some());
+        let (host, anchored) = (FakeHost::new(), |db: &SqliteLedger| SessionRepo::get(db, &sailor.id).unwrap().unwrap().anchored_at.is_some());
 
         anchor_ticket(&db, &forge, &host, &key, true, Some("late dependency")).unwrap();
         assert_eq!(*forge.disarmed.borrow(), vec![7], "anchoring disarmed !7");
@@ -3240,7 +3242,7 @@ mod tests {
         git(&["checkout", "-q", "-b", "chore/PROJ-2-child"]);
         let worktree = dir.to_string_lossy().into_owned();
 
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-2", TicketStatus::InProgress)]), "now").unwrap();
         let key = TicketKey("PROJ-2".into());
         OrderRepo::dispatch(&db, &Order {
@@ -3303,7 +3305,7 @@ mod tests {
 
     #[test]
     fn arm_and_the_packet_wait_only_on_open_blockers() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let mut child = tt("PROJ-2", TicketStatus::InQa);
         child.blocked_by = vec![TicketKey("PROJ-1".into()), TicketKey("PROJ-3".into())];
         let board = vec![tt("PROJ-1", TicketStatus::InProgress), tt("PROJ-3", TicketStatus::Done), child];
@@ -3327,7 +3329,7 @@ mod tests {
 
         let e = arm(&db, &forge, &key, true).unwrap_err().to_string();
         assert!(e.contains("blocked by PROJ-1 —"), "only the open blocker, not the landed PROJ-3: {e}");
-        let open = |db: &Ledger| build_packet(db, &key).unwrap().open_blockers;
+        let open = |db: &SqliteLedger| build_packet(db, &key).unwrap().open_blockers;
         assert_eq!(open(&db), vec![TicketKey("PROJ-1".into())], "the packet says what still gates the merge");
 
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::Done)]), "now").unwrap(); // the blocker lands
@@ -3346,7 +3348,7 @@ mod tests {
 
     #[test]
     fn a_moored_ticket_is_disarmed_and_never_armed_until_cast_off() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-2", TicketStatus::InQa)]), "now").unwrap();
         let key = TicketKey("PROJ-2".into());
         let ship = Ship {
@@ -3366,7 +3368,7 @@ mod tests {
         ShipRepo::upsert(&db, &ship).unwrap();
         ShipRepo::set_swept(&db, &db.armada().unwrap()[0].id, Some("fp")).unwrap();
         let forge = FakeForge::default();
-        let swept = |db: &Ledger| db.armada().unwrap()[0].swept.clone();
+        let swept = |db: &SqliteLedger| db.armada().unwrap()[0].swept.clone();
 
         moor(&db, &forge, &key, true).unwrap();
         assert_eq!(*forge.disarmed.borrow(), vec![7], "an armed MR mustn't merge once moored");
@@ -3384,7 +3386,7 @@ mod tests {
     #[test]
     fn ensure_ticket_leaves_a_synced_ticket_untouched() {
         // Already in the ledger → no refetch (the empty tracker's get() would error if called).
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let key = TicketKey("PROJ-9".into());
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-9", TicketStatus::InProgress)]), "now").unwrap();
         ensure_ticket(&db, &FakeTracker::new(vec![]), &key).unwrap();
@@ -3393,7 +3395,7 @@ mod tests {
 
     #[test]
     fn sync_tick_records_a_tickran_event_with_counts() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let forge = FakeForge::default();
         let tracker = FakeTracker::new(vec![TrackerTicket {
             key: TicketKey("PROJ-1".into()),
@@ -3469,9 +3471,9 @@ mod tests {
     }
 
     /// A ledger with one live worker on PROJ-1; returns (db, its session id).
-    fn db_with_live_worker() -> (Ledger, SessionId) {
+    fn db_with_live_worker() -> (SqliteLedger, SessionId) {
         use domain::ports::TicketRepo;
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(
             &db,
             &Ticket {
@@ -3775,7 +3777,7 @@ mod tests {
     }
 
     /// Start a ticketless cog (captain/lookout) directly and return its session id.
-    fn start_ticketless(db: &Ledger, kind: CrewKind, convoy: Option<&str>, tmux: &str) -> SessionId {
+    fn start_ticketless(db: &impl Ledger, kind: CrewKind, convoy: Option<&str>, tmux: &str) -> SessionId {
         SessionRepo::start(
             db,
             &Session {
@@ -3796,7 +3798,7 @@ mod tests {
         .unwrap()
     }
 
-    fn anchored_convoy(db: &Ledger, key: &str) -> bool {
+    fn anchored_convoy(db: &impl Ledger, key: &str) -> bool {
         ConvoyRepo::active(db)
             .unwrap()
             .into_iter()
@@ -3807,7 +3809,7 @@ mod tests {
 
     #[test]
     fn captain_anchor_holds_the_convoy_gate_and_weigh_lifts_it() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         ConvoyRepo::open(&db, &ConvoyKey("PROJ-100".into()), None, false, "t").unwrap();
         let host = FakeHost::new();
         let cap = ControlTarget::Captain { convoy: ConvoyKey("PROJ-100".into()) };
@@ -3821,7 +3823,7 @@ mod tests {
 
     #[test]
     fn captain_sink_anchors_the_convoy_and_scuttles_the_live_captain() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         ConvoyRepo::open(&db, &ConvoyKey("PROJ-100".into()), None, false, "t").unwrap();
         let id = start_ticketless(&db, CrewKind::Captain, Some("PROJ-100"), "captain-PROJ-100");
         let host = FakeHost::new();
@@ -3833,7 +3835,7 @@ mod tests {
 
     #[test]
     fn lookout_anchor_toggles_the_review_loop_gate() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let host = FakeHost::new();
         control(&db, &host, Verb::Anchor, &ControlTarget::Lookout { iid: None }).unwrap();
         assert!(LookoutRepo::anchored(&db).unwrap(), "the lookout row holds the hold");
@@ -3843,7 +3845,7 @@ mod tests {
 
     #[test]
     fn lookout_sink_anchors_and_scuttles_the_live_lookout() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let id = start_ticketless(&db, CrewKind::Lookout, None, "lookout");
         let host = FakeHost::new();
         control(&db, &host, Verb::Sink, &ControlTarget::Lookout { iid: None }).unwrap();
@@ -3855,7 +3857,7 @@ mod tests {
     #[test]
     fn build_packet_composes_order_ship_snapshot_ticket() {
         use domain::ports::{OrderRepo, ShipRepo, TicketRepo};
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(
             &db,
             &Ticket {
@@ -3930,7 +3932,7 @@ mod tests {
 
     #[test]
     fn convoy_view_hands_a_stacked_ticket_its_parents_branch() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let convoy = ConvoyKey("PROJ-100".into());
         let tt = |key: &str, status: TicketStatus, blocked_by: Vec<&str>| TrackerTicket {
             key: TicketKey(key.into()),
@@ -3976,7 +3978,7 @@ mod tests {
     #[test]
     fn build_convoy_view_scopes_and_marks_ready_dispatched() {
         use domain::ports::TicketRepo;
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let t = |key: &str, convoy: &str, status: TicketStatus| Ticket {
             key: TicketKey(key.into()),
             convoy: Some(ConvoyKey(convoy.into())),
@@ -4005,7 +4007,7 @@ mod tests {
     #[test]
     fn the_convoy_view_marks_the_goal_and_what_it_waits_on_as_critical() {
         use domain::ports::TicketRepo;
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let t = |key: &str, blocked_by: &[&str]| Ticket {
             key: TicketKey(key.into()),
             convoy: Some(ConvoyKey("PROJ-100".into())),
@@ -4023,7 +4025,7 @@ mod tests {
             TicketRepo::set_blocked_by(&db, &ticket.key, &ticket.blocked_by).unwrap();
         }
         let convoy = ConvoyKey("PROJ-100".into());
-        let critical = |db: &Ledger| -> Vec<String> {
+        let critical = |db: &SqliteLedger| -> Vec<String> {
             build_convoy_view(db, &convoy, true).unwrap().tickets.into_iter().filter(|t| t.critical).map(|t| t.key.0).collect()
         };
         db.open(&convoy, None, false, "t").unwrap();
@@ -4034,7 +4036,7 @@ mod tests {
         assert_eq!(path, ["PROJ-1", "PROJ-2"]);
         assert_eq!(build_convoy_view(&db, &convoy, true).unwrap().goal, Some(TicketKey("PROJ-2".into())));
 
-        let verdicts = |db: &Ledger| -> Vec<(String, Option<Classification>)> {
+        let verdicts = |db: &SqliteLedger| -> Vec<(String, Option<Classification>)> {
             let mut v: Vec<_> = build_convoy_view(db, &convoy, true).unwrap().tickets.into_iter().map(|t| (t.key.0, t.classification)).collect();
             v.sort_by(|a, b| a.0.cmp(&b.0));
             v
@@ -4063,10 +4065,10 @@ mod tests {
 
     #[test]
     fn a_ticket_added_for_a_hand_shows_so_in_its_convoy_view() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let tracker = FakeTracker::new(vec![tt("PROJ-1", TicketStatus::Todo)]);
         let (convoy, key) = (ConvoyKey("PROJ-100".into()), TicketKey("PROJ-1".into()));
-        let hand = |db: &Ledger| build_convoy_view(db, &convoy, true).unwrap().tickets.iter().find(|t| t.key == key).map(|t| t.hand);
+        let hand = |db: &SqliteLedger| build_convoy_view(db, &convoy, true).unwrap().tickets.iter().find(|t| t.key == key).map(|t| t.hand);
         add_to_convoy(&db, &tracker, &convoy, &key).unwrap();
         TicketRepo::set_hand(&db, &key, true, "now").unwrap();
         assert_eq!(hand(&db), Some(true), "for a hand");
@@ -4076,7 +4078,7 @@ mod tests {
 
     #[test]
     fn a_product_owner_ticket_is_dispatched_to_a_hand_whatever_the_producer_asked() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let po = TrackerTicket { labels: vec![TicketLabel::ProductOwner.as_str().into()], ..tt("PROJ-1", TicketStatus::Todo) };
         sync::sync_board(&db, &FakeTracker::new(vec![po, tt("PROJ-2", TicketStatus::Todo)]), "now").unwrap();
         let order = |key: &str| Order {

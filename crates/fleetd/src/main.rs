@@ -30,9 +30,9 @@ mod tmux;
 
 use crate::proc::OutputWithin;
 use anyhow::Result;
-use domain::ports::{ConvoyRepo, Forge, SessionHost, SessionRepo, Tracker};
+use domain::ports::{Ledger, ConvoyRepo, Forge, SessionHost, SessionRepo, Tracker};
 use domain::{Liveness, LivenessThresholds, Session};
-use ledger::Ledger;
+use ledger::SqliteLedger;
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -61,7 +61,7 @@ fn now_epoch() -> i64 {
 /// `context` surface needs — the per-query fan-out that the ~5s poll will later
 /// memoize in memory.
 pub fn context(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     host: &dyn SessionHost,
     thresholds: &LivenessThresholds,
 ) -> Result<Vec<Cog>> {
@@ -177,7 +177,7 @@ fn checks(
 
 /// Open the tender, standing, if it isn't open: the fleet always has one (preflight checked it's an
 /// epic). Re-opening keeps what's there.
-fn open_tender(ledger: &Ledger, tracker: &dyn Tracker, cfg: &config::Config) -> Result<()> {
+fn open_tender(ledger: &impl Ledger, tracker: &dyn Tracker, cfg: &config::Config) -> Result<()> {
     let Some(key) = cfg.tender.as_deref().map(|k| domain::ConvoyKey(k.into())) else { return Ok(()) };
     if ConvoyRepo::active(ledger)?.iter().any(|c| c.key == key) {
         return Ok(());
@@ -192,7 +192,7 @@ fn open_tender(ledger: &Ledger, tracker: &dyn Tracker, cfg: &config::Config) -> 
 /// this on a slow cadence later; `fleetd sync` lets an operator trigger it now.
 fn run_sync(project: &project::Project, cfg: &config::Config) -> Result<()> {
     preflight::runtime(project)?;
-    let ledger = Ledger::open(&project.ledger())?;
+    let ledger = SqliteLedger::open(&project.ledger())?;
     let now = now_rfc3339();
     // Board first so ships can link their ticket FK.
     let tickets = sync::sync_board(&ledger, tracker(cfg).as_ref(), &now)?;
@@ -217,7 +217,7 @@ fn boot(project: &project::Project, cfg: config::Config) -> Result<()> {
     let (host, forge, tracker) = (TmuxHost::new(), forge(&cfg), tracker(&cfg));
     tracing::info!("preflight · {}", project.root.display());
     preflight::log(&checks(project, &cfg, forge.as_ref(), tracker.as_ref(), &host))?;
-    let ledger = Ledger::open(&project.ledger())?;
+    let ledger = SqliteLedger::open(&project.ledger())?;
     open_tender(&ledger, tracker.as_ref(), &cfg)?;
 
     // Strike the review clones left behind while fleetd was down; a live lookout keeps its own.
@@ -328,8 +328,8 @@ mod tests {
         }
     }
 
-    fn ledger_with_live_worker() -> Ledger {
-        let db = Ledger::in_memory().unwrap();
+    fn ledger_with_live_worker() -> SqliteLedger {
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(
             &db,
             &Ticket {

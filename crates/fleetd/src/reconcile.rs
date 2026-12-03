@@ -31,8 +31,8 @@ use crate::config::{Effort, Rig};
 use crate::now_rfc3339;
 use crate::Cog;
 use anyhow::{anyhow, Context, Result};
-use domain::ports::{
-    AmendmentRepo, CaseRepo, ConvoyRepo, EventLog, Forge, LookoutRepo, OrderRepo, ReportRepo, SessionHost,
+use domain::ports::{Ledger, 
+    ConvoyRepo, Forge, LookoutRepo, OrderRepo, ReportRepo, SessionHost,
     SessionRepo, ShipRepo, TicketRepo, Tracker,
 };
 use domain::{
@@ -40,7 +40,6 @@ use domain::{
     Liveness, LinePolicy, LookoutState, Order, PipelineStatus, Report, Session, SessionId, Ship, ShipId, ShipSnapshot, ShipState, Ticket,
     TicketKey, TicketStatus, Verdict, WorkerState,
 };
-use ledger::Ledger;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Path;
@@ -72,7 +71,7 @@ pub enum Action {
 /// Compute the reconcile plan from ledger state + the live cogs (session + derived
 /// liveness). Pure (reads only). `cogs` carry liveness for the heal/terminal checks; `stacks` is
 /// the forge's capability (`Forge::stacks`) — without it, no STACKED spawn and no BLOCK.
-pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Result<Vec<Action>> {
+pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Result<Vec<Action>> {
     let &LinePolicy { captain_sleep_secs, navigator_sleep_secs, boatswains, lookouts, self_lookouts, review_settle_secs, max_rulings, .. } = &levers.policy;
     let mut actions = Vec::new();
 
@@ -487,7 +486,7 @@ struct Ranker {
 }
 
 impl Ranker {
-    fn new(ledger: &Ledger, levers: &Levers) -> Result<Self> {
+    fn new(ledger: &impl Ledger, levers: &Levers) -> Result<Self> {
         let board = TicketRepo::board(ledger)?;
         let convoys = ConvoyRepo::active(ledger)?;
         let critical = domain::critical_paths(&convoys, &board);
@@ -517,7 +516,7 @@ impl Ranker {
     }
 }
 
-fn meter(ledger: &Ledger, cogs: &[Cog], levers: &Levers, actions: Vec<Action>) -> Result<Vec<Action>> {
+fn meter(ledger: &impl Ledger, cogs: &[Cog], levers: &Levers, actions: Vec<Action>) -> Result<Vec<Action>> {
     let ranker = Ranker::new(ledger, levers)?;
     let rank = |ticket: &TicketKey| ranker.of(ticket);
     let launches = |a: &Action, kind: CrewKind| match a {
@@ -560,7 +559,7 @@ fn meter(ledger: &Ledger, cogs: &[Cog], levers: &Levers, actions: Vec<Action>) -
 /// rewrites an ally's merge gate off its reading of the shared ticket graph. A cycle-closing edge
 /// (the parent is blocked by the child) is skipped: GitLab accepts a cycle, then deadlocks. A child
 /// left with no parent is still listed, so a blocker that closed unmerged is dropped. Pure.
-pub(crate) fn wanted_blocks(ledger: &Ledger) -> Result<Vec<(i64, Vec<i64>)>> {
+pub(crate) fn wanted_blocks(ledger: &impl Ledger) -> Result<Vec<(i64, Vec<i64>)>> {
     let armada = ledger.armada()?;
     let open_ship = |ticket: &TicketKey| armada.iter().find(|s| s.ticket.as_ref() == Some(ticket));
     let mut wanted = Vec::new();
@@ -592,7 +591,7 @@ pub(crate) fn wanted_blocks(ledger: &Ledger) -> Result<Vec<(i64, Vec<i64>)>> {
 /// Not a planned action. The last sync's snapshot says what's declared, so the forge is asked only
 /// for an MR whose declared blocks drifted from the wanted ones (a missing parent, or a dropped
 /// edge or closed blocker to remove). Best-effort per MR — a failure retries next tick.
-fn tend_blocks<F: Forge + ?Sized>(ledger: &Ledger, forge: &F) -> Result<()> {
+fn tend_blocks<F: Forge + ?Sized>(ledger: &impl Ledger, forge: &F) -> Result<()> {
     let armada = ledger.armada()?;
     for (child, parents) in wanted_blocks(ledger)? {
         let declared = match armada.iter().find(|s| s.iid == child) {
@@ -616,7 +615,7 @@ fn tend_blocks<F: Forge + ?Sized>(ledger: &Ledger, forge: &F) -> Result<()> {
     Ok(())
 }
 
-fn tend_targets<F: Forge + ?Sized>(ledger: &Ledger, forge: &F) -> Result<()> {
+fn tend_targets<F: Forge + ?Sized>(ledger: &impl Ledger, forge: &F) -> Result<()> {
     let armada = ledger.armada()?;
     for ship in &armada {
         let Some(ticket) = &ship.ticket else { continue };
@@ -646,7 +645,7 @@ fn tend_targets<F: Forge + ?Sized>(ledger: &Ledger, forge: &F) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn path_held(ledger: &Ledger) -> Result<Vec<(ConvoyKey, std::collections::HashSet<TicketKey>)>> {
+pub(crate) fn path_held(ledger: &impl Ledger) -> Result<Vec<(ConvoyKey, std::collections::HashSet<TicketKey>)>> {
     let path_only = crate::settings::path_only(ledger);
     if path_only.is_empty() {
         return Ok(vec![]);
@@ -669,7 +668,7 @@ pub(crate) fn off_path(held: &[(ConvoyKey, std::collections::HashSet<TicketKey>)
 /// Ready = To Do, not held, and every blocker is terminal (Done/Cancelled). The absorbed
 /// `candidate` frontier — `pub(crate)` so the convoy view reuses the one definition. Kept
 /// lightweight (no armada) for the hot spawn-gate path; the richer `classify` builds on it.
-pub(crate) fn is_ready(ledger: &Ledger, ticket: &Ticket) -> Result<bool> {
+pub(crate) fn is_ready(ledger: &impl Ledger, ticket: &Ticket) -> Result<bool> {
     if ticket.held || !matches!(ticket.status, Some(TicketStatus::Todo)) {
         return Ok(false);
     }
@@ -678,13 +677,13 @@ pub(crate) fn is_ready(ledger: &Ledger, ticket: &Ticket) -> Result<bool> {
 
 /// Every blocker in `blockers` is terminal (Done/Cancelled) — the DAG-ready predicate shared by
 /// `is_ready` (the ticket itself) and `classify` (a candidate's single parent, one level deep).
-pub(crate) fn blockers_terminal(ledger: &Ledger, blockers: &[TicketKey]) -> Result<bool> {
+pub(crate) fn blockers_terminal(ledger: &impl Ledger, blockers: &[TicketKey]) -> Result<bool> {
     Ok(open_blockers(ledger, blockers)?.is_empty())
 }
 
 /// The blockers in `blockers` not yet Done/Cancelled (one the ledger doesn't know counts as open):
 /// what still gates the merge, as `fleetc arm` and the packet report it.
-pub(crate) fn open_blockers(ledger: &Ledger, blockers: &[TicketKey]) -> Result<Vec<TicketKey>> {
+pub(crate) fn open_blockers(ledger: &impl Ledger, blockers: &[TicketKey]) -> Result<Vec<TicketKey>> {
     let mut open = Vec::new();
     for b in blockers {
         let s = TicketRepo::get(ledger, b)?.and_then(|t| t.status);
@@ -696,7 +695,7 @@ pub(crate) fn open_blockers(ledger: &Ledger, blockers: &[TicketKey]) -> Result<V
 }
 
 /// The ticket waits on a blocker that isn't Done/Cancelled yet (an unknown ticket has none).
-fn has_open_blocker(ledger: &Ledger, key: &TicketKey) -> Result<bool> {
+fn has_open_blocker(ledger: &impl Ledger, key: &TicketKey) -> Result<bool> {
     match TicketRepo::get(ledger, key)? {
         Some(t) => Ok(!blockers_terminal(ledger, &t.blocked_by)?),
         None => Ok(false),
@@ -708,7 +707,7 @@ fn has_open_blocker(ledger: &Ledger, key: &TicketKey) -> Result<bool> {
 /// that is in-flight (an open ship to fork from) and itself one level deep; anything else
 /// non-dispatchable is BLOCKED; a held ticket is HOLD; `stacks` = the forge can stack (else no
 /// STACKED verdict). `pub(crate)` for the convoy view.
-pub(crate) fn classify(ledger: &Ledger, ticket: &Ticket, armada: &[Ship], stacks: bool) -> Result<Option<Classification>> {
+pub(crate) fn classify(ledger: &impl Ledger, ticket: &Ticket, armada: &[Ship], stacks: bool) -> Result<Option<Classification>> {
     if !matches!(ticket.status, Some(TicketStatus::Todo)) {
         return Ok(None); // past the dispatch frontier
     }
@@ -735,7 +734,7 @@ pub(crate) fn classify(ledger: &Ledger, ticket: &Ticket, armada: &[Ship], stacks
     Ok(Some(Classification::Blocked))
 }
 
-pub(crate) fn ally(ledger: &Ledger, ticket: &Ticket, armada: &[Ship]) -> Result<Option<String>> {
+pub(crate) fn ally(ledger: &impl Ledger, ticket: &Ticket, armada: &[Ship]) -> Result<Option<String>> {
     if let Some(peer) = TicketRepo::peer(ledger, &ticket.key)? {
         return Ok(Some(format!("assigned to {peer}")));
     }
@@ -752,7 +751,7 @@ pub(crate) fn ally(ledger: &Ledger, ticket: &Ticket, armada: &[Ship]) -> Result<
 /// stack: it needs exactly one open blocker, already with its sailor (In QA: built, reviewed,
 /// handed off) on an open MR, and itself one level deep (its own blockers all terminal — not a
 /// deeper stack). A forge that can't stack (no MR dependencies) never stacks: the child waits.
-pub(crate) fn stack_base(ledger: &Ledger, ticket: &Ticket, armada: &[Ship], stacks: bool) -> Result<Option<String>> {
+pub(crate) fn stack_base(ledger: &impl Ledger, ticket: &Ticket, armada: &[Ship], stacks: bool) -> Result<Option<String>> {
     if !stacks || ticket.held || ticket.status != Some(TicketStatus::Todo) {
         return Ok(None);
     }
@@ -768,7 +767,7 @@ pub(crate) fn stack_base(ledger: &Ledger, ticket: &Ticket, armada: &[Ship], stac
 }
 
 /// The ticket's live worker or sailor whose latest report is an escalation, with that report.
-pub(crate) fn escalation(ledger: &Ledger, ticket: &TicketKey) -> Result<Option<(Session, Report)>> {
+pub(crate) fn escalation(ledger: &impl Ledger, ticket: &TicketKey) -> Result<Option<(Session, Report)>> {
     for s in SessionRepo::for_ticket(ledger, ticket)? {
         if s.ended_at.is_some() || !matches!(s.kind, CrewKind::Worker | CrewKind::Sailor) {
             continue;
@@ -782,7 +781,7 @@ pub(crate) fn escalation(ledger: &Ledger, ticket: &TicketKey) -> Result<Option<(
 
 
 /// The ship is still open: not merged or closed.
-fn afloat(ledger: &Ledger, armada: &[Ship], id: &ShipId) -> Result<bool> {
+fn afloat(ledger: &impl Ledger, armada: &[Ship], id: &ShipId) -> Result<bool> {
     let open = armada.iter().any(|s| &s.id == id && s.ended_at.is_none());
     Ok(open && ShipRepo::snapshot(ledger, id)?.is_none_or(|snap| matches!(snap.state, ShipState::Open | ShipState::Draft)))
 }
@@ -794,7 +793,7 @@ fn room(cap: i64, seated: usize) -> usize {
 
 /// One of our ships: the fleet dispatched its ticket (an order). A peer's MR carries a ticket key
 /// too, so the key alone says nothing about who owns it.
-pub(crate) fn is_ours(ledger: &Ledger, ship: &Ship) -> Result<bool> {
+pub(crate) fn is_ours(ledger: &impl Ledger, ship: &Ship) -> Result<bool> {
     Ok(match &ship.ticket {
         Some(t) => OrderRepo::get(ledger, t)?.is_some(),
         None => false,
@@ -802,12 +801,12 @@ pub(crate) fn is_ours(ledger: &Ledger, ship: &Ship) -> Result<bool> {
 }
 
 /// A lookout is live on the ship: its review is under way (or held for the operator).
-pub(crate) fn lookout_on(ledger: &Ledger, ship: &ShipId) -> Result<bool> {
+pub(crate) fn lookout_on(ledger: &impl Ledger, ship: &ShipId) -> Result<bool> {
     Ok(SessionRepo::live(ledger)?.iter().any(|s| s.kind == CrewKind::Lookout && s.ship.as_ref() == Some(ship)))
 }
 
 /// The ticket's live, un-anchored worker last reported `review`: its MR is up for a lookout.
-fn in_review(ledger: &Ledger, ticket: &TicketKey) -> Result<bool> {
+fn in_review(ledger: &impl Ledger, ticket: &TicketKey) -> Result<bool> {
     for s in SessionRepo::for_ticket(ledger, ticket)? {
         if s.kind == CrewKind::Worker && s.ended_at.is_none() && s.anchored_at.is_none() {
             let state = ReportRepo::latest(ledger, &s.id)?.map(|r| r.state);
@@ -829,7 +828,7 @@ fn rested(finished: Option<&str>, sleep_secs: u64) -> bool {
 /// pass is due to inspect it. Keyed on the finish, not on a missing verdict, so a pass that fails to
 /// inspect doesn't relaunch every tick — the escalation waits for the convoy's rest. Keyed on the
 /// case, not the report, so a re-report of the same question (a heal's) wakes no one.
-fn escalated_since(ledger: &Ledger, convoy: &ConvoyKey, finished: Option<&str>) -> Result<bool> {
+fn escalated_since(ledger: &impl Ledger, convoy: &ConvoyKey, finished: Option<&str>) -> Result<bool> {
     let since = finished.and_then(instant);
     for t in TicketRepo::board(ledger)?.into_iter().filter(|t| t.convoy.as_ref() == Some(convoy)) {
         if let Some((s, r)) = escalation(ledger, &t.key)? {
@@ -842,7 +841,7 @@ fn escalated_since(ledger: &Ledger, convoy: &ConvoyKey, finished: Option<&str>) 
     Ok(false)
 }
 
-fn amended_since(ledger: &Ledger, convoy: &ConvoyKey, finished: Option<&str>) -> Result<bool> {
+fn amended_since(ledger: &impl Ledger, convoy: &ConvoyKey, finished: Option<&str>) -> Result<bool> {
     let since = finished.and_then(instant);
     for a in ledger.open_amendments()?.into_iter().filter(|a| a.referred.is_none()) {
         let theirs = TicketRepo::get(ledger, &a.from_ticket)?.and_then(|t| t.convoy);
@@ -853,12 +852,12 @@ fn amended_since(ledger: &Ledger, convoy: &ConvoyKey, finished: Option<&str>) ->
     Ok(false)
 }
 
-fn settled_amendments(ledger: &Ledger, ticket: &TicketKey) -> Result<usize> {
+fn settled_amendments(ledger: &impl Ledger, ticket: &TicketKey) -> Result<usize> {
     Ok(ledger.amendments_from(ticket)?.iter().filter(|a| matches!(a.outcome, Some(AmendmentOutcome::Applied | AmendmentOutcome::Refused))).count())
 }
 
 /// Some ticket of the convoy is still open: not Done or Cancelled.
-fn holds_open_ticket(ledger: &Ledger, convoy: &ConvoyKey) -> Result<bool> {
+fn holds_open_ticket(ledger: &impl Ledger, convoy: &ConvoyKey) -> Result<bool> {
     Ok(TicketRepo::board(ledger)?.iter().any(|t| {
         t.convoy.as_ref() == Some(convoy) && !matches!(t.status, Some(TicketStatus::Done | TicketStatus::Cancelled))
     }))
@@ -909,7 +908,7 @@ impl Levers {
 /// what ran and what failed — a single action failing is never fatal, the next tick
 /// retries (converge's posture). Returns the count applied (dry-run: the count planned).
 pub fn tick<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     tracker: &T,
     host: &H,
     forge: &F,
@@ -955,7 +954,7 @@ pub fn tick<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
 /// land in their own increments.
 fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
     action: &Action,
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     tracker: &T,
     host: &H,
     forge: &F,
@@ -1021,7 +1020,7 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
 /// producer must materialise it), mirroring converge's `dispatch_missing_worktree`. Jira is
 /// claimed AFTER the worktree check, so a missing worktree never moves the ticket.
 fn spawn<T: Tracker + ?Sized, H: SessionHost>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     tracker: &T,
     host: &H,
     ticket: &str,
@@ -1100,7 +1099,7 @@ fn spawn<T: Tracker + ?Sized, H: SessionHost>(
 /// and launches `claude --agent hand`. reconcile leaves ticketless cogs alone, so the operator owns
 /// its lifecycle. The tmux name is the worktree's basename (`hand-<dir>`) — one hand per worktree;
 /// a dup is refused up front so we never leave an orphan session row behind a failed tmux spawn.
-pub(crate) fn spawn_ticketless_hand<H: SessionHost>(ledger: &Ledger, host: &H, worktree: &str, rig: &Rig) -> Result<()> {
+pub(crate) fn spawn_ticketless_hand<H: SessionHost>(ledger: &impl Ledger, host: &H, worktree: &str, rig: &Rig) -> Result<()> {
     let base = Path::new(worktree).file_name().and_then(|s| s.to_str()).unwrap_or("hand");
     let tmux_session = format!("hand-{base}");
     if host.alive(&tmux_session)? {
@@ -1144,7 +1143,7 @@ pub(crate) fn spawn_ticketless_hand<H: SessionHost>(ledger: &Ledger, host: &H, w
 /// which is a finish, not an error). The sailor is NOT launched here — `LaunchSailor` owns that,
 /// firing once the ship appears in the armada sync.
 fn handoff<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     tracker: &T,
     host: &H,
     forge: &F,
@@ -1201,7 +1200,7 @@ fn handoff<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
 /// skipped), end every live session + kill its tmux, reclaim the now-dead worktree, and retire the
 /// order (the fulfilled dispatch intent — converge's "reap packet").
 pub(crate) fn reap<T: Tracker + ?Sized, H: SessionHost>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     tracker: &T,
     host: &H,
     project: &str,
@@ -1226,7 +1225,7 @@ pub(crate) fn reap<T: Tracker + ?Sized, H: SessionHost>(
 /// Take a ticket off the line, whatever becomes of it in the tracker: end its cogs, reclaim its
 /// worktree and branch (`discard`: unsaved work and all, a recall; else a dirty tree is kept and
 /// logged), retire its order and its finished ships.
-pub(crate) fn clear<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, ticket: &str, discard: bool) -> Result<()> {
+pub(crate) fn clear<H: SessionHost>(ledger: &impl Ledger, host: &H, project: &str, ticket: &str, discard: bool) -> Result<()> {
     let tkey = TicketKey(ticket.to_string());
     let worktree = OrderRepo::get(ledger, &tkey)?.and_then(|o| o.worktree_path);
     for session in SessionRepo::for_ticket(ledger, &tkey)? {
@@ -1274,7 +1273,7 @@ pub(crate) fn clear<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, ti
 /// Never a standing convoy's epic: it's never delivered. A no-op for a ticket with no parent. Fully
 /// live: the completeness check must be authoritative, so it can't be cached off the sprint-scoped
 /// ledger.
-fn roll_up_parent<T: Tracker + ?Sized>(ledger: &Ledger, tracker: &T, child: &TicketKey) -> Result<()> {
+fn roll_up_parent<T: Tracker + ?Sized>(ledger: &impl Ledger, tracker: &T, child: &TicketKey) -> Result<()> {
     let Some(parent) = tracker.parent_of(child)? else { return Ok(()) };
     if ConvoyRepo::active(ledger)?.iter().any(|c| c.key.0 == parent.0 && c.standing) {
         return Ok(());
@@ -1291,7 +1290,7 @@ fn roll_up_parent<T: Tracker + ?Sized>(ledger: &Ledger, tracker: &T, child: &Tic
 /// Move a ticket in the tracker, then in the ledger once the tracker took it: what reads the
 /// ledger (a dependent's blocker gate, the frontier, the dashboard) sees the move now instead of at
 /// the next sync, up to `sync_secs` later.
-fn move_ticket<T: Tracker + ?Sized>(ledger: &Ledger, tracker: &T, key: &TicketKey, to: TicketStatus) -> Result<()> {
+fn move_ticket<T: Tracker + ?Sized>(ledger: &impl Ledger, tracker: &T, key: &TicketKey, to: TicketStatus) -> Result<()> {
     tracker.transition(key, to)?;
     TicketRepo::set_status(ledger, key, to)
 }
@@ -1302,7 +1301,7 @@ fn move_ticket<T: Tracker + ?Sized>(ledger: &Ledger, tracker: &T, key: &TicketKe
 /// Awareness). No new session row, so no `SessionStarted` — the `TickRan` applied[] records it.
 /// Safe because Dead means the tmux is gone (a stale-but-alive session classifies as Parked,
 /// never Dead), so the respawn can't collide with a live session.
-fn heal<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str, kind: &str, rig: &Rig) -> Result<()> {
+fn heal<H: SessionHost>(ledger: &impl Ledger, host: &H, ticket: &str, kind: &str, rig: &Rig) -> Result<()> {
     let tkey = TicketKey(ticket.to_string());
     let crew = CrewKind::parse(kind).ok_or_else(|| anyhow!("heal {ticket}: unknown crew kind {kind:?}"))?;
     let sessions = SessionRepo::for_ticket(ledger, &tkey)?;
@@ -1318,7 +1317,7 @@ fn heal<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str, kind: &str, rig
 
 /// Wake — a waiting worker's blockers have all merged: tell it to rebase, re-check and conclude,
 /// and record it as implementing again, so the next tick doesn't wake it twice.
-fn wake<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str) -> Result<()> {
+fn wake<H: SessionHost>(ledger: &impl Ledger, host: &H, ticket: &str) -> Result<()> {
     let tkey = TicketKey(ticket.to_string());
     let session = SessionRepo::for_ticket(ledger, &tkey)?
         .into_iter()
@@ -1340,7 +1339,7 @@ const WAKE_MSG: &str = "⚓ your blockers merged — /fleet-rechart onto your ta
 /// repair it; at the `rounds`th red pipeline, to escalate instead. Fresh-polls the ship first: a
 /// push since started a new pipeline, so no wake.
 fn trials_wake<H: SessionHost, F: Forge + ?Sized>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     forge: &F,
     host: &H,
     ticket: &str,
@@ -1388,7 +1387,7 @@ fn trials_wake<H: SessionHost, F: Forge + ?Sized>(
 /// one reviewed, so no wake — the next pass launches a lookout on it. The round is the count of
 /// lookouts launched on the ship; past `rounds` with threads still open, the worker escalates.
 fn review_wake<H: SessionHost, F: Forge + ?Sized>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     forge: &F,
     host: &H,
     ticket: &str,
@@ -1437,7 +1436,7 @@ pub(crate) const CAP_VERDICT: &str =
 /// once, to rule (delegated) or recommend. The ruling weighs the ticket and goes to that sailor. Its MR is
 /// left as it stands, never disarmed or drafted (unlike `fleetc anchor`): the operator looks into
 /// the churn, then weighs it or rethinks its design.
-fn capped<H: SessionHost, F: Forge + ?Sized>(ledger: &Ledger, forge: &F, host: &H, ticket: &str, rulings: u64, rig: &Rig) -> Result<()> {
+fn capped<H: SessionHost, F: Forge + ?Sized>(ledger: &impl Ledger, forge: &F, host: &H, ticket: &str, rulings: u64, rig: &Rig) -> Result<()> {
     let tkey = TicketKey(ticket.to_string());
     let reason = format!("needed {rulings} rulings since it was last weighed: escalated for your ruling");
     tracing::warn!("anchor {ticket}: {reason}");
@@ -1462,7 +1461,7 @@ fn capped<H: SessionHost, F: Forge + ?Sized>(ledger: &Ledger, forge: &F, host: &
 /// its session + kill its tmux (best-effort; already dead). No respawn — the sweep trigger re-
 /// launches on the next change. No Jira, no order: a stood-down sailor's work lives on in its MR,
 /// reaped only when the ship merges.
-fn stand_down<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str, kind: &str) -> Result<()> {
+fn stand_down<H: SessionHost>(ledger: &impl Ledger, host: &H, ticket: &str, kind: &str) -> Result<()> {
     let tkey = TicketKey(ticket.to_string());
     let crew = CrewKind::parse(kind).ok_or_else(|| anyhow!("stand_down {ticket}: unknown crew kind {kind:?}"))?;
     let sessions = SessionRepo::for_ticket(ledger, &tkey)?;
@@ -1488,12 +1487,12 @@ fn stand_down<H: SessionHost>(ledger: &Ledger, host: &H, ticket: &str, kind: &st
 /// adapter-agnostic contract (no tmux/vendor leak into the agent), injected as a cmd-prefix so
 /// `TmuxHost` stays generic. `Ok(None)` from the `one_live_captain_per_convoy` lock means the slot
 /// is already held → a benign skip.
-fn launch_captain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, convoy: &str, skills: &[(&str, Option<&str>)], rig: &Rig) -> Result<()> {
+fn launch_captain<H: SessionHost>(ledger: &impl Ledger, host: &H, project: &str, convoy: &str, skills: &[(&str, Option<&str>)], rig: &Rig) -> Result<()> {
     launch_convoy_cog(ledger, host, project, CrewKind::Captain, convoy, skills, rig)
 }
 
 fn launch_convoy_cog<H: SessionHost>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     host: &H,
     project: &str,
     kind: CrewKind,
@@ -1541,11 +1540,11 @@ fn launch_convoy_cog<H: SessionHost>(
 /// captain finished its pass (reported `done`, or Dead) or its convoy is gone, so end its session + kill its tmux
 /// (best-effort — it may already be dead, a finish not an error). No Jira, no order: a captain owns
 /// neither. The trigger re-launches on the convoy's next pass worth of work.
-fn stand_down_captain<H: SessionHost>(ledger: &Ledger, host: &H, convoy: &str) -> Result<()> {
+fn stand_down_captain<H: SessionHost>(ledger: &impl Ledger, host: &H, convoy: &str) -> Result<()> {
     stand_down_convoy_cog(ledger, host, CrewKind::Captain, convoy)
 }
 
-fn stand_down_convoy_cog<H: SessionHost>(ledger: &Ledger, host: &H, kind: CrewKind, convoy: &str) -> Result<()> {
+fn stand_down_convoy_cog<H: SessionHost>(ledger: &impl Ledger, host: &H, kind: CrewKind, convoy: &str) -> Result<()> {
     let ckey = ConvoyKey(convoy.to_string());
     for session in SessionRepo::live(ledger)? {
         if session.kind != kind || session.convoy.as_ref() != Some(&ckey) {
@@ -1635,7 +1634,7 @@ pub(crate) fn poll<F: Forge + ?Sized>(forge: &F, ship: &Ship) -> Result<ShipSnap
 
 /// Fresh-poll one ship (by iid) so a cog's packet carries current state; fall back to the last sync
 /// on a poll failure. Shared by the sailor + lookout launches.
-pub(crate) fn fresh_snapshot<F: Forge + ?Sized>(ledger: &Ledger, forge: &F, ship: &Ship) -> Result<ShipSnapshot> {
+pub(crate) fn fresh_snapshot<F: Forge + ?Sized>(ledger: &impl Ledger, forge: &F, ship: &Ship) -> Result<ShipSnapshot> {
     match poll(forge, ship) {
         Ok(snap) => {
             ShipRepo::sync_snapshot(ledger, &snap)?;
@@ -1655,7 +1654,7 @@ pub(crate) fn fresh_snapshot<F: Forge + ?Sized>(ledger: &Ledger, forge: &F, ship
 /// first prompt if given. The `one_live_crew_per_ticket` lock makes a duplicate a benign skip
 /// (`None`); a launch returns its session.
 fn launch_sailor<H: SessionHost, F: Forge + ?Sized>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     forge: &F,
     host: &H,
     ticket: &str,
@@ -1743,7 +1742,7 @@ fn launch_sailor<H: SessionHost, F: Forge + ?Sized>(
 /// session of that name already up (another MR on the same ticket) waits its turn; a lookout already
 /// on the ship (the per-ship lock) is a benign skip, checked before the berth it would share.
 fn launch_lookout<H: SessionHost, F: Forge + ?Sized>(
-    ledger: &Ledger,
+    ledger: &impl Ledger,
     forge: &F,
     host: &H,
     project: &str,
@@ -1817,7 +1816,7 @@ fn launch_lookout<H: SessionHost, F: Forge + ?Sized>(
 /// StandDownLookout — a lookout finished its review (or crashed, or its ship sank): end its session,
 /// kill its tmux (best-effort; already dead), and strike its review clone. Its ship is due again
 /// on its next push.
-fn stand_down_lookout<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, id: &SessionId) -> Result<()> {
+fn stand_down_lookout<H: SessionHost>(ledger: &impl Ledger, host: &H, project: &str, id: &SessionId) -> Result<()> {
     let session = SessionRepo::get(ledger, id)?.ok_or_else(|| anyhow!("stand_down_lookout: no session {}", id.0))?;
     if session.ended_at.is_some() {
         return Ok(());
@@ -1844,7 +1843,7 @@ fn stand_down_lookout<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, 
     Ok(())
 }
 
-fn launch_boatswain<H: SessionHost>(ledger: &Ledger, host: &H, project: &str, ticket: &str, skills: &[(&str, Option<&str>)], rig: &Rig) -> Result<()> {
+fn launch_boatswain<H: SessionHost>(ledger: &impl Ledger, host: &H, project: &str, ticket: &str, skills: &[(&str, Option<&str>)], rig: &Rig) -> Result<()> {
     let tmux_session = format!("boatswain-{ticket}");
     if host.alive(&tmux_session)? {
         return Ok(());
@@ -1944,6 +1943,8 @@ fn new_session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ledger::SqliteLedger;
+    use domain::ports::{AmendmentRepo, CaseRepo, ReportRepo};
     use domain::ports::InspectionRepo;
 
     const BARE: Rig = Rig { env: String::new(), effort: None };
@@ -2003,11 +2004,11 @@ mod tests {
     use domain::*;
     use std::cell::RefCell;
 
-    fn db() -> Ledger {
-        Ledger::in_memory().unwrap()
+    fn db() -> SqliteLedger {
+        SqliteLedger::in_memory().unwrap()
     }
 
-    fn ticket(db: &Ledger, key: &str, status: TicketStatus, held: bool, blocked_by: Vec<&str>) {
+    fn ticket(db: &impl Ledger, key: &str, status: TicketStatus, held: bool, blocked_by: Vec<&str>) {
         let edges: Vec<TicketKey> = blocked_by.iter().map(|b| TicketKey((*b).into())).collect();
         TicketRepo::upsert(
             db,
@@ -2030,16 +2031,16 @@ mod tests {
     }
 
     /// The ticket's status as the ledger has it.
-    fn status_of(db: &Ledger, key: &str) -> Option<TicketStatus> {
+    fn status_of(db: &impl Ledger, key: &str) -> Option<TicketStatus> {
         TicketRepo::get(db, &TicketKey(key.into())).unwrap().and_then(|t| t.status)
     }
 
-    fn order(db: &Ledger, key: &str, auto_impl: bool) {
+    fn order(db: &impl Ledger, key: &str, auto_impl: bool) {
         order_wt(db, key, auto_impl, Some("/wt"));
     }
 
     /// A ticket tagged into a convoy (the per-convoy frontier the captain trigger reads).
-    fn convoy_ticket(db: &Ledger, key: &str, convoy: &str, status: TicketStatus) {
+    fn convoy_ticket(db: &impl Ledger, key: &str, convoy: &str, status: TicketStatus) {
         TicketRepo::upsert(
             db,
             &Ticket {
@@ -2057,7 +2058,7 @@ mod tests {
         .unwrap();
     }
 
-    fn order_wt(db: &Ledger, key: &str, auto_impl: bool, worktree: Option<&str>) {
+    fn order_wt(db: &impl Ledger, key: &str, auto_impl: bool, worktree: Option<&str>) {
         OrderRepo::dispatch(
             db,
             &Order {
@@ -2073,7 +2074,7 @@ mod tests {
         .unwrap();
     }
 
-    fn session(db: &Ledger, kind: CrewKind, key: &str, ended: bool) {
+    fn session(db: &impl Ledger, kind: CrewKind, key: &str, ended: bool) {
         let id = SessionRepo::start(
             db,
             &Session {
@@ -2097,7 +2098,7 @@ mod tests {
         }
     }
 
-    fn ship(db: &Ledger, iid: i64, key: &str, state: ShipState) {
+    fn ship(db: &impl Ledger, iid: i64, key: &str, state: ShipState) {
         let id = ShipRepo::upsert(
             db,
             &Ship {
@@ -2138,19 +2139,19 @@ mod tests {
 
     /// Mark a ship reviewed at its current head — the lookout's change-marker (an ally that's been
     /// reviewed at head isn't re-reviewed until its code moves).
-    fn mark_reviewed(db: &Ledger, iid: i64) {
+    fn mark_reviewed(db: &impl Ledger, iid: i64) {
         let s = db.armada().unwrap().into_iter().find(|s| s.iid == iid).unwrap();
         let head = ShipRepo::snapshot(db, &s.id).unwrap().unwrap().head_sha;
         db.set_reviewed(&s.id, Some(&head)).unwrap();
     }
 
     /// An ALLIED ship (an MR we don't own — no order; here no ticket either) + its snapshot, for the lookout tests.
-    fn allied_ship(db: &Ledger, iid: i64, state: ShipState) -> ShipId {
+    fn allied_ship(db: &impl Ledger, iid: i64, state: ShipState) -> ShipId {
         allied_ship_at(db, iid, state, "t")
     }
 
     /// An allied ship (no ticket, no order) opened at `at`.
-    fn allied_ship_at(db: &Ledger, iid: i64, state: ShipState, at: &str) -> ShipId {
+    fn allied_ship_at(db: &impl Ledger, iid: i64, state: ShipState, at: &str) -> ShipId {
         let id = ShipRepo::upsert(
             db,
             &Ship {
@@ -2253,7 +2254,7 @@ mod tests {
 
     /// Start a REAL ledger session (so `latest()` can join it) and return it as a Cog
     /// with the chosen liveness.
-    fn live_cog(db: &Ledger, kind: CrewKind, key: &str, liveness: Liveness) -> Cog {
+    fn live_cog(db: &impl Ledger, kind: CrewKind, key: &str, liveness: Liveness) -> Cog {
         let id = SessionRepo::start(
             db,
             &Session {
@@ -2275,7 +2276,7 @@ mod tests {
         Cog { session: SessionRepo::get(db, &id).unwrap().unwrap(), liveness }
     }
 
-    fn report(db: &Ledger, cog: &Cog, state: CogState) {
+    fn report(db: &impl Ledger, cog: &Cog, state: CogState) {
         ReportRepo::record(
             db,
             &Report { session: cog.session.id.clone(), state, last_action: None, reported_at: "t".into() },
@@ -2316,7 +2317,7 @@ mod tests {
         db.set_goal(&convoy, &TicketKey("PROJ-2".into()), "t").unwrap();
         order(&db, "PROJ-1", true);
         order(&db, "PROJ-3", true);
-        let spawned = |db: &Ledger| -> Vec<String> {
+        let spawned = |db: &SqliteLedger| -> Vec<String> {
             plan(db, &[], true, &LIVE).unwrap().into_iter().filter_map(|a| match a {
                 Action::Spawn { ticket, .. } => Some(ticket),
                 _ => None,
@@ -3252,7 +3253,7 @@ mod tests {
         let db = db();
         let key = TicketKey("PROJ-1".into());
         ticket(&db, "PROJ-1", TicketStatus::Todo, true, vec![]);
-        let class = |db: &Ledger| {
+        let class = |db: &SqliteLedger| {
             let t = TicketRepo::get(db, &key).unwrap().unwrap();
             classify(db, &t, &db.armada().unwrap(), true).unwrap()
         };
@@ -3406,7 +3407,7 @@ mod tests {
 
     /// Re-sync ship `iid`'s snapshot through `mutate`, then mark swept = its (new) fingerprint —
     /// so the ship NEEDS the mutation's work but is "unchanged since last sweep" (`changed=false`).
-    fn swept_with(db: &Ledger, iid: i64, mutate: impl FnOnce(&mut ShipSnapshot)) {
+    fn swept_with(db: &impl Ledger, iid: i64, mutate: impl FnOnce(&mut ShipSnapshot)) {
         let s = db.armada().unwrap().into_iter().find(|s| s.iid == iid).unwrap();
         let mut snap = ShipRepo::snapshot(db, &s.id).unwrap().unwrap();
         mutate(&mut snap);
@@ -3665,7 +3666,7 @@ mod tests {
         let db = db();
         ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
         ship(&db, 10, "PROJ-1", ShipState::Open);
-        let lookout = |db: &Ledger| plan(db, &[], true, &LIVE).unwrap().into_iter().find(|a| matches!(a, Action::LaunchLookout { .. }));
+        let lookout = |db: &SqliteLedger| plan(db, &[], true, &LIVE).unwrap().into_iter().find(|a| matches!(a, Action::LaunchLookout { .. }));
         assert_eq!(lookout(&db), Some(Action::LaunchLookout { iid: 10 }), "a peer's ticketed MR is an ally");
         order(&db, "PROJ-1", true);
         assert_eq!(lookout(&db), None, "no lookout on our own ship");
@@ -3706,7 +3707,7 @@ mod tests {
     // ── self-review: a lookout on our own MR ───────────────────────────────────────
 
     /// A worker on `key` in `review`, its ticket dispatched and its draft MR (`iid`) open.
-    fn worker_in_review(db: &Ledger, key: &str, iid: i64, liveness: Liveness) -> Cog {
+    fn worker_in_review(db: &impl Ledger, key: &str, iid: i64, liveness: Liveness) -> Cog {
         ticket(db, key, TicketStatus::InProgress, false, vec![]);
         order_wt(db, key, true, Some(&format!("/wt/{key}")));
         ship(db, iid, key, ShipState::Draft);
@@ -3715,7 +3716,7 @@ mod tests {
         cog
     }
 
-    fn lookout_on_ship(db: &Ledger, iid: i64) -> Cog {
+    fn lookout_on_ship(db: &impl Ledger, iid: i64) -> Cog {
         let id = db.armada().unwrap().into_iter().find(|s| s.iid == iid).unwrap().id;
         let session = Session { id: SessionId(0), ship: Some(id), ..lookout_cog().session };
         let id = SessionRepo::start(db, &session).unwrap().expect("session start");
@@ -3769,7 +3770,7 @@ mod tests {
     // ── trials: the pipeline tests a worker's head ─────────────────────────────────
 
     /// A worker on `key` on `trials`, its draft MR (`iid`) open, the pipeline on its head `pipeline`.
-    fn worker_on_trials(db: &Ledger, key: &str, iid: i64, pipeline: Option<PipelineStatus>) -> Cog {
+    fn worker_on_trials(db: &impl Ledger, key: &str, iid: i64, pipeline: Option<PipelineStatus>) -> Cog {
         let cog = worker_in_review(db, key, iid, Liveness::Quiet);
         report(db, &cog, CogState::Worker(WorkerState::Trials));
         pipeline_on(db, iid, pipeline);
@@ -3777,7 +3778,7 @@ mod tests {
     }
 
     /// The pipeline the forge reports on ship `iid`'s head.
-    fn pipeline_on(db: &Ledger, iid: i64, pipeline: Option<PipelineStatus>) {
+    fn pipeline_on(db: &impl Ledger, iid: i64, pipeline: Option<PipelineStatus>) {
         let s = db.armada().unwrap().into_iter().find(|s| s.iid == iid).unwrap();
         let snap = ShipRepo::snapshot(db, &s.id).unwrap().unwrap();
         db.sync_snapshot(&ShipSnapshot { pipeline, ..snap }).unwrap();
@@ -3911,7 +3912,7 @@ mod tests {
         let db = db();
         allied_ship(&db, 77, ShipState::Open);
         let host = FakeHost::new();
-        let reviewed = |db: &Ledger| db.armada().unwrap().into_iter().find(|s| s.iid == 77).unwrap().reviewed;
+        let reviewed = |db: &SqliteLedger| db.armada().unwrap().into_iter().find(|s| s.iid == 77).unwrap().reviewed;
 
         mark_reviewed(&db, 77);
         let died = lookout_on_ship(&db, 77);
@@ -4170,7 +4171,7 @@ mod tests {
     #[test]
     fn classify_covers_clean_hold_blocked_stacked_and_off_frontier() {
         let db = db();
-        let armada = |db: &Ledger| db.armada().unwrap();
+        let armada = |db: &SqliteLedger| db.armada().unwrap();
 
         // CLEAN — To Do, unblocked, not held.
         ticket(&db, "PROJ-1", TicketStatus::Todo, false, vec![]);
@@ -4283,7 +4284,7 @@ mod tests {
         assert_eq!(forge.blocks.borrow().len(), 1, "declared as wanted: no forge call");
     }
 
-    fn target(db: &Ledger, iid: i64, target: &str) {
+    fn target(db: &impl Ledger, iid: i64, target: &str) {
         let mut s = db.get_by_iid(iid).unwrap().unwrap();
         s.target = target.into();
         ShipRepo::upsert(db, &s).unwrap();
@@ -4344,7 +4345,7 @@ mod tests {
         assert!(forge.retargets.borrow().is_empty(), "a long-lived branch once merged is no stack");
     }
 
-    fn merge(db: &Ledger, iid: i64) {
+    fn merge(db: &impl Ledger, iid: i64) {
         let s = db.get_by_iid(iid).unwrap().unwrap();
         let mut snap = ShipRepo::snapshot(db, &s.id).unwrap().unwrap();
         snap.state = ShipState::Merged;
@@ -4725,7 +4726,7 @@ mod tests {
 
     // ── boatswain ───────────────────────────────────────────────────────────────────
 
-    fn judged(db: &Ledger, key: &str, verdict: Verdict, at: &str) -> Cog {
+    fn judged(db: &impl Ledger, key: &str, verdict: Verdict, at: &str) -> Cog {
         ticket(db, key, TicketStatus::InProgress, false, vec![]);
         let w = live_cog(db, CrewKind::Worker, key, Liveness::Active);
         let reported_at = "2026-01-01T00:00:00Z".to_string();
@@ -4739,7 +4740,7 @@ mod tests {
         w
     }
 
-    fn boatswain(db: &Ledger, key: &str, at: &str, liveness: Liveness) -> Cog {
+    fn boatswain(db: &impl Ledger, key: &str, at: &str, liveness: Liveness) -> Cog {
         let session = Session {
             id: SessionId(0),
             kind: CrewKind::Boatswain,
@@ -4761,7 +4762,7 @@ mod tests {
         actions.into_iter().filter_map(|a| if let Action::LaunchBoatswain { ticket } = a { Some(ticket) } else { None }).collect()
     }
 
-    fn not_ready(db: &Ledger, key: &str, at: &str) {
+    fn not_ready(db: &impl Ledger, key: &str, at: &str) {
         let k = TicketKey(key.into());
         let why = "AC-GAP: AC2 doesn't say what 'done' is";
         TicketRepo::set_held(db, &k, true, Some(why), at).unwrap();
@@ -4974,7 +4975,7 @@ mod tests {
         assert!(spawned[0].2.starts_with("FLEET_CONVOY=PROJ-100 claude --effort xhigh --session-id "), "{}", spawned[0].2);
     }
 
-    fn navigated(db: &Ledger, goal: bool, standing: bool) -> ConvoyKey {
+    fn navigated(db: &impl Ledger, goal: bool, standing: bool) -> ConvoyKey {
         let c = ConvoyKey("PROJ-100".into());
         db.open(&c, None, standing, "t1").unwrap();
         convoy_ticket(db, "PROJ-1", "PROJ-100", TicketStatus::InProgress);
@@ -4984,7 +4985,7 @@ mod tests {
         c
     }
 
-    fn navigator_pass(db: &Ledger, ended: &str) {
+    fn navigator_pass(db: &impl Ledger, ended: &str) {
         let pass = Session { kind: CrewKind::Navigator, tmux_session: "navigator-PROJ-100".into(), ..captain_cog("PROJ-100").session };
         let id = SessionRepo::start(db, &pass).unwrap().expect("session start");
         SessionRepo::end(db, &id, ended).unwrap();

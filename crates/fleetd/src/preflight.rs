@@ -102,7 +102,7 @@ pub fn runtime(project: &project::Project) -> Result<String> {
     }
     let ledger = project.ledger();
     let state = if std::path::Path::new(&ledger).exists() {
-        ledger::Ledger::open_readonly(&ledger).map_err(|e| anyhow!("ledger {ledger} won't open: {e:#}"))?;
+        ledger::SqliteLedger::open_readonly(&ledger).map_err(|e| anyhow!("ledger {ledger} won't open: {e:#}"))?;
         "ledger ok"
     } else {
         "new ledger"

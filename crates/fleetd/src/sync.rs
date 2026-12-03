@@ -3,15 +3,14 @@
 //! liveness poll. For now `fleetd sync` runs the armada sync on demand.
 
 use anyhow::Result;
-use domain::ports::{ConvoyRepo, Forge, OrderRepo, SessionRepo, ShipRepo, TicketRepo, Tracker};
+use domain::ports::{Ledger, ConvoyRepo, Forge, OrderRepo, SessionRepo, ShipRepo, TicketRepo, Tracker};
 use domain::{ConvoyKey, Ship, ShipId, ShipSnapshot, ShipState, TicketKey, TrackerTicket};
 use std::collections::HashSet;
-use ledger::Ledger;
 
 /// Fetch the board from the tracker and upsert each ticket,
 /// preserving our own `held`/`created_at`. Run this BEFORE `sync_armada` so ships
 /// can link their `ticket` FK.
-pub fn sync_board(ledger: &Ledger, tracker: &dyn Tracker, now: &str) -> Result<usize> {
+pub fn sync_board(ledger: &impl Ledger, tracker: &dyn Tracker, now: &str) -> Result<usize> {
     let mut tickets = tracker.board()?;
     let count = tickets.len();
     // Off the board (no sprint, or another team's), the fleet still tracks an open convoy's
@@ -34,7 +33,7 @@ pub fn sync_board(ledger: &Ledger, tracker: &dyn Tracker, now: &str) -> Result<u
 /// Pull the convoy's tickets (its epic's children, whatever their sprint) and their blockers into
 /// the ledger — `convoy open` runs it, so its captain starts on the whole convoy. Returns the
 /// children, as the tracker has them now.
-pub fn sync_convoy(ledger: &Ledger, tracker: &dyn Tracker, convoy: &ConvoyKey, now: &str) -> Result<Vec<TrackerTicket>> {
+pub fn sync_convoy(ledger: &impl Ledger, tracker: &dyn Tracker, convoy: &ConvoyKey, now: &str) -> Result<Vec<TrackerTicket>> {
     let children = tracker.children(&TicketKey(convoy.0.clone()))?;
     sync_with_blockers(ledger, tracker, &children, now)?;
     Ok(children)
@@ -43,7 +42,7 @@ pub fn sync_convoy(ledger: &Ledger, tracker: &dyn Tracker, convoy: &ConvoyKey, n
 /// Sync `tickets` and each one's blockers, the ones not among them fetched in one call: the
 /// blockers first, then the tickets, then the tickets' edges again, so an edge between two tickets
 /// new to the ledger has both ends when it's written.
-fn sync_with_blockers(ledger: &Ledger, tracker: &dyn Tracker, tickets: &[TrackerTicket], now: &str) -> Result<()> {
+fn sync_with_blockers(ledger: &impl Ledger, tracker: &dyn Tracker, tickets: &[TrackerTicket], now: &str) -> Result<()> {
     let mut blockers = fetch(tracker, &missing(tickets, tickets.iter().flat_map(|t| t.blocked_by.iter().cloned())), "blocker");
     blockers.extend_from_slice(tickets);
     record(ledger, tracker, &blockers, now)?;
@@ -53,7 +52,7 @@ fn sync_with_blockers(ledger: &Ledger, tracker: &dyn Tracker, tickets: &[Tracker
     Ok(())
 }
 
-pub fn record(ledger: &Ledger, tracker: &dyn Tracker, tickets: &[TrackerTicket], now: &str) -> Result<()> {
+pub fn record(ledger: &impl Ledger, tracker: &dyn Tracker, tickets: &[TrackerTicket], now: &str) -> Result<()> {
     for t in tickets {
         TicketRepo::sync(ledger, t, now)?;
     }
@@ -91,7 +90,7 @@ fn fetch(tracker: &dyn Tracker, keys: &[TicketKey], what: &str) -> Vec<TrackerTi
 /// `ticket` FK is linked only if we already track that ticket; otherwise left `None`
 /// (the tracker sync creates tickets; a later reconcile links any stragglers). This
 /// keeps the forge-only path from tripping the `ships.ticket` foreign key.
-pub fn sync_armada(ledger: &Ledger, forge: &dyn Forge, now: &str) -> Result<usize> {
+pub fn sync_armada(ledger: &impl Ledger, forge: &dyn Forge, now: &str) -> Result<usize> {
     let ships = forge.armada()?;
     let count = ships.len();
     let open: std::collections::HashSet<i64> = ships.iter().map(|s| s.iid).collect();
@@ -119,7 +118,7 @@ pub fn sync_armada(ledger: &Ledger, forge: &dyn Forge, now: &str) -> Result<usiz
 
 /// Upsert one MR and its snapshot, its ticket linked only if the ledger tracks that ticket (else
 /// the FK would trip). The sync's step per ship, and `fleetc launch`'s for the MR it just opened.
-pub fn record_ship(ledger: &Ledger, fs: domain::ForgeShip, now: &str) -> Result<ShipId> {
+pub fn record_ship(ledger: &impl Ledger, fs: domain::ForgeShip, now: &str) -> Result<ShipId> {
     let linked = matches!(&fs.ticket, Some(k) if TicketRepo::get(ledger, k)?.is_some());
     let id = ShipRepo::upsert(
         ledger,
@@ -163,7 +162,7 @@ pub fn record_ship(ledger: &Ledger, fs: domain::ForgeShip, now: &str) -> Result<
 /// just ends. Ours is re-read once for its final state, then ends — unless it merged and its ticket
 /// still has an order or a live cog: reconcile reaps that one (Jira → Done, cleanup) and ends it.
 /// Best-effort per ship: a failed read is retried next sync.
-fn retire_departed(ledger: &Ledger, forge: &dyn Forge, open: &std::collections::HashSet<i64>, now: &str) -> Result<()> {
+fn retire_departed(ledger: &impl Ledger, forge: &dyn Forge, open: &std::collections::HashSet<i64>, now: &str) -> Result<()> {
     for ship in ledger.armada()?.into_iter().filter(|s| !open.contains(&s.iid)) {
         let Some(ticket) = &ship.ticket else {
             ShipRepo::retire(ledger, &ship.id, now)?;
@@ -207,6 +206,7 @@ fn retire_departed(ledger: &Ledger, forge: &dyn Forge, open: &std::collections::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ledger::SqliteLedger;
     use domain::*;
 
     /// The open MRs (`.0`) plus ones only `snapshot` reaches (`.1`): merged or closed since. `.2`:
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn syncs_ships_and_links_only_known_tickets() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         TicketRepo::upsert(
             &db,
             &Ticket {
@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn sync_board_upserts_the_sprint() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let tracker = FakeTracker(vec![
             tt("PROJ-1", TicketStatus::InProgress),
             tt("PROJ-2", TicketStatus::Todo),
@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn a_board_tickets_blocker_off_the_board_is_pulled_in_with_its_edge() {
         // PROJ-1 is in the sprint; its blocker PROJ-9 (another convoy's) isn't.
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let mut blocked = tt("PROJ-1", TicketStatus::InProgress);
         blocked.blocked_by = vec![TicketKey("PROJ-9".into())];
         let tracker = FakeTracker(vec![blocked], vec![tt("PROJ-9", TicketStatus::Todo)]);
@@ -467,7 +467,7 @@ mod tests {
     fn a_worked_ticket_off_the_board_is_refreshed_with_its_blocker() {
         // PROJ-3 fell out of every sprint, but the fleet still works it (an order); since its last
         // sync it moved on and gained a blocker, PROJ-4 — also off the board.
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let stale = tt("PROJ-3", TicketStatus::Todo);
         sync_board(&db, &FakeTracker(vec![stale], vec![]), "then").unwrap();
         db.dispatch(&Order {
@@ -498,7 +498,7 @@ mod tests {
     fn an_open_convoy_holds_its_epics_tickets_whatever_their_sprint() {
         // PROJ-5 and PROJ-6 are the epic PROJ-280's tickets, in no sprint; PROJ-6 waits on PROJ-7,
         // another epic's. Opening the convoy pulls them in, edges and all; each sync refreshes them.
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let epic = ConvoyKey("PROJ-280".into());
         let child = |key: &str, status, blocked_by: Vec<&str>| TrackerTicket {
             convoy: Some(epic.clone()),
@@ -521,7 +521,7 @@ mod tests {
         // Convoy PROJ-280's tickets, in no sprint. PROJ-1 waits on PROJ-2, added to convoy PROJ-290;
         // PROJ-4 waits on PROJ-5, a later ticket of the same epic. Each is met first as the other's
         // blocker, fetched alone — its own turn must still bring in what it waits on (PROJ-3, PROJ-6).
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let (epic, added) = (ConvoyKey("PROJ-280".into()), ConvoyKey("PROJ-290".into()));
         let ticket = |key: &str, convoy: Option<&ConvoyKey>, blocked_by: Vec<&str>| TrackerTicket {
             convoy: convoy.cloned(),
@@ -552,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_ship_that_left_the_open_list_ends_unless_its_merge_waits_on_a_reap() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let board = vec![tt("PROJ-1", TicketStatus::InQa), tt("PROJ-2", TicketStatus::InQa)];
         sync_board(&db, &FakeTracker(board, vec![]), "now").unwrap();
         sync_armada(&db, &FakeForge(vec![fs(1, Some("PROJ-1")), fs(2, Some("PROJ-2")), fs(3, None)], vec![], false), "now").unwrap();
@@ -582,7 +582,7 @@ mod tests {
     #[test]
     fn an_exact_armada_is_taken_as_is() {
         // The forge's armada already carries each MR exact: ours isn't re-read one by one.
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         sync_board(&db, &FakeTracker(vec![tt("PROJ-1", TicketStatus::InProgress)], vec![]), "now").unwrap();
         let mut ours = fs(1, Some("PROJ-1"));
         ours.blocked_by = vec![7];
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn board_then_armada_links_ship_tickets() {
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         // board first → PROJ-1 exists
         sync_board(&db, &FakeTracker(vec![tt("PROJ-1", TicketStatus::InProgress)], vec![]), "now").unwrap();
         // then armada → the ship for PROJ-1 links its FK

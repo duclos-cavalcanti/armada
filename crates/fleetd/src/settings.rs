@@ -10,8 +10,8 @@
 //! validation and the `list` report.
 
 use crate::config::{self, Config};
+use domain::ports::Ledger;
 use domain::{LinePolicy, LivenessThresholds};
-use ledger::Ledger;
 use serde::Serialize;
 
 // ── the precedence primitive (base < setting < env), one encoding, reused everywhere ──
@@ -20,14 +20,14 @@ use serde::Serialize;
 /// `base`. `env` is the override var name, or `None` for a setting-only lever. An unparseable or
 /// missing layer falls through (a live read must never panic the loop). A string lever adds a
 /// `resolve_str` mirroring this shape.
-pub fn resolve_u64(ledger: &Ledger, env: Option<&str>, key: &str, base: u64) -> u64 {
+pub fn resolve_u64(ledger: &impl Ledger, env: Option<&str>, key: &str, base: u64) -> u64 {
     env.and_then(config::env_num)
         .or_else(|| setting(ledger, key).and_then(|v| v.parse().ok()))
         .unwrap_or(base)
 }
 
 /// Resolve an `i64` lever (the liveness thresholds). Same precedence.
-pub fn resolve_i64(ledger: &Ledger, env: Option<&str>, key: &str, base: i64) -> i64 {
+pub fn resolve_i64(ledger: &impl Ledger, env: Option<&str>, key: &str, base: i64) -> i64 {
     env.and_then(config::env_num)
         .map(|v| v as i64)
         .or_else(|| setting(ledger, key).and_then(|v| v.parse().ok()))
@@ -35,58 +35,58 @@ pub fn resolve_i64(ledger: &Ledger, env: Option<&str>, key: &str, base: i64) -> 
 }
 
 /// Resolve a `bool` lever (`dry_run`). Same precedence; env + setting share `parse_bool` spellings.
-pub fn resolve_bool(ledger: &Ledger, env: Option<&str>, key: &str, base: bool) -> bool {
+pub fn resolve_bool(ledger: &impl Ledger, env: Option<&str>, key: &str, base: bool) -> bool {
     env.and_then(config::env_bool)
         .or_else(|| setting(ledger, key).and_then(|v| config::parse_bool(&v)))
         .unwrap_or(base)
 }
 
 /// Best-effort live read of one key (a DB error = absent → fall through).
-fn setting(ledger: &Ledger, key: &str) -> Option<String> {
+fn setting(ledger: &impl Ledger, key: &str) -> Option<String> {
     ledger.setting_get(key).ok().flatten()
 }
 
 // ── the fleet.toml-mirrored levers: typed wrappers over the primitive (base = cfg.<field>) ──
 
-pub fn poll_secs(cfg: &Config, l: &Ledger) -> u64 {
+pub fn poll_secs(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, Some("FLEET_POLL_SECS"), "poll_secs", cfg.poll_secs)
 }
-pub fn sync_secs(cfg: &Config, l: &Ledger) -> u64 {
+pub fn sync_secs(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, Some("FLEET_SYNC_SECS"), "sync_secs", cfg.sync_secs)
 }
-pub fn reconcile_secs(cfg: &Config, l: &Ledger) -> u64 {
+pub fn reconcile_secs(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, Some("FLEET_RECONCILE_SECS"), "reconcile_secs", cfg.reconcile_secs)
 }
-pub fn captain_sleep_secs(cfg: &Config, l: &Ledger) -> u64 {
+pub fn captain_sleep_secs(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, Some("FLEET_CAPTAIN_SLEEP_SECS"), "captain_sleep_secs", cfg.captain_sleep_secs)
 }
-pub fn navigator_sleep_secs(cfg: &Config, l: &Ledger) -> u64 {
+pub fn navigator_sleep_secs(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, None, "navigator_sleep_secs", cfg.navigator_sleep_secs)
 }
-pub fn review_settle_secs(cfg: &Config, l: &Ledger) -> u64 {
+pub fn review_settle_secs(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, None, "review_settle_secs", cfg.review_settle_secs)
 }
-pub fn boatswains(cfg: &Config, l: &Ledger) -> i64 {
+pub fn boatswains(cfg: &Config, l: &impl Ledger) -> i64 {
     resolve_i64(l, None, "boatswains", cfg.boatswains)
 }
-pub fn lookouts(cfg: &Config, l: &Ledger) -> i64 {
+pub fn lookouts(cfg: &Config, l: &impl Ledger) -> i64 {
     resolve_i64(l, None, "lookouts", cfg.lookouts)
 }
-pub fn self_lookouts(cfg: &Config, l: &Ledger) -> i64 {
+pub fn self_lookouts(cfg: &Config, l: &impl Ledger) -> i64 {
     resolve_i64(l, None, "self_lookouts", cfg.self_lookouts)
 }
-pub fn workers(cfg: &Config, l: &Ledger) -> i64 {
+pub fn workers(cfg: &Config, l: &impl Ledger) -> i64 {
     resolve_i64(l, None, "workers", cfg.workers)
 }
-pub fn sailors(cfg: &Config, l: &Ledger) -> i64 {
+pub fn sailors(cfg: &Config, l: &impl Ledger) -> i64 {
     resolve_i64(l, None, "sailors", cfg.sailors)
 }
 /// The convoys whose work is seated first, by number, in order (`"2,4"`; `""` = none).
-pub fn priority(cfg: &Config, l: &Ledger) -> Vec<i64> {
+pub fn priority(cfg: &Config, l: &impl Ledger) -> Vec<i64> {
     setting(l, "priority").and_then(|v| convoy_numbers(&v)).unwrap_or_else(|| cfg.priority.clone())
 }
 
-pub fn path_only(l: &Ledger) -> Vec<i64> {
+pub fn path_only(l: &impl Ledger) -> Vec<i64> {
     setting(l, "path_only").and_then(|v| convoy_numbers(&v)).unwrap_or_default()
 }
 
@@ -99,32 +99,32 @@ fn convoy_numbers(value: &str) -> Option<Vec<i64>> {
         .map(|v| v.trim_start_matches('#').parse::<i64>().ok().filter(|n| *n > 0))
         .collect()
 }
-pub fn review_rounds(cfg: &Config, l: &Ledger) -> u64 {
+pub fn review_rounds(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, None, "review_rounds", cfg.review_rounds)
 }
-pub fn trial_rounds(cfg: &Config, l: &Ledger) -> u64 {
+pub fn trial_rounds(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, None, "trial_rounds", cfg.trial_rounds)
 }
-pub fn max_rulings(cfg: &Config, l: &Ledger) -> u64 {
+pub fn max_rulings(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, None, "max_rulings", cfg.max_rulings)
 }
-pub fn refloat_secs(cfg: &Config, l: &Ledger) -> i64 {
+pub fn refloat_secs(cfg: &Config, l: &impl Ledger) -> i64 {
     resolve_i64(l, None, "refloat_secs", cfg.refloat_secs)
 }
-pub fn refloats(cfg: &Config, l: &Ledger) -> u64 {
+pub fn refloats(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, None, "refloats", cfg.refloats)
 }
-pub fn dry_run(cfg: &Config, l: &Ledger) -> bool {
+pub fn dry_run(cfg: &Config, l: &impl Ledger) -> bool {
     resolve_bool(l, Some("FLEET_DRY_RUN"), "dry_run", cfg.dry_run)
 }
-pub fn thresholds(cfg: &Config, l: &Ledger) -> LivenessThresholds {
+pub fn thresholds(cfg: &Config, l: &impl Ledger) -> LivenessThresholds {
     LivenessThresholds {
         active_secs: resolve_i64(l, Some("FLEET_ACTIVE_SECS"), "active_secs", cfg.active_secs),
         quiet_secs: resolve_i64(l, Some("FLEET_QUIET_SECS"), "quiet_secs", cfg.quiet_secs),
     }
 }
 
-pub fn line_policy(cfg: &Config, l: &Ledger) -> LinePolicy {
+pub fn line_policy(cfg: &Config, l: &impl Ledger) -> LinePolicy {
     LinePolicy {
         captain_sleep_secs: captain_sleep_secs(cfg, l),
         navigator_sleep_secs: navigator_sleep_secs(cfg, l),
@@ -234,7 +234,7 @@ pub struct LeverView {
 /// change live?": `env` (a var shadows it), `setting` (a live override is in force), or `config`
 /// (fleet.toml/default). Then each cog kind's provider, as fleetd loaded it (`provider.<kind>`):
 /// read-only, a restart's to change, its env never shown.
-pub fn report(cfg: &Config, l: &Ledger) -> Vec<LeverView> {
+pub fn report(cfg: &Config, l: &impl Ledger) -> Vec<LeverView> {
     let providers = domain::CrewKind::ALL.map(|k| LeverView {
         key: format!("provider.{}", k.as_str()),
         value: cfg.provider_of(k.as_str()).to_string(),
@@ -257,7 +257,7 @@ pub fn report(cfg: &Config, l: &Ledger) -> Vec<LeverView> {
 }
 
 /// Map a lever key to its typed effective value (the one place key→accessor is enumerated).
-fn value_of(cfg: &Config, l: &Ledger, key: &str) -> String {
+fn value_of(cfg: &Config, l: &impl Ledger, key: &str) -> String {
     match key {
         "poll_secs" => poll_secs(cfg, l).to_string(),
         "sync_secs" => sync_secs(cfg, l).to_string(),
@@ -287,6 +287,7 @@ fn value_of(cfg: &Config, l: &Ledger, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ledger::SqliteLedger;
 
     /// A Config with known base values to resolve against.
     fn cfg() -> Config {
@@ -295,7 +296,7 @@ mod tests {
 
     #[test]
     fn precedence_is_base_then_setting_then_env() {
-        let l = Ledger::in_memory().unwrap();
+        let l = SqliteLedger::in_memory().unwrap();
         let c = cfg();
         // nothing set → the base (default) wins.
         assert_eq!(poll_secs(&c, &l), c.poll_secs);
@@ -312,7 +313,7 @@ mod tests {
 
     #[test]
     fn dry_run_resolves_as_a_bool_lever() {
-        let l = Ledger::in_memory().unwrap();
+        let l = SqliteLedger::in_memory().unwrap();
         let c = cfg();
         assert_eq!(dry_run(&c, &l), c.dry_run);
         l.setting_set("dry_run", "true").unwrap();
@@ -333,7 +334,7 @@ mod tests {
 
     #[test]
     fn priority_resolves_as_a_convoy_list() {
-        let l = Ledger::in_memory().unwrap();
+        let l = SqliteLedger::in_memory().unwrap();
         let c = Config { priority: vec![3], ..cfg() };
         assert_eq!(priority(&c, &l), [3]);
         l.setting_set("priority", "2,#4").unwrap();
@@ -344,7 +345,7 @@ mod tests {
 
     #[test]
     fn report_labels_each_levers_source() {
-        let l = Ledger::in_memory().unwrap();
+        let l = SqliteLedger::in_memory().unwrap();
         let c = cfg();
         l.setting_set("sync_secs", "120").unwrap();
         let r = report(&c, &l);
@@ -356,7 +357,7 @@ mod tests {
 
     #[test]
     fn report_shows_each_cog_kinds_provider_and_no_env() {
-        let l = Ledger::in_memory().unwrap();
+        let l = SqliteLedger::in_memory().unwrap();
         let c: Config = toml::from_str("provider = \"bedrock\"\n[cogs]\nadmiral = \"local\"\n[providers.bedrock]\nAWS_PROFILE = \"p\"\n").unwrap();
         let r = report(&c, &l);
         let of = |k: &str| r.iter().find(|v| v.key == format!("provider.{k}")).map(|v| v.value.as_str());

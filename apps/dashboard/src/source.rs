@@ -14,13 +14,13 @@
 //! AGE — `now − reported_at` — which catches a stalled cog without re-probing tmux.
 
 use domain::ports::{
-    CaseRepo, ConvoyRepo, EventLog, InspectionRepo, OrderRepo, ProposalRepo, ReportRepo, SessionRepo, ShipRepo, TicketRepo,
+    Ledger, ConvoyRepo, EventLog, InspectionRepo, OrderRepo, ProposalRepo, ReportRepo, SessionRepo, ShipRepo, TicketRepo,
 };
 use domain::{
     Convoy, ConvoyKey, CrewKind, Event, Order, Proposal, Report, Session, Ship, ShipSnapshot, Ticket, TicketKey,
     TicketStatus, Verdict,
 };
-use ledger::Ledger;
+use ledger::SqliteLedger;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -184,7 +184,7 @@ impl Fleet {
     }
 
     fn try_load(ledger_path: &Path, liveness: HashMap<i64, String>) -> anyhow::Result<Self> {
-        let db = Ledger::open_readonly(&ledger_path.to_string_lossy())?;
+        let db = SqliteLedger::open_readonly(&ledger_path.to_string_lossy())?;
         let now = chrono::Utc::now();
         let live = SessionRepo::live(&db)?;
         let captained: HashSet<ConvoyKey> =
@@ -462,7 +462,7 @@ pub fn open_blockers(t: &Ticket, board: &[Ticket]) -> Vec<String> {
 /// `escalated` (a captain confirmed it: the operator's), `ruled` (the operator's ruling went to the
 /// cog). A verdict counts only for the case it judged. Any other cog's escalation (a captain's, a
 /// lookout's) no captain inspects: it's the operator's.
-fn shown_state(db: &Ledger, session: &Session, r: &Report, captained: &HashSet<ConvoyKey>) -> anyhow::Result<String> {
+fn shown_state(db: &impl Ledger, session: &Session, r: &Report, captained: &HashSet<ConvoyKey>) -> anyhow::Result<String> {
     if !r.state.is_escalated() || !matches!(session.kind, CrewKind::Worker | CrewKind::Sailor) {
         return Ok(r.state.as_str().to_string());
     }
@@ -489,7 +489,7 @@ fn shown_state(db: &Ledger, session: &Session, r: &Report, captained: &HashSet<C
 
 
 /// A ticket's NEWEST sailor session — live or ended — or `None` if no sailor has sailed it yet.
-fn last_sailor(db: &Ledger, ticket: &TicketKey) -> anyhow::Result<Option<Session>> {
+fn last_sailor(db: &impl Ledger, ticket: &TicketKey) -> anyhow::Result<Option<Session>> {
     Ok(SessionRepo::for_ticket(db, ticket)?
         .into_iter()
         .filter(|s| s.kind == CrewKind::Sailor)

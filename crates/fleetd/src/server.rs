@@ -12,9 +12,9 @@
 use crate::scheduler::{Command, ControlTarget, Pulse, STALLED};
 use crate::Snapshot;
 use anyhow::Result;
-use domain::ports::{Forge, SessionRepo, ShipRepo, TicketRepo, Tracker};
+use domain::ports::{Ledger, Forge, SessionRepo, ShipRepo, TicketRepo, Tracker};
 use domain::{CogState, ConvoyKey, CrewKind, Order, Ruler, TicketKey};
-use ledger::Ledger;
+use ledger::SqliteLedger;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::Sender;
@@ -43,8 +43,8 @@ pub struct Reader {
 }
 
 impl Reader {
-    fn ledger(&self) -> Result<Ledger> {
-        Ledger::open_readonly(&self.ledger)
+    fn ledger(&self) -> Result<SqliteLedger> {
+        SqliteLedger::open_readonly(&self.ledger)
     }
 }
 
@@ -424,7 +424,7 @@ fn handle_review(reader: &Reader, path: &str) -> String {
     answer(reader.forge.review_state(iid, &pilot).map(|r| r.replied_since(since.as_deref())))
 }
 
-fn last_sweep_began(ledger: &Ledger, ticket: &TicketKey) -> Option<String> {
+fn last_sweep_began(ledger: &impl Ledger, ticket: &TicketKey) -> Option<String> {
     SessionRepo::for_ticket(ledger, ticket)
         .ok()?
         .into_iter()
@@ -548,7 +548,7 @@ fn handle_ci_job(reader: &Reader, path: &str) -> String {
 
 /// The MRs `/ci-job` may check for `iid`: open, a failed pipeline in the ledger, outside `iid`'s own
 /// stack, newest first.
-fn ci_job_candidates(ledger: &Ledger, iid: i64) -> Result<Vec<domain::Ship>> {
+fn ci_job_candidates(ledger: &impl Ledger, iid: i64) -> Result<Vec<domain::Ship>> {
     let armada = ShipRepo::armada(ledger)?;
     let own = armada.iter().find(|s| s.iid == iid).and_then(|s| s.ticket.clone());
     let mut stack: Vec<TicketKey> = own.iter().cloned().collect();
@@ -880,7 +880,7 @@ fn handle_ticket_fields(request: &str, reader: &Reader) -> String {
         Err(r) => return r,
     };
     // A captain sets fields only on its own convoy's tickets.
-    let own = |l: &Ledger| captain.as_ref().map_or(Ok(()), |c| crate::scheduler::in_convoy(l, c, &ticket));
+    let own = |l: &SqliteLedger| captain.as_ref().map_or(Ok(()), |c| crate::scheduler::in_convoy(l, c, &ticket));
     said(reader.ledger().and_then(|l| own(&l)).and_then(|()| reader.tracker.set_fields(&ticket, &fields)).map(|()| "ok".into()))
 }
 
@@ -1344,7 +1344,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fleetd-test-reads-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let ledger = path.to_string_lossy().to_string();
-        drop(Ledger::open(&ledger).unwrap());
+        drop(SqliteLedger::open(&ledger).unwrap());
         let (snapshot, reader) = (Arc::new(Mutex::new(vec![])), reader(&ledger));
         let deployment = Deployment { project: "/wt/project".into(), default_branch: "origin/main".into(), stacks: true, provider_env: Default::default(), ci_retries: 1 };
         let route = |method, path: &str| off_loop_route(Some(method), Some(path), "", &snapshot, &deployment, &reader);
@@ -1366,7 +1366,7 @@ mod tests {
     #[test]
     fn a_job_check_looks_at_other_red_open_mrs_newest_first_outside_its_own_stack() {
         use domain::{Approvals, Ship, ShipId, ShipSnapshot, ShipState};
-        let db = Ledger::in_memory().unwrap();
+        let db = SqliteLedger::in_memory().unwrap();
         let ticket = |key: &str| domain::Ticket {
             key: TicketKey(key.into()),
             convoy: None,
@@ -1439,7 +1439,7 @@ mod tests {
             std::fs::write(tickets.join(format!("{key}.md")), "---\ntitle: audit RUSTSEC bump\ntype: task\nstatus: todo\n---\n").unwrap();
         }
         let ledger = path.to_string_lossy().to_string();
-        let db = Ledger::open(&ledger).unwrap();
+        let db = SqliteLedger::open(&ledger).unwrap();
         let in_tender = domain::Ticket {
             key: TicketKey("PROJ-1".into()),
             convoy: Some(ConvoyKey("PROJ-100".into())),
