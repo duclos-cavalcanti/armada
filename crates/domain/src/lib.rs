@@ -1562,7 +1562,7 @@ impl Default for LinePolicy {
             captain_sleep_secs: 900,
             navigator_sleep_secs: 3600,
             review_settle_secs: 300,
-            boatswains: 3,
+            boatswains: 10,
             lookouts: 3,
             self_lookouts: -1,
             workers: -1,

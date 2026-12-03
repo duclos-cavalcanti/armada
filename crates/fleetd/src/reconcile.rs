@@ -432,6 +432,10 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
             actions.push(Action::StandDown { ticket: tkey.0.clone(), kind: CrewKind::Admiral.as_str().into() });
         }
     }
+    let anchored: HashSet<&ConvoyKey> = active.iter().filter(|c| c.anchored_at.is_some()).map(|c| &c.key).collect();
+    let at_anchor = |ticket: &TicketKey| -> Result<bool> {
+        Ok(TicketRepo::get(ledger, ticket)?.and_then(|t| t.convoy).is_some_and(|c| anchored.contains(&c)))
+    };
     let mut seated = 0;
     for cog in cogs {
         if cog.session.kind != CrewKind::Boatswain || cog.session.ended_at.is_some() {
@@ -441,14 +445,19 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
         let grooming = ledger.not_ready(tkey)?.is_some_and(|at| domain::after(&cog.session.created_at, &at));
         let open = TicketRepo::get(ledger, tkey)?.is_some_and(|t| !matches!(t.status, Some(TicketStatus::Done | TicketStatus::Cancelled)));
         let done = ReportRepo::latest(ledger, &cog.session.id)?.is_some_and(|r| r.state.is_done());
-        if cog.liveness == Liveness::Dead || !grooming || !open || done {
+        if cog.liveness == Liveness::Dead || !grooming || !open || done || at_anchor(tkey)? {
             actions.push(Action::StandDown { ticket: tkey.0.clone(), kind: CrewKind::Boatswain.as_str().into() });
         } else {
             seated += 1;
         }
     }
     let rank = Ranker::new(ledger, levers)?;
-    let mut due = ledger.awaiting_boatswain()?;
+    let mut due = Vec::new();
+    for (ticket, at) in ledger.awaiting_boatswain()? {
+        if !at_anchor(&ticket)? {
+            due.push((ticket, at));
+        }
+    }
     due.sort_by_key(|(ticket, _)| rank.of(ticket));
     actions.extend(due.into_iter().take(room(boatswains, seated)).map(|(ticket, _)| Action::LaunchBoatswain { ticket: ticket.0 }));
 
@@ -4927,6 +4936,26 @@ mod tests {
     fn groomed(db: &impl Ledger, b: &Cog, at: &str) {
         let state = CogState::Boatswain(domain::BoatswainState::Done);
         ReportRepo::record(db, &Report { session: b.session.id.clone(), state, last_action: Some("weighed".into()), reported_at: at.into() }).unwrap();
+    }
+
+    #[test]
+    fn an_anchored_convoy_convenes_no_boatswain_and_stands_its_seated_one_down() {
+        let db = db();
+        let c = ConvoyKey("PROJ-100".into());
+        db.open(&c, None, false, "t1").unwrap();
+        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::Todo);
+        convoy_ticket(&db, "PROJ-2", "PROJ-100", TicketStatus::Todo);
+        not_ready(&db, "PROJ-1", "2026-01-01T00:01:00Z");
+        not_ready(&db, "PROJ-2", "2026-01-01T00:01:00Z");
+        let levers = Levers { policy: LinePolicy { boatswains: 3, ..LIVE.policy }, ..LIVE };
+        let seated = [boatswain(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Active)];
+        assert_eq!(convened(plan(&db, &seated, true, &levers).unwrap()), ["PROJ-2"], "under way: groomed");
+        ConvoyRepo::anchor(&db, &c, "2026-01-01T00:03:00Z").unwrap();
+        assert_eq!(
+            plan(&db, &seated, true, &levers).unwrap(),
+            [Action::StandDown { ticket: "PROJ-1".into(), kind: "boatswain".into() }],
+            "anchored: its seat freed, nothing convened"
+        );
     }
 
     #[test]

@@ -101,7 +101,7 @@ sync_secs          = 300
 reconcile_secs     = 60
 captain_sleep_secs = 900
 navigator_sleep_secs = 3600            # a navigator's least rest between passes; it passes only once its convoy moved
-boatswains         = 3
+boatswains         = 10
 lookouts           = 3
 self_lookouts      = -1                # lookouts on our own MRs, apart from the allies': -1 = no cap
 workers            = -1                # workers at once (critical paths seated first): -1 = no cap
