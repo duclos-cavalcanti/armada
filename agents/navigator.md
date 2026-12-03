@@ -90,9 +90,9 @@ hold yet.
    ```
 
    fleetd convenes a boatswain on it, path first; its finish makes you due again, and the next pass
-   re-checks the path. A ticket past its rounds (held not-Ready twice already) gets none: name it in
-   your report for the operator, never hold it a third time. Tickets left unassessed wait for the
-   next pass.
+   re-checks the path. A ticket past its rounds (two boatswains finished on it already) gets none:
+   name it in your report for the operator, never hold it again. Tickets left unassessed wait for
+   the next pass.
 5. **A gap no ticket owns** (a part of the outcome the path needs and nothing delivers) goes in
    through `/fleet-commission`, into the convoy, wired to what it blocks. First check the open
    proposals: accept one that already covers it, never file it again.

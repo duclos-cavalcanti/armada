@@ -438,7 +438,7 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
             continue;
         }
         let Some(tkey) = &cog.session.ticket else { continue };
-        let grooming = ledger.not_ready(tkey)?.is_some_and(|(at, _)| domain::after(&cog.session.created_at, &at));
+        let grooming = ledger.not_ready(tkey)?.is_some_and(|at| domain::after(&cog.session.created_at, &at));
         let open = TicketRepo::get(ledger, tkey)?.is_some_and(|t| !matches!(t.status, Some(TicketStatus::Done | TicketStatus::Cancelled)));
         let done = ReportRepo::latest(ledger, &cog.session.id)?.is_some_and(|r| r.state.is_done());
         if cog.liveness == Liveness::Dead || !grooming || !open || done {
@@ -449,8 +449,8 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
     }
     let rank = Ranker::new(ledger, levers)?;
     let mut due = ledger.awaiting_boatswain()?;
-    due.sort_by_key(|(ticket, _, _)| rank.of(ticket));
-    actions.extend(due.into_iter().take(room(boatswains, seated)).map(|(ticket, _, _)| Action::LaunchBoatswain { ticket: ticket.0 }));
+    due.sort_by_key(|(ticket, _)| rank.of(ticket));
+    actions.extend(due.into_iter().take(room(boatswains, seated)).map(|(ticket, _)| Action::LaunchBoatswain { ticket: ticket.0 }));
 
     // De-dup identical actions (e.g. a merged ship + terminal ticket both → one Reap).
     let mut seen: Vec<Action> = Vec::new();
@@ -4912,12 +4912,35 @@ mod tests {
             "weighed: its work is done"
         );
 
+        groomed(&db, &b, "2026-01-01T00:03:30Z");
         SessionRepo::end(&db, &b.session.id, "2026-01-01T00:04:00Z").unwrap();
         not_ready(&db, "PROJ-1", "2999-01-01T00:05:00Z");
         assert_eq!(convened(plan(&db, &[], true, &levers).unwrap()), ["PROJ-1"], "the second hold: a second round");
+        let b = boatswain(&db, "PROJ-1", "2999-01-01T00:05:30Z", Liveness::Active);
+        groomed(&db, &b, "2999-01-01T00:05:40Z");
+        SessionRepo::end(&db, &b.session.id, "2999-01-01T00:05:50Z").unwrap();
         TicketRepo::set_held(&db, &TicketKey("PROJ-1".into()), false, None, "2999-01-01T00:06:00Z").unwrap();
         not_ready(&db, "PROJ-1", "2999-01-01T00:07:00Z");
         assert!(convened(plan(&db, &[], true, &levers).unwrap()).is_empty(), "past GROOM_ROUNDS: the operator's");
+    }
+
+    fn groomed(db: &impl Ledger, b: &Cog, at: &str) {
+        let state = CogState::Boatswain(domain::BoatswainState::Done);
+        ReportRepo::record(db, &Report { session: b.session.id.clone(), state, last_action: Some("weighed".into()), reported_at: at.into() }).unwrap();
+    }
+
+    #[test]
+    fn holds_waiting_on_a_seat_spend_no_groom_round() {
+        let db = db();
+        ticket(&db, "PROJ-1", TicketStatus::Todo, false, vec![]);
+        let levers = Levers { policy: LinePolicy { boatswains: 3, ..LIVE.policy }, ..LIVE };
+        for at in ["2026-01-01T00:01:00Z", "2026-01-01T00:02:00Z", "2026-01-01T00:03:00Z", "2026-01-01T00:04:00Z"] {
+            not_ready(&db, "PROJ-1", at);
+        }
+        assert_eq!(convened(plan(&db, &[], true, &levers).unwrap()), ["PROJ-1"], "four holds, no boatswain yet: still its first round");
+        let b = boatswain(&db, "PROJ-1", "2026-01-01T00:05:00Z", Liveness::Active);
+        SessionRepo::end(&db, &b.session.id, "2026-01-01T00:06:00Z").unwrap();
+        assert_eq!(convened(plan(&db, &[], true, &levers).unwrap()), ["PROJ-1"], "a boatswain sunk without done spent no round");
     }
 
     #[test]

@@ -42,10 +42,10 @@ pub trait TicketRepo {
     /// Upsert the tracker-sourced fields (title/assignee/status/convoy + synced_at),
     /// PRESERVING our own `held` + `created_at`. Inserts with defaults if new.
     fn sync(&self, t: &TrackerTicket, now: &str) -> Result<()>;
-    fn not_ready(&self, key: &TicketKey) -> Result<Option<(String, u64)>>;
+    fn not_ready(&self, key: &TicketKey) -> Result<Option<String>>;
     fn held_reason(&self, key: &TicketKey) -> Result<Option<String>>;
     fn not_ready_reason(&self, key: &TicketKey) -> Result<Option<String>>;
-    fn awaiting_boatswain(&self) -> Result<Vec<(TicketKey, String, u64)>>;
+    fn awaiting_boatswain(&self) -> Result<Vec<(TicketKey, String)>>;
 }
 
 pub trait SessionRepo {

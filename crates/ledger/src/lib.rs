@@ -83,6 +83,16 @@ impl SqliteLedger {
         Ok(false)
     }
 
+    fn groom_passes(&self, key: &TicketKey) -> Result<u64> {
+        let mut passes = 0;
+        for s in SessionRepo::for_ticket(self, key)?.into_iter().filter(|s| s.kind == CrewKind::Boatswain) {
+            if ReportRepo::latest(self, &s.id)?.is_some_and(|r| r.state.is_done()) {
+                passes += 1;
+            }
+        }
+        Ok(passes)
+    }
+
     fn reason_of(&self, kind: EventKind, key: &TicketKey) -> Result<Option<String>> {
         let payload: Option<String> = self
             .conn
@@ -411,18 +421,18 @@ impl SqliteLedger {
 }
 
 impl TicketRepo for SqliteLedger {
-    fn not_ready(&self, key: &TicketKey) -> Result<Option<(String, u64)>> {
+    fn not_ready(&self, key: &TicketKey) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT e.created_at, (SELECT count(*) FROM events WHERE entity_kind = ?4 AND entity_ref = ?1 AND kind = ?2)
+                "SELECT e.created_at
                  FROM events e
                  WHERE e.entity_kind = ?4 AND e.entity_ref = ?1 AND e.kind = ?2
                    AND e.seq > COALESCE((SELECT max(seq) FROM events WHERE entity_kind = ?4 AND entity_ref = ?1 AND kind = ?3), 0)
                    AND EXISTS (SELECT 1 FROM tickets WHERE key = ?1 AND held = 1)
                  ORDER BY e.seq DESC LIMIT 1",
                 params![key.0, EventKind::TicketNotReady.as_str(), EventKind::TicketReleased.as_str(), EntityKind::Ticket.as_str()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
+                |r| r.get::<_, String>(0),
             )
             .optional()?)
     }
@@ -435,13 +445,13 @@ impl TicketRepo for SqliteLedger {
         self.reason_of(EventKind::TicketNotReady, key)
     }
 
-    fn awaiting_boatswain(&self) -> Result<Vec<(TicketKey, String, u64)>> {
+    fn awaiting_boatswain(&self) -> Result<Vec<(TicketKey, String)>> {
         let mut due = Vec::new();
         let unstarted = |t: &Ticket| matches!(t.status, None | Some(TicketStatus::Todo | TicketStatus::Blocked));
         for t in TicketRepo::board(self)?.into_iter().filter(|t| t.held && unstarted(t)) {
-            let Some((at, holds)) = self.not_ready(&t.key)? else { continue };
-            if holds <= GROOM_ROUNDS && !self.groomed_since(&t.key, &at)? {
-                due.push((t.key, at, holds));
+            let Some(at) = self.not_ready(&t.key)? else { continue };
+            if self.groom_passes(&t.key)? < GROOM_ROUNDS && !self.groomed_since(&t.key, &at)? {
+                due.push((t.key, at));
             }
         }
         due.sort_by(|a, b| match (after(&a.1, &b.1), after(&b.1, &a.1)) {
