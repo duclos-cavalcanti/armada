@@ -1529,6 +1529,22 @@ impl EntityKind {
 /// injected from config (fleetd), so they change without a recompile.
 pub const GROOM_ROUNDS: u64 = 2;
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LinePolicy {
+    pub captain_sleep_secs: u64,
+    pub navigator_sleep_secs: u64,
+    pub review_settle_secs: u64,
+    pub boatswains: i64,
+    pub lookouts: i64,
+    pub self_lookouts: i64,
+    pub workers: i64,
+    pub sailors: i64,
+    pub priority: Vec<i64>,
+    pub review_rounds: u64,
+    pub trial_rounds: u64,
+    pub max_rulings: u64,
+}
+
 pub fn after(a: &str, b: &str) -> bool {
     let at = |t: &str| time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok();
     match (at(a), at(b)) {

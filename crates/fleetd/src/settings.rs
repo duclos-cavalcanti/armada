@@ -10,7 +10,7 @@
 //! validation and the `list` report.
 
 use crate::config::{self, Config};
-use domain::LivenessThresholds;
+use domain::{LinePolicy, LivenessThresholds};
 use ledger::Ledger;
 use serde::Serialize;
 
@@ -121,6 +121,23 @@ pub fn thresholds(cfg: &Config, l: &Ledger) -> LivenessThresholds {
     LivenessThresholds {
         active_secs: resolve_i64(l, Some("FLEET_ACTIVE_SECS"), "active_secs", cfg.active_secs),
         quiet_secs: resolve_i64(l, Some("FLEET_QUIET_SECS"), "quiet_secs", cfg.quiet_secs),
+    }
+}
+
+pub fn line_policy(cfg: &Config, l: &Ledger) -> LinePolicy {
+    LinePolicy {
+        captain_sleep_secs: captain_sleep_secs(cfg, l),
+        navigator_sleep_secs: navigator_sleep_secs(cfg, l),
+        review_settle_secs: review_settle_secs(cfg, l),
+        boatswains: boatswains(cfg, l),
+        lookouts: lookouts(cfg, l),
+        self_lookouts: self_lookouts(cfg, l),
+        workers: workers(cfg, l),
+        sailors: sailors(cfg, l),
+        priority: priority(cfg, l),
+        review_rounds: review_rounds(cfg, l),
+        trial_rounds: trial_rounds(cfg, l),
+        max_rulings: max_rulings(cfg, l),
     }
 }
 

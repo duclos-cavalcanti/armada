@@ -37,7 +37,7 @@ use domain::ports::{
 };
 use domain::{
     AmendmentOutcome, Classification, CogState, ConvoyKey, CrewKind, EntityKind, EventKind, HandState, Inspection,
-    Liveness, LookoutState, Order, PipelineStatus, Report, Session, SessionId, Ship, ShipId, ShipSnapshot, ShipState, Ticket,
+    Liveness, LinePolicy, LookoutState, Order, PipelineStatus, Report, Session, SessionId, Ship, ShipId, ShipSnapshot, ShipState, Ticket,
     TicketKey, TicketStatus, Verdict, WorkerState,
 };
 use ledger::Ledger;
@@ -73,7 +73,7 @@ pub enum Action {
 /// liveness). Pure (reads only). `cogs` carry liveness for the heal/terminal checks; `stacks` is
 /// the forge's capability (`Forge::stacks`) — without it, no STACKED spawn and no BLOCK.
 pub fn plan(ledger: &Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Result<Vec<Action>> {
-    let &Levers { captain_sleep_secs, navigator_sleep_secs, boatswains, lookouts, self_lookouts, review_settle_secs, max_rulings, .. } = levers;
+    let &LinePolicy { captain_sleep_secs, navigator_sleep_secs, boatswains, lookouts, self_lookouts, review_settle_secs, max_rulings, .. } = &levers.policy;
     let mut actions = Vec::new();
 
     // DISPATCH — iterate the order queue (intent). Spawn a CLEAN (all blockers terminal) ticket OR
@@ -492,6 +492,7 @@ impl Ranker {
         let convoys = ConvoyRepo::active(ledger)?;
         let critical = domain::critical_paths(&convoys, &board);
         let listed = levers
+            .policy
             .priority
             .iter()
             .filter_map(|no| convoys.iter().find(|c| c.no == *no))
@@ -525,7 +526,7 @@ fn meter(ledger: &Ledger, cogs: &[Cog], levers: &Levers, actions: Vec<Action>) -
         _ => None,
     };
     let mut waiting = HashSet::new();
-    for (kind, cap) in [(CrewKind::Worker, levers.workers), (CrewKind::Sailor, levers.sailors)] {
+    for (kind, cap) in [(CrewKind::Worker, levers.policy.workers), (CrewKind::Sailor, levers.policy.sailors)] {
         let mine = cogs.iter().filter(|c| c.session.kind == kind && c.session.ended_at.is_none());
         let mut seated = mine.clone().filter(|c| c.liveness != Liveness::Dead).count();
         let mut paused = Vec::new();
@@ -874,24 +875,9 @@ pub struct Levers {
     pub dry_run: bool,
     /// The last health check passed. A miss holds the lookouts: none launches until it passes again.
     pub healthy: bool,
-    pub captain_sleep_secs: u64,
-    pub navigator_sleep_secs: u64,
-    pub boatswains: i64,
-    pub lookouts: i64,
-    pub self_lookouts: i64,
-    /// How many workers / sailors may run at once (-1 = no cap): see `meter`.
-    pub workers: i64,
-    pub sailors: i64,
-    /// The convoys, by number, whose work `meter` seats first.
-    pub priority: Vec<i64>,
+    pub policy: LinePolicy,
     /// The tender (fleet.toml), whose tickets `meter` seats ahead of everything.
     pub tender: Option<ConvoyKey>,
-    pub review_rounds: u64,
-    pub trial_rounds: u64,
-    /// How long an MR's review threads must hold still before a sailor answers them.
-    pub review_settle_secs: u64,
-    /// The operator's rulings a ticket may need, since it was last weighed, before its sailors stop.
-    pub max_rulings: u64,
     pub review_skill: Option<String>,
     /// The project's grooming skill, handed to each boatswain in `FLEET_GROOM_SKILL`.
     pub groom_skill: Option<String>,
@@ -982,8 +968,8 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
         Action::Reap { ticket } => reap(ledger, tracker, host, project, ticket),
         Action::Heal { ticket, kind } => heal(ledger, host, ticket, kind, &levers.rig(kind)),
         Action::Wake { ticket } => wake(ledger, host, ticket),
-        Action::TrialsWake { ticket } => trials_wake(ledger, forge, host, ticket, levers.trial_rounds),
-        Action::ReviewWake { ticket } => review_wake(ledger, forge, host, ticket, levers.review_rounds),
+        Action::TrialsWake { ticket } => trials_wake(ledger, forge, host, ticket, levers.policy.trial_rounds),
+        Action::ReviewWake { ticket } => review_wake(ledger, forge, host, ticket, levers.policy.review_rounds),
         Action::StandDown { ticket, kind } => stand_down(ledger, host, ticket, kind),
         Action::LaunchCaptain { convoy } => launch_captain(
             ledger,
@@ -1962,22 +1948,26 @@ mod tests {
 
     const BARE: Rig = Rig { env: String::new(), effort: None };
 
-    const LIVE: Levers = Levers {
-        dry_run: false,
-        healthy: true,
+    const POLICY: LinePolicy = LinePolicy {
         captain_sleep_secs: 0,
         navigator_sleep_secs: 0,
+        review_settle_secs: 0,
         boatswains: 0,
         lookouts: 1,
         self_lookouts: -1,
         workers: -1,
         sailors: -1,
         priority: Vec::new(),
-        tender: None,
         review_rounds: 5,
         trial_rounds: 5,
-        review_settle_secs: 0,
         max_rulings: 6,
+    };
+
+    const LIVE: Levers = Levers {
+        dry_run: false,
+        healthy: true,
+        policy: POLICY,
+        tender: None,
         review_skill: None,
         groom_skill: None,
         assess_skill: None,
@@ -1995,19 +1985,8 @@ mod tests {
     const DRY: Levers = Levers {
         dry_run: true,
         healthy: true,
-        captain_sleep_secs: 0,
-        navigator_sleep_secs: 0,
-        boatswains: 0,
-        lookouts: 1,
-        self_lookouts: -1,
-        workers: -1,
-        sailors: -1,
-        priority: Vec::new(),
+        policy: POLICY,
         tender: None,
-        review_rounds: 5,
-        trial_rounds: 5,
-        review_settle_secs: 0,
-        max_rulings: 6,
         review_skill: None,
         groom_skill: None,
         assess_skill: None,
@@ -2364,7 +2343,7 @@ mod tests {
             order(&db, key, auto);
         }
         let spawned = |cogs: &[Cog], workers| -> Vec<String> {
-            let mut s: Vec<String> = plan(&db, cogs, true, &Levers { workers, ..LIVE })
+            let mut s: Vec<String> = plan(&db, cogs, true, &Levers { policy: LinePolicy { workers, ..LIVE.policy }, ..LIVE })
                 .unwrap()
                 .into_iter()
                 .filter_map(|a| match a {
@@ -2402,7 +2381,7 @@ mod tests {
             order(&db, key, true);
         }
         let spawned = |cogs: &[Cog], workers| -> Vec<String> {
-            let mut s: Vec<String> = plan(&db, cogs, true, &Levers { workers, priority: vec![2], ..LIVE })
+            let mut s: Vec<String> = plan(&db, cogs, true, &Levers { policy: LinePolicy { workers, priority: vec![2], ..LIVE.policy }, ..LIVE })
                 .unwrap()
                 .into_iter()
                 .filter_map(|a| match a {
@@ -2435,7 +2414,7 @@ mod tests {
         let full = live_cog(&db, CrewKind::Worker, "PROJ-9", Liveness::Active);
         let tender = Some(ConvoyKey("PROJ-100".into()));
         let spawned = |workers, priority: Vec<i64>| -> Vec<String> {
-            let levers = Levers { workers, priority, tender: tender.clone(), ..LIVE };
+            let levers = Levers { policy: LinePolicy { workers, priority, ..LIVE.policy }, tender: tender.clone(), ..LIVE };
             let mut s: Vec<String> = plan(&db, std::slice::from_ref(&full), true, &levers)
                 .unwrap()
                 .into_iter()
@@ -2461,7 +2440,7 @@ mod tests {
             order_wt(&db, key, true, Some("/wt"));
             ship(&db, iid, key, ShipState::Open);
         }
-        let swept = |sailors| plan(&db, &[], true, &Levers { sailors, ..LIVE }).unwrap().len();
+        let swept = |sailors| plan(&db, &[], true, &Levers { policy: LinePolicy { sailors, ..LIVE.policy }, ..LIVE }).unwrap().len();
         assert_eq!((swept(-1), swept(1), swept(0)), (2, 1, 0));
     }
 
@@ -3299,10 +3278,10 @@ mod tests {
         let s = db.armada().unwrap().into_iter().find(|s| s.iid == 10).unwrap();
         let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
         db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false, 0))).unwrap();
-        assert!(plan(&db, &[], true, &Levers { review_settle_secs: 0, ..LIVE }).unwrap().is_empty(), "swept, unchanged");
+        assert!(plan(&db, &[], true, &Levers { policy: LinePolicy { review_settle_secs: 0, ..LIVE.policy }, ..LIVE }).unwrap().is_empty(), "swept, unchanged");
         db.sync_snapshot(&ShipSnapshot { notes: snap.notes + 1, ..snap }).unwrap();
         assert_eq!(
-            plan(&db, &[], true, &Levers { review_settle_secs: 0, ..LIVE }).unwrap(),
+            plan(&db, &[], true, &Levers { policy: LinePolicy { review_settle_secs: 0, ..LIVE.policy }, ..LIVE }).unwrap(),
             vec![Action::LaunchSailor { ticket: "PROJ-1".into() }],
             "a reviewer's reply, in a thread open or resolved"
         );
@@ -3346,7 +3325,7 @@ mod tests {
         ship(&db, 10, "PROJ-1", ShipState::Open);
         let key = TicketKey("PROJ-1".into());
         let rule = || db.rule_alone(&key, &Ruling { question: "q".into(), answer: "a".into(), ruled_at: now_rfc3339(), by: domain::Ruler::Operator }).unwrap();
-        let cap_2 = Levers { max_rulings: 2, boatswains: 1, ..LIVE };
+        let cap_2 = Levers { policy: LinePolicy { max_rulings: 2, boatswains: 1, ..LIVE.policy }, ..LIVE };
 
         rule();
         assert_eq!(plan(&db, &[], true, &cap_2).unwrap(), vec![Action::LaunchSailor { ticket: "PROJ-1".into() }], "1 of 2: sail on");
@@ -3402,7 +3381,7 @@ mod tests {
             snap.synced_at = at.into();
             db.sync_snapshot(&snap).unwrap();
         };
-        let settling = Levers { review_settle_secs: 300, ..LIVE };
+        let settling = Levers { policy: LinePolicy { review_settle_secs: 300, ..LIVE.policy }, ..LIVE };
         let launch = vec![Action::LaunchSailor { ticket: "PROJ-1".into() }];
 
         sync(&|n| n.pipeline = Some(PipelineStatus::Success), &now_rfc3339()); // threads didn't move
@@ -3656,7 +3635,7 @@ mod tests {
             snap.synced_at = at.into();
             db.sync_snapshot(&snap).unwrap();
         };
-        let settling = Levers { review_settle_secs: 300, ..LIVE };
+        let settling = Levers { policy: LinePolicy { review_settle_secs: 300, ..LIVE.policy }, ..LIVE };
         let launch = vec![Action::LaunchLookout { iid: 77 }];
         let long_ago = "2000-01-01T00:00:00Z";
         push("aaa", long_ago);
@@ -3714,7 +3693,7 @@ mod tests {
         allied_ship_at(&db, 78, ShipState::Open, "2026-01-01T00:02:00Z");
         allied_ship_at(&db, 79, ShipState::Open, "2026-01-01T00:01:00Z");
         let launched = |cogs: &[Cog], lookouts| -> Vec<i64> {
-            let plan = plan(&db, cogs, true, &Levers { lookouts, ..LIVE }).unwrap();
+            let plan = plan(&db, cogs, true, &Levers { policy: LinePolicy { lookouts, ..LIVE.policy }, ..LIVE }).unwrap();
             plan.into_iter().filter_map(|a| if let Action::LaunchLookout { iid } = a { Some(iid) } else { None }).collect()
         };
         assert_eq!(launched(&[], 2), [79, 78], "oldest MR first");
@@ -3755,14 +3734,14 @@ mod tests {
         allied_ship(&db, 77, ShipState::Open);
         let cogs = [w1.clone(), w2.clone()];
         let plan_with = |l: Levers| launched(plan(&db, &cogs, true, &l).unwrap());
-        assert_eq!(plan_with(Levers { lookouts: 0, ..LIVE }), [7, 8], "self_lookouts -1: no cap, apart from the allies'");
-        assert_eq!(plan_with(Levers { self_lookouts: 1, ..LIVE }), [77, 7], "each cap counts its own");
-        assert_eq!(plan_with(Levers { self_lookouts: 0, lookouts: 0, ..LIVE }), [] as [i64; 0]);
+        assert_eq!(plan_with(Levers { policy: LinePolicy { lookouts: 0, ..LIVE.policy }, ..LIVE }), [7, 8], "self_lookouts -1: no cap, apart from the allies'");
+        assert_eq!(plan_with(Levers { policy: LinePolicy { self_lookouts: 1, ..LIVE.policy }, ..LIVE }), [77, 7], "each cap counts its own");
+        assert_eq!(plan_with(Levers { policy: LinePolicy { self_lookouts: 0, lookouts: 0, ..LIVE.policy }, ..LIVE }), [] as [i64; 0]);
 
         mark_reviewed(&db, 7);
-        assert_eq!(plan_with(Levers { lookouts: 0, ..LIVE }), [8], "its head is reviewed");
+        assert_eq!(plan_with(Levers { policy: LinePolicy { lookouts: 0, ..LIVE.policy }, ..LIVE }), [8], "its head is reviewed");
         report(&db, &w2, CogState::Worker(WorkerState::Implementing));
-        assert!(plan_with(Levers { lookouts: 0, ..LIVE }).is_empty(), "not in review: no lookout on ours");
+        assert!(plan_with(Levers { policy: LinePolicy { lookouts: 0, ..LIVE.policy }, ..LIVE }).is_empty(), "not in review: no lookout on ours");
     }
 
     #[test]
@@ -3770,7 +3749,7 @@ mod tests {
         let db = db();
         let w = worker_in_review(&db, "PROJ-1", 7, Liveness::Quiet);
         let wake = Action::ReviewWake { ticket: "PROJ-1".into() };
-        let wakes = |cogs: &[Cog]| plan(&db, cogs, true, &Levers { lookouts: 0, ..LIVE }).unwrap().contains(&wake);
+        let wakes = |cogs: &[Cog]| plan(&db, cogs, true, &Levers { policy: LinePolicy { lookouts: 0, ..LIVE.policy }, ..LIVE }).unwrap().contains(&wake);
         assert!(!wakes(std::slice::from_ref(&w)), "not reviewed yet");
 
         mark_reviewed(&db, 7);
@@ -3781,7 +3760,7 @@ mod tests {
 
         let dead = Cog { liveness: Liveness::Dead, ..w };
         assert_eq!(
-            plan(&db, &[dead], true, &Levers { lookouts: 0, ..LIVE }).unwrap(),
+            plan(&db, &[dead], true, &Levers { policy: LinePolicy { lookouts: 0, ..LIVE.policy }, ..LIVE }).unwrap(),
             [Action::Heal { ticket: "PROJ-1".into(), kind: "worker".into() }],
             "dead: healed first, woken next tick"
         );
@@ -3808,7 +3787,7 @@ mod tests {
     fn a_worker_on_trials_is_woken_once_its_pipeline_ends_or_healed_if_dead() {
         let db = db();
         let wake = Action::TrialsWake { ticket: "PROJ-1".into() };
-        let wakes = |cogs: &[Cog]| plan(&db, cogs, true, &Levers { lookouts: 0, ..LIVE }).unwrap().contains(&wake);
+        let wakes = |cogs: &[Cog]| plan(&db, cogs, true, &Levers { policy: LinePolicy { lookouts: 0, ..LIVE.policy }, ..LIVE }).unwrap().contains(&wake);
         let w = worker_on_trials(&db, "PROJ-1", 7, None);
         assert!(!wakes(std::slice::from_ref(&w)), "no pipeline on its head yet");
         pipeline_on(&db, 7, Some(PipelineStatus::Running));
@@ -3820,7 +3799,7 @@ mod tests {
         }
         let dead = Cog { liveness: Liveness::Dead, ..w };
         assert_eq!(
-            plan(&db, &[dead], true, &Levers { lookouts: 0, ..LIVE }).unwrap(),
+            plan(&db, &[dead], true, &Levers { policy: LinePolicy { lookouts: 0, ..LIVE.policy }, ..LIVE }).unwrap(),
             [Action::Heal { ticket: "PROJ-1".into(), kind: "worker".into() }],
             "dead: healed first, woken next tick"
         );
@@ -4529,7 +4508,7 @@ mod tests {
         db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
         convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::InProgress); // nothing to do: it looks anyway
         assert_eq!(
-            plan(&db, &[], true, &Levers { captain_sleep_secs: 900, ..LIVE }).unwrap(),
+            plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap(),
             vec![Action::LaunchCaptain { convoy: "PROJ-100".into() }]
         );
     }
@@ -4552,12 +4531,12 @@ mod tests {
         db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
         let id = SessionRepo::start(&db, &captain_cog("PROJ-100").session).unwrap().expect("session start");
         SessionRepo::end(&db, &id, &now_rfc3339()).unwrap();
-        assert!(plan(&db, &[], true, &Levers { captain_sleep_secs: 900, ..LIVE }).unwrap().is_empty(), "finished just now: resting");
+        assert!(plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap().is_empty(), "finished just now: resting");
         let launch = vec![Action::LaunchCaptain { convoy: "PROJ-100".into() }];
         assert_eq!(plan(&db, &[], true, &LIVE).unwrap(), launch, "rested");
         let id = SessionRepo::start(&db, &captain_cog("PROJ-100").session).unwrap().expect("session start");
         SessionRepo::end(&db, &id, "2000-01-01T00:00:00Z").unwrap();
-        assert!(plan(&db, &[], true, &Levers { captain_sleep_secs: 900, ..LIVE }).unwrap().is_empty(), "the latest finish counts");
+        assert!(plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap().is_empty(), "the latest finish counts");
     }
 
     fn amendment(from: &str, ticket: &str, at: &str) -> domain::Amendment {
@@ -4582,7 +4561,7 @@ mod tests {
         db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
         convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::InQa);
         ticket(&db, "PROJ-2", TicketStatus::Todo, false, vec![]);
-        let rest = Levers { captain_sleep_secs: 900, ..LIVE };
+        let rest = Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE };
         let id = SessionRepo::start(&db, &captain_cog("PROJ-100").session).unwrap().expect("session start");
         SessionRepo::end(&db, &id, &now_rfc3339()).unwrap();
         assert_eq!(plan(&db, &[], true, &rest).unwrap(), vec![], "resting");
@@ -4602,7 +4581,7 @@ mod tests {
         let s = db.armada().unwrap().into_iter().find(|s| s.iid == 10).unwrap();
         let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
         db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false, 0))).unwrap();
-        let levers = Levers { review_settle_secs: 0, ..LIVE };
+        let levers = Levers { policy: LinePolicy { review_settle_secs: 0, ..LIVE.policy }, ..LIVE };
         let (asked, _) = db.file(&amendment("PROJ-1", "PROJ-2", "t1")).unwrap();
         assert!(plan(&db, &[], true, &levers).unwrap().is_empty(), "its own ask, filed mid-sweep, wakes no one");
         db.settle_amendment(&asked, domain::AmendmentOutcome::Applied, "AC4 added", "t2").unwrap();
@@ -4619,7 +4598,7 @@ mod tests {
         let s = db.armada().unwrap().into_iter().find(|s| s.iid == 10).unwrap();
         let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
         db.set_swept(&s.id, Some(&ship_fingerprint(&snap, false, 0))).unwrap();
-        let levers = Levers { review_settle_secs: 0, ..LIVE };
+        let levers = Levers { policy: LinePolicy { review_settle_secs: 0, ..LIVE.policy }, ..LIVE };
         assert!(plan(&db, &[], true, &levers).unwrap().is_empty(), "nothing changed");
 
         let case = db.rule_alone(&key, &Ruling { question: "q".into(), answer: "a".into(), ruled_at: now_rfc3339(), by: domain::Ruler::Operator }).unwrap();
@@ -4683,13 +4662,13 @@ mod tests {
         let launch = vec![Action::LaunchCaptain { convoy: "PROJ-100".into() }];
         escalate("X?", "2000-01-01T00:00:00Z");
         finish(&now_rfc3339());
-        assert!(plan(&db, &[], true, &Levers { captain_sleep_secs: 900, ..LIVE }).unwrap().is_empty(), "escalated before the last pass: it rests");
+        assert!(plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap().is_empty(), "escalated before the last pass: it rests");
         escalate("relaunched; still X?", &now_rfc3339());
-        assert!(plan(&db, &[], true, &Levers { captain_sleep_secs: 900, ..LIVE }).unwrap().is_empty(), "a re-report of a case awaiting its answer (a restart's) wakes no one");
+        assert!(plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap().is_empty(), "a re-report of a case awaiting its answer (a restart's) wakes no one");
         let state = CogState::Worker(WorkerState::Implementing);
         ReportRepo::record(&db, &Report { session: worker.id.clone(), state, last_action: None, reported_at: now_rfc3339() }).unwrap();
         escalate("Y?", &now_rfc3339());
-        assert_eq!(plan(&db, &[], true, &Levers { captain_sleep_secs: 900, ..LIVE }).unwrap(), launch, "a new case since: a pass is due");
+        assert_eq!(plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap(), launch, "a new case since: a pass is due");
     }
 
     #[test]
@@ -4799,9 +4778,9 @@ mod tests {
         ConvoyRepo::set_goal(&db, &c, &TicketKey("PROJ-2".into()), "t1").unwrap();
         not_ready(&db, "PROJ-1", "2026-01-01T00:01:00Z");
         not_ready(&db, "PROJ-2", "2026-01-01T00:02:00Z");
-        let one_seat = Levers { boatswains: 1, ..LIVE };
+        let one_seat = Levers { policy: LinePolicy { boatswains: 1, ..LIVE.policy }, ..LIVE };
         assert_eq!(convened(plan(&db, &[], true, &one_seat).unwrap()), ["PROJ-2"], "the goal's path first, though held later");
-        let both = Levers { boatswains: 2, ..LIVE };
+        let both = Levers { policy: LinePolicy { boatswains: 2, ..LIVE.policy }, ..LIVE };
         assert_eq!(convened(plan(&db, &[], true, &both).unwrap()), ["PROJ-2", "PROJ-1"], "then the rest, oldest first");
     }
 
@@ -4809,7 +4788,7 @@ mod tests {
     fn a_captains_not_ready_hold_convenes_a_boatswain_to_groom_it_until_it_is_weighed() {
         let db = db();
         ticket(&db, "PROJ-1", TicketStatus::Todo, false, vec![]);
-        let levers = Levers { boatswains: 3, ..LIVE };
+        let levers = Levers { policy: LinePolicy { boatswains: 3, ..LIVE.policy }, ..LIVE };
         assert!(convened(plan(&db, &[], true, &levers).unwrap()).is_empty(), "not held");
         TicketRepo::set_held(&db, &TicketKey("PROJ-1".into()), true, Some("the operator's"), "2026-01-01T00:00:00Z").unwrap();
         assert!(convened(plan(&db, &[], true, &levers).unwrap()).is_empty(), "a hold that isn't a not-Ready verdict");
@@ -4843,7 +4822,7 @@ mod tests {
         not_ready(&db, "PROJ-1", "2026-01-01T00:01:00Z");
         let b = boatswain(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Dead);
         assert_eq!(
-            plan(&db, &[b], true, &Levers { boatswains: 3, ..LIVE }).unwrap(),
+            plan(&db, &[b], true, &Levers { policy: LinePolicy { boatswains: 3, ..LIVE.policy }, ..LIVE }).unwrap(),
             [Action::StandDown { ticket: "PROJ-1".into(), kind: "boatswain".into() }]
         );
     }
@@ -4856,7 +4835,7 @@ mod tests {
         let b = boatswain(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Active);
         let state = CogState::Boatswain(domain::BoatswainState::Done);
         ReportRepo::record(&db, &Report { session: b.session.id.clone(), state, last_action: Some("left held: the brief drops the AC proving the goal".into()), reported_at: "2026-01-01T00:03:00Z".into() }).unwrap();
-        let levers = Levers { boatswains: 3, ..LIVE };
+        let levers = Levers { policy: LinePolicy { boatswains: 3, ..LIVE.policy }, ..LIVE };
         assert_eq!(plan(&db, std::slice::from_ref(&b), true, &levers).unwrap(), [Action::StandDown { ticket: "PROJ-1".into(), kind: "boatswain".into() }], "done, though still held");
         SessionRepo::end(&db, &b.session.id, "2026-01-01T00:04:00Z").unwrap();
         assert!(convened(plan(&db, &[], true, &levers).unwrap()).is_empty(), "its hold is groomed: never convened again on it");
@@ -4871,7 +4850,7 @@ mod tests {
         let state = CogState::Boatswain(domain::BoatswainState::Escalated);
         ReportRepo::record(&db, &Report { session: b.session.id.clone(), state, last_action: None, reported_at: "2026-01-01T00:03:00Z".into() }).unwrap();
         SessionRepo::end(&db, &b.session.id, "2026-01-01T00:04:00Z").unwrap();
-        assert_eq!(convened(plan(&db, &[], true, &Levers { boatswains: 3, ..LIVE }).unwrap()), ["PROJ-1"], "groomed fresh");
+        assert_eq!(convened(plan(&db, &[], true, &Levers { policy: LinePolicy { boatswains: 3, ..LIVE.policy }, ..LIVE }).unwrap()), ["PROJ-1"], "groomed fresh");
     }
 
     #[test]
@@ -4883,7 +4862,7 @@ mod tests {
         for key in ["PROJ-1", "PROJ-2", "PROJ-3"] {
             not_ready(&db, key, "2026-01-01T00:01:00Z");
         }
-        let levers = Levers { boatswains: 3, ..LIVE };
+        let levers = Levers { policy: LinePolicy { boatswains: 3, ..LIVE.policy }, ..LIVE };
         assert_eq!(convened(plan(&db, &[], true, &levers).unwrap()), ["PROJ-2"], "a cancelled ticket isn't groomed, nor one under an MR");
         let b = boatswain(&db, "PROJ-1", "2026-01-01T00:02:00Z", Liveness::Active);
         let down = plan(&db, &[b], true, &levers).unwrap();
@@ -4911,7 +4890,7 @@ mod tests {
     fn a_confirmed_escalation_convenes_no_one() {
         let db = db();
         let cogs = [judged(&db, "PROJ-1", Verdict::Confirm, "2026-01-01T00:01:00Z")];
-        assert!(convened(plan(&db, &cogs, true, &Levers { boatswains: 3, ..LIVE }).unwrap()).is_empty(), "its captain rules it, or the operator");
+        assert!(convened(plan(&db, &cogs, true, &Levers { policy: LinePolicy { boatswains: 3, ..LIVE.policy }, ..LIVE }).unwrap()).is_empty(), "its captain rules it, or the operator");
     }
 
     #[test]
@@ -4921,11 +4900,11 @@ mod tests {
             ticket(&db, key, TicketStatus::Todo, false, vec![]);
             not_ready(&db, key, at);
         }
-        assert_eq!(convened(plan(&db, &[], true, &Levers { boatswains: 2, ..LIVE }).unwrap()), ["PROJ-2", "PROJ-3"]);
-        assert_eq!(convened(plan(&db, &[], true, &Levers { boatswains: -1, ..LIVE }).unwrap()).len(), 3, "-1: no cap");
+        assert_eq!(convened(plan(&db, &[], true, &Levers { policy: LinePolicy { boatswains: 2, ..LIVE.policy }, ..LIVE }).unwrap()), ["PROJ-2", "PROJ-3"]);
+        assert_eq!(convened(plan(&db, &[], true, &Levers { policy: LinePolicy { boatswains: -1, ..LIVE.policy }, ..LIVE }).unwrap()).len(), 3, "-1: no cap");
         assert!(convened(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "0: none");
         let seated = [boatswain(&db, "PROJ-2", "2026-01-01T00:04:00Z", Liveness::Active)];
-        assert_eq!(convened(plan(&db, &seated, true, &Levers { boatswains: 2, ..LIVE }).unwrap()), ["PROJ-3"], "a seated boatswain takes a seat");
+        assert_eq!(convened(plan(&db, &seated, true, &Levers { policy: LinePolicy { boatswains: 2, ..LIVE.policy }, ..LIVE }).unwrap()), ["PROJ-3"], "a seated boatswain takes a seat");
     }
 
     #[test]
@@ -5043,7 +5022,7 @@ mod tests {
         assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "a hold before its finish was its own pass's");
         TicketRepo::set_held(&db, &TicketKey("PROJ-2".into()), false, None, "2026-01-01T00:20:00Z").unwrap();
         assert_eq!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()), launch, "a weigh since: due");
-        let rest = Levers { navigator_sleep_secs: 3600, ..LIVE };
+        let rest = Levers { policy: LinePolicy { navigator_sleep_secs: 3600, ..LIVE.policy }, ..LIVE };
         navigator_pass(&db, &now_rfc3339());
         TicketRepo::set_held(&db, &TicketKey("PROJ-2".into()), true, Some("not Ready"), "2999-01-01T00:00:00Z").unwrap();
         assert!(navigator_cogs(plan(&db, &[], true, &rest).unwrap()).is_empty(), "moved, but resting after its pass");
