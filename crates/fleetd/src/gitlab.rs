@@ -433,7 +433,7 @@ impl Forge for GlabForge {
         let v: serde_json::Value = serde_json::from_str(
             &self.api(&format!("projects/{}/repository/compare?from={from}&to={to}&straight=true", self.project))?,
         )?;
-        Ok(compare_paths(&v))
+        compare_paths(&v)
     }
 
     fn failed_runs(&self, iid: i64) -> Result<std::collections::BTreeMap<String, u32>> {
@@ -632,13 +632,16 @@ fn gql_changed_paths(v: &serde_json::Value) -> Vec<(i64, Vec<String>)> {
         .collect()
 }
 
-fn compare_paths(v: &serde_json::Value) -> Vec<String> {
-    v.get("diffs")
+/// The files a compare changed. A compare past GitLab's diff limits (`compare_timeout`) lists only
+/// some of them, so it's an error: a partial list could read as lock files only.
+fn compare_paths(v: &serde_json::Value) -> Result<Vec<String>> {
+    anyhow::ensure!(v["compare_timeout"] != true, "the compare hit GitLab's diff limits: its file list is partial");
+    Ok(v.get("diffs")
         .and_then(|d| d.as_array())
         .into_iter()
         .flatten()
         .filter_map(|f| f.get("new_path").or_else(|| f.get("old_path")).and_then(|p| p.as_str()).map(str::to_string))
-        .collect()
+        .collect())
 }
 
 /// One file's diff out of an MR's changed files (GitLab's `/diffs` entries, GitHub's `/files`),
@@ -822,8 +825,10 @@ mod tests {
                         {"old_path":"was.rs","new_path":"now.rs"}]}"#,
         )
         .unwrap();
-        assert_eq!(compare_paths(&v), vec!["Cargo.lock".to_string(), "now.rs".to_string()]);
-        assert_eq!(compare_paths(&serde_json::json!({"diffs":[]})), Vec::<String>::new());
+        assert_eq!(compare_paths(&v).unwrap(), vec!["Cargo.lock".to_string(), "now.rs".to_string()]);
+        assert_eq!(compare_paths(&serde_json::json!({"diffs":[]})).unwrap(), Vec::<String>::new());
+        let partial = serde_json::json!({"compare_timeout": true, "diffs": [{"new_path": "Cargo.lock"}]});
+        assert!(compare_paths(&partial).is_err(), "past the diff limits: a partial list, so the re-review runs");
     }
 
     fn ships(prefix: &str) -> Vec<ForgeShip> {
