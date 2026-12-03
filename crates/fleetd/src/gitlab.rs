@@ -429,6 +429,13 @@ impl Forge for GlabForge {
         diff_of(&files, path, "diff").ok_or_else(|| anyhow!("!{iid} doesn't change {path}"))
     }
 
+    fn compare(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let v: serde_json::Value = serde_json::from_str(
+            &self.api(&format!("projects/{}/repository/compare?from={from}&to={to}&straight=true", self.project))?,
+        )?;
+        Ok(compare_paths(&v))
+    }
+
     fn failed_runs(&self, iid: i64) -> Result<std::collections::BTreeMap<String, u32>> {
         let Some((pid, _)) = self.latest_pipeline(iid)? else { return Ok(Default::default()) };
         let mut runs = std::collections::BTreeMap::new();
@@ -625,6 +632,15 @@ fn gql_changed_paths(v: &serde_json::Value) -> Vec<(i64, Vec<String>)> {
         .collect()
 }
 
+fn compare_paths(v: &serde_json::Value) -> Vec<String> {
+    v.get("diffs")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|f| f.get("new_path").or_else(|| f.get("old_path")).and_then(|p| p.as_str()).map(str::to_string))
+        .collect()
+}
+
 /// One file's diff out of an MR's changed files (GitLab's `/diffs` entries, GitHub's `/files`),
 /// matched by its new path or, for a rename or deletion, its old one. `field` names the hunks.
 pub(crate) fn diff_of(files: &[serde_json::Value], path: &str, field: &str) -> Option<String> {
@@ -797,6 +813,17 @@ mod tests {
         assert_eq!(diff_of(&files, "a.rs", "diff").as_deref(), Some("@@ -1 +1 @@\n-x\n+y"));
         assert_eq!(diff_of(&files, "old.rs", "diff").as_deref(), Some("@@ rename"), "a rename, by its old path");
         assert_eq!(diff_of(&files, "c.rs", "diff"), None);
+    }
+
+    #[test]
+    fn compare_paths_reads_the_changed_files_off_a_compare() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"diffs":[{"old_path":"Cargo.lock","new_path":"Cargo.lock"},
+                        {"old_path":"was.rs","new_path":"now.rs"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(compare_paths(&v), vec!["Cargo.lock".to_string(), "now.rs".to_string()]);
+        assert_eq!(compare_paths(&serde_json::json!({"diffs":[]})), Vec::<String>::new());
     }
 
     fn ships(prefix: &str) -> Vec<ForgeShip> {

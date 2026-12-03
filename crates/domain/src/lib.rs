@@ -1583,6 +1583,26 @@ pub fn after(a: &str, b: &str) -> bool {
     }
 }
 
+const DEPENDENCY_LOCKS: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "Pipfile.lock",
+    "go.sum",
+    "composer.lock",
+    "Gemfile.lock",
+    "flake.lock",
+];
+
+pub fn review_irrelevant(changed: &[String]) -> bool {
+    changed.iter().all(|p| {
+        let base = p.rsplit(['/', '\\']).next().unwrap_or(p);
+        DEPENDENCY_LOCKS.contains(&base)
+    })
+}
+
 pub const LIVENESS_ACTIVE_SECS: i64 = 120;
 pub const LIVENESS_QUIET_SECS: i64 = 1800;
 
@@ -1716,6 +1736,16 @@ mod liveness_tests {
         assert_eq!(Liveness::classify(true, Some(30), &t), Liveness::Quiet);
         assert_eq!(Liveness::classify(true, Some(120), &t), Liveness::Idle);
         assert_eq!(Liveness::classify(true, None, &t), Liveness::Idle);
+    }
+
+    #[test]
+    fn review_irrelevant_skips_only_lock_or_empty_diffs() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(review_irrelevant(&v(&[])), "an empty diff is a no-op");
+        assert!(review_irrelevant(&v(&["Cargo.lock"])));
+        assert!(review_irrelevant(&v(&["sub/crate/Cargo.lock", "pnpm-lock.yaml"])));
+        assert!(!review_irrelevant(&v(&["src/main.rs"])));
+        assert!(!review_irrelevant(&v(&["Cargo.lock", "src/main.rs"])), "one real file is enough to review");
     }
 
     #[test]

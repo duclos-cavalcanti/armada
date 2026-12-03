@@ -358,6 +358,9 @@ pub trait Forge {
     fn file_diff(&self, iid: i64, _path: &str) -> Result<String> {
         anyhow::bail!("!{iid}: this forge can't show an MR's diff")
     }
+    fn compare(&self, _from: &str, _to: &str) -> Result<Vec<String>> {
+        anyhow::bail!("this forge can't compare two revisions")
+    }
     /// Re-run the MR's failed CI jobs (a transient failure's fix — no commit).
     fn retry_ci(&self, iid: i64) -> Result<()>;
     fn failed_runs(&self, _iid: i64) -> Result<std::collections::BTreeMap<String, u32>> {

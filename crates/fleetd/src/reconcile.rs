@@ -1807,13 +1807,21 @@ fn launch_lookout<H: SessionHost, F: Forge + ?Sized>(
     }
 
     let snap = fresh_snapshot(ledger, forge, &ship)?;
+    let since = ship.reviewed.filter(|h| *h != snap.head_sha && h.chars().all(|c| c.is_ascii_hexdigit()));
+    if let Some(base) = &since {
+        if let Ok(changed) = forge.compare(base, &snap.head_sha) {
+            if domain::review_irrelevant(&changed) {
+                ShipRepo::set_reviewed(ledger, &ship.id, Some(&snap.head_sha))?;
+                tracing::info!("lookout !{iid}: re-review skipped, {changed:?} only since {base}; reviewed → {}", snap.head_sha);
+                return Ok(());
+            }
+        }
+    }
     let berths = crate::git::GitWorktrees::new(project);
     let berth = berths.cut_review(iid, &forge.fetch_ref(iid), &ship.target, &snap.head_sha)?;
     if let Err(e) = crate::claude::trust(&berths.reviews(), Path::new(&berth)) {
         tracing::warn!("lookout !{iid}: {berth} not trusted ({e:#}): it waits at the trust prompt");
     }
-    // The head the last finished review covered: this one is a re-review of what changed since.
-    let since = ship.reviewed.filter(|h| *h != snap.head_sha && h.chars().all(|c| c.is_ascii_hexdigit()));
     ShipRepo::set_reviewed(ledger, &ship.id, Some(&snap.head_sha))?;
     let cwd = berth.as_str();
 
@@ -2873,6 +2881,7 @@ mod tests {
         blocks: RefCell<Vec<(i64, Vec<i64>)>>,  // the sync_blocks calls
         retargets: RefCell<Vec<(i64, String)>>,
         drafted: RefCell<Vec<(i64, bool)>>, // the set_draft calls
+        compare: RefCell<Option<Vec<String>>>, // None = the forge can't compare (gate falls open)
     }
     impl FakeForge {
         fn new() -> Self {
@@ -2882,6 +2891,7 @@ mod tests {
                 blocks: RefCell::new(vec![]),
                 retargets: RefCell::new(vec![]),
                 drafted: RefCell::new(vec![]),
+                compare: RefCell::new(None),
             }
         }
     }
@@ -2953,6 +2963,9 @@ mod tests {
         fn request_review(&self, ticket: &TicketKey) -> Result<Vec<String>> {
             self.review_requested.borrow_mut().push(ticket.0.clone());
             Ok(vec!["alice".into(), "bob".into()])
+        }
+        fn compare(&self, _from: &str, _to: &str) -> Result<Vec<String>> {
+            self.compare.borrow().clone().ok_or_else(|| anyhow!("no fake compare"))
         }
     }
 
@@ -3993,6 +4006,25 @@ mod tests {
         assert_eq!(Path::new(&cwd), dir.join("review/77"), "an ally's: berthed, not in the checkout");
         assert!(cmd.starts_with("FLEET_REVIEWED_HEAD=abc123 FLEET_SHIP=77 "), "no plain skill name: it never reaches the shell; a re-review knows what it last covered: {cmd}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lock_only_re_review_is_skipped_and_advances_reviewed() {
+        let db = db();
+        allied_ship(&db, 77, ShipState::Open);
+        let ally = db.armada().unwrap().into_iter().find(|s| s.iid == 77).unwrap();
+        db.set_reviewed(&ally.id, Some("abc123")).unwrap();
+        let forge = FakeForge::new();
+        *forge.snapshot.borrow_mut() = Some(forge_ship(77, "def456"));
+        *forge.compare.borrow_mut() = Some(vec!["Cargo.lock".into()]);
+        let host = FakeHost::new();
+
+        launch_lookout(&db, &forge, &host, "/project", 77, None, &BARE).unwrap();
+
+        assert!(host.spawned.borrow().is_empty(), "lock-only change since the last review: no lookout spawned");
+        assert!(db.live().unwrap().iter().all(|s| s.kind != CrewKind::Lookout), "no lookout session opened");
+        let s = db.armada().unwrap().into_iter().find(|s| s.iid == 77).unwrap();
+        assert_eq!(s.reviewed.as_deref(), Some("def456"), "reviewed advanced to the head, un-reviewed");
     }
 
     #[test]
