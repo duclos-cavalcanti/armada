@@ -23,7 +23,7 @@
 #   fleet/merge        $1=ticket  $2=mr_iid  $3=url  $4=sailor_tmux  $5=sailor_state
 #   fleet/reviews      $1=mr_iid  $2=url  $3=lookout_tmux
 #   fleet/convoys      $1=key  $2=title  $3=captain_tmux  $4=navigator_tmux
-#   fleet/navigators   $1=key  $2=title  $3=navigator_tmux
+#   fleet/navigators   $1=key  $2=title  $3=navigator_tmux   (a boatswain's row: fleet/impl)
 #   fleet/proposals    $1=kind(proposal|anchored)  $2=ref(proposal id | ticket key)
 #
 # Forge- and tracker-neutral: links come from the fleet itself (`fleetc -C "$FLEET_PROJECT_DIR"`,

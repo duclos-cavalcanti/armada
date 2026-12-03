@@ -3,7 +3,7 @@
 //! focused row highlighted. A plain `Paragraph` per pane, scrolled just enough to keep the
 //! cursor row in view (the Log pane is the long one).
 
-use crate::source::{CogRow, LandingRow, OrderRow, Phase, ShipRow};
+use crate::source::{Branch, Charted, CogRow, LandingRow, OrderRow, Phase, ShipRow};
 use crate::{App, Pane, TabId};
 use domain::{Convoy, Event, HealthCheck, HealthStatus, PipelineStatus, Proposal, Proposed, ShipSnapshot, Ticket};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -41,7 +41,7 @@ const HELP: &[(&str, &str)] = &[
     ("Tab / S-Tab", "next / previous tab"),
     ("↑↓ ^n^p 1-6", "focus a pane"),
     ("j / k", "row down / up"),
-    ("h / l", "turn a pane to the next one in its slot: dispatch → hands → proposals → held, workers ↔ hands, navigators ↔ boatswains"),
+    ("h / l", "turn a pane to the next one in its slot: dispatch → hands → proposals → held, workers ↔ hands"),
     ("space", "zoom the focused pane"),
     ("c", "show only the critical paths' work"),
     ("u", "hide the anchored convoys and their work"),
@@ -53,10 +53,9 @@ const HELP: &[(&str, &str)] = &[
 /// Each pane's keys, acting on its focused row (`handler.sh` maps them). The pane titles name none.
 const PANE_KEYS: &[(&str, &str)] = &[
     ("Convoys", "enter its captain · n its navigator · t its epic · a admiral"),
-    ("Navigators", "enter its pane · t its epic"),
+    ("Navigators", "enter its pane · t its epic; on a boatswain: enter its pane · t its ticket"),
     ("Proposals", "enter read it · a accept · d drop"),
     ("Held", "enter its boatswain · t its ticket · w weigh it"),
-    ("Boatswains", "enter its pane · t its ticket"),
     ("Dispatch", "t its ticket"),
     ("Workers/Hands", "enter its cog · t ticket · m MR · v verdict · a admiral"),
     ("Merge", "enter its sailor · t ticket · m MR · v verdict · a admiral"),
@@ -261,9 +260,12 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
             f.convoys.iter().map(|c| convoy_row(c, f)).collect(),
         ),
         Pane::Navigators => (
-            format!(" Navigators · {} convoys {}", app.count(pane), peek(app, pane)),
-            Some(header(&[("Convoy", 16), ("Navigator", 10), ("Live", 7), ("Report", 7), ("Launched", 9), ("Path", 6), ("Held", 5), ("Prop", 5), ("Title", 0)])),
-            f.navigated().map(|c| navigator_row(c, f)).collect(),
+            format!(" Navigators · {} convoys · {} boatswains ", f.navigated().count(), f.boatswains.len()),
+            Some(header(&[("Convoy", 20), ("State", 10), ("Live", 7), ("Report", 7), ("Launched", 9), ("Path", 6), ("Held", 5), ("Prop", 5), ("Title", 0)])),
+            f.chart().into_iter().map(|row| match row {
+                Charted::Navigator(c) => navigator_row(c, f),
+                Charted::Boatswain { cog, branch } => boatswain_row(cog, branch, f),
+            }).collect(),
         ),
         Pane::Proposals => (
             format!(" Proposals · {} open {}", app.count(pane), peek(app, pane)),
@@ -274,11 +276,6 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
             format!(" Held · {} tickets {}", app.count(pane), peek(app, pane)),
             Some(header(&[("Ticket", 12), ("Convoy", 16), ("Path", 5), ("Next", 13), ("Why held", 0)])),
             f.held.iter().map(|t| held_row(t, f)).collect(),
-        ),
-        Pane::Boatswains => (
-            format!(" Boatswains · {} grooming {}", app.count(pane), peek(app, pane)),
-            Some(header(&[("Ticket", 12), ("Convoy", 16), ("Path", 5), ("State", 10), ("Live", 7), ("Report", 7), ("Up", 7), ("Why held", 0)])),
-            f.boatswains.iter().map(|c| boatswain_row(c, f)).collect(),
         ),
         Pane::Log => (
             format!(
@@ -493,7 +490,7 @@ fn navigator_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
     };
     let proposals = f.proposals.iter().filter(|p| p.proposed.convoy() == Some(&c.key)).count();
     cells(vec![
-        convoy_cell(Some(c.no).filter(|n| *n > 0), Some(&c.key.0), 16),
+        convoy_cell(Some(c.no).filter(|n| *n > 0), Some(&c.key.0), 20),
         state,
         live,
         report,
@@ -575,7 +572,7 @@ fn proposal_row(p: &Proposal, convoy_no: Option<i64>) -> Line<'static> {
 /// queue reconcile seats boatswains from (`queued #n`), or the operator (`yours`: past its groom
 /// rounds, or held for another reason).
 fn held_row(t: &Ticket, f: &crate::source::Fleet) -> Line<'static> {
-    let queued = f.groom_queue.iter().position(|(k, _, _)| k == &t.key);
+    let queued = f.groom_queue.iter().position(|(k, _)| k == &t.key);
     let (next, style) = match (f.boatswain_on(&t.key), queued) {
         (Some(_), _) => ("grooming".to_string(), green()),
         (None, Some(i)) => (format!("queued #{}", i + 1), yellow()),
@@ -593,11 +590,6 @@ fn held_row(t: &Ticket, f: &crate::source::Fleet) -> Line<'static> {
 
 // ── boatswains ─────────────────────────────────────────────────────────────────────
 
-fn ticket_convoy(f: &crate::source::Fleet, ticket: Option<&domain::TicketKey>) -> (String, usize, Style) {
-    let convoy = ticket.and_then(|t| f.board.iter().find(|b| &b.key == t)).and_then(|b| b.convoy.as_ref());
-    convoy_cell(f.convoy_no(convoy), convoy.map(|c| c.0.as_str()), 16)
-}
-
 fn path_cell(f: &crate::source::Fleet, ticket: Option<&domain::TicketKey>) -> (String, usize, Style) {
     if f.on_path(ticket) { ("●".into(), 5, Style::default().fg(Color::Red)) } else { ("".into(), 5, dim()) }
 }
@@ -607,16 +599,26 @@ fn why_held(f: &crate::source::Fleet, ticket: Option<&domain::TicketKey>) -> (St
     (why, 0, dim())
 }
 
-fn boatswain_row(c: &CogRow, f: &crate::source::Fleet) -> Line<'static> {
+/// Navigators · a boatswain, under its convoy's navigator (`├─ 2.1 ARMT-7`), or on its own row when
+/// its ticket's convoy has no navigator (`ARMT-7 · #4`, or `ARMT-7` outside every open convoy).
+fn boatswain_row(c: &CogRow, branch: Option<Branch>, f: &crate::source::Fleet) -> Line<'static> {
     let ticket = c.session.ticket.as_ref();
+    let key = ticket.map(|t| t.0.clone()).unwrap_or_default();
+    let no = f.convoy_of(ticket);
+    let first = match branch {
+        Some(b) => format!("{} {}.{} {key}", if b.last { "└─" } else { "├─" }, b.convoy, b.nth),
+        None => no.map_or(key.clone(), |n| format!("{key} · #{n}")),
+    };
+    let (state, w, style) = state_cell(c.state.as_deref());
     cells(vec![
-        (ticket.map(|t| t.0.clone()).unwrap_or_default(), 12, Style::default()),
-        ticket_convoy(f, ticket),
-        path_cell(f, ticket),
-        state_cell(c.state.as_deref()),
+        (first, 20, convoy_style(no)),
+        (state, w - 1, style),
         live_cell(c.liveness.as_deref(), f.is_up(c)),
         (fmt_age(c.age_secs), 7, dim()),
-        (fmt_age(age_of(&c.session.created_at)), 7, dim()),
+        (fmt_age(age_of(&c.session.created_at)), 9, dim()),
+        (if f.on_path(ticket) { "●".into() } else { String::new() }, 6, Style::default().fg(Color::Red)),
+        (String::new(), 5, dim()),
+        (String::new(), 5, dim()),
         why_held(f, ticket),
     ])
 }

@@ -37,6 +37,17 @@ pub struct CogRow {
     pub liveness: Option<String>,
 }
 
+pub enum Charted<'a> {
+    Navigator(&'a Convoy),
+    Boatswain { cog: &'a CogRow, branch: Option<Branch> },
+}
+
+pub struct Branch {
+    pub convoy: i64,
+    pub nth: usize,
+    pub last: bool,
+}
+
 /// A ship paired with its latest snapshot (if the armada sync has populated one) and its sailor's
 /// label (`sailor_label`). It's durable past the reap: the cold loop ends a swept sailor's session,
 /// but its `reports` row survives, so a ship at rest still shows `sleeping` (= attended, idle).
@@ -125,7 +136,7 @@ pub struct Fleet {
     /// The ticketless cogs: captains (by convoy) + the lookouts (by ship).
     pub crew: Vec<CogRow>,
     pub boatswains: Vec<CogRow>,
-    pub groom_queue: Vec<(TicketKey, String, u64)>,
+    pub groom_queue: Vec<(TicketKey, String)>,
     pub board: Vec<Ticket>,
     /// Why each held ticket is held (its key → the hold's reason, `""` when none was given).
     pub held_reasons: HashMap<String, String>,
@@ -389,7 +400,7 @@ impl Fleet {
         self.armada.retain(|r| on(r.ship.ticket.as_ref()));
         self.held.retain(|t| on(Some(&t.key)));
         self.boatswains.retain(|c| on(c.session.ticket.as_ref()));
-        self.groom_queue.retain(|(t, _, _)| on(Some(t)));
+        self.groom_queue.retain(|(t, _)| on(Some(t)));
         let ships: HashSet<_> = self.armada.iter().map(|r| &r.ship.id).collect();
         self.crew.retain(|c| c.session.kind != CrewKind::Lookout || c.session.ship.as_ref().is_some_and(|s| ships.contains(s)));
     }
@@ -421,6 +432,21 @@ impl Fleet {
 
     fn convoy_cog(&self, kind: CrewKind, convoy: &domain::ConvoyKey) -> Option<&CogRow> {
         self.crew.iter().find(|c| c.session.kind == kind && c.session.convoy.as_ref() == Some(convoy))
+    }
+
+    pub fn chart(&self) -> Vec<Charted<'_>> {
+        let convoy_of = |b: &CogRow| self.board.iter().find(|t| Some(&t.key) == b.session.ticket.as_ref()).and_then(|t| t.convoy.clone());
+        let navigated: Vec<&Convoy> = self.navigated().collect();
+        let mut rows = Vec::new();
+        for c in &navigated {
+            rows.push(Charted::Navigator(c));
+            let crew: Vec<&CogRow> = self.boatswains.iter().filter(|b| convoy_of(b).as_ref() == Some(&c.key)).collect();
+            let n = crew.len();
+            rows.extend(crew.into_iter().enumerate().map(|(i, cog)| Charted::Boatswain { cog, branch: Some(Branch { convoy: c.no, nth: i + 1, last: i + 1 == n }) }));
+        }
+        let adrift = |b: &&CogRow| !navigated.iter().any(|c| convoy_of(b).as_ref() == Some(&c.key));
+        rows.extend(self.boatswains.iter().filter(adrift).map(|cog| Charted::Boatswain { cog, branch: None }));
+        rows
     }
 
     pub fn boatswain_on(&self, ticket: &TicketKey) -> Option<&CogRow> {
@@ -598,5 +624,44 @@ mod tests {
         assert_eq!(f.proposals.iter().map(|p| p.id.0).collect::<Vec<_>>(), [2, 3], "a proposal joining an anchored convoy is hidden");
         assert_eq!(f.convoys.iter().map(|c| c.no).collect::<Vec<_>>(), [2]);
         assert_eq!(f.held.iter().map(|t| t.key.0.as_str()).collect::<Vec<_>>(), ["P-2", "P-3"]);
+    }
+
+    #[test]
+    fn a_boatswain_charts_under_its_tickets_navigator_and_alone_off_every_navigated_convoy() {
+        let boatswain = |id: i64, key: &str| CogRow {
+            session: Session {
+                id: domain::SessionId(id),
+                kind: CrewKind::Boatswain,
+                ticket: Some(TicketKey(key.into())),
+                convoy: None,
+                worktree_path: "/p".into(),
+                tmux_session: format!("boatswain-{key}"),
+                harness_session_id: None,
+                created_at: "t".into(),
+                ended_at: None,
+                anchored_at: None,
+                ship: None,
+            },
+            state: None,
+            age_secs: None,
+            liveness: None,
+        };
+        let navigated = Convoy { goal: Some(TicketKey("P-9".into())), ..convoy("C-2", 2, false) };
+        let f = Fleet {
+            convoys: vec![navigated, convoy("C-4", 4, false)],
+            board: vec![ticket("P-1", Some("C-2")), ticket("P-2", Some("C-4")), ticket("P-3", Some("C-2"))],
+            boatswains: vec![boatswain(1, "P-1"), boatswain(2, "P-2"), boatswain(3, "P-3")],
+            ..Default::default()
+        };
+        let chart: Vec<String> = f
+            .chart()
+            .iter()
+            .map(|row| match row {
+                Charted::Navigator(c) => c.key.0.clone(),
+                Charted::Boatswain { cog, branch: Some(b) } => format!("{}.{}{} {}", b.convoy, b.nth, if b.last { "." } else { "" }, cog.session.ticket.as_ref().unwrap().0),
+                Charted::Boatswain { cog, branch: None } => cog.session.ticket.as_ref().unwrap().0.clone(),
+            })
+            .collect();
+        assert_eq!(chart, ["C-2", "2.1 P-1", "2.2. P-3", "P-2"]);
     }
 }

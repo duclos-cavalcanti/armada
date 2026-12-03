@@ -74,12 +74,11 @@ pub enum Pane {
     Navigators,
     Proposals,
     Held,
-    Boatswains,
     Log,
 }
 
 impl Pane {
-    const COUNT: usize = 12;
+    const COUNT: usize = 11;
     const ALL: [Pane; Pane::COUNT] = [
         Pane::Dispatched,
         Pane::HandOrders,
@@ -91,14 +90,13 @@ impl Pane {
         Pane::Navigators,
         Pane::Proposals,
         Pane::Held,
-        Pane::Boatswains,
         Pane::Log,
     ];
     /// The coordinate the action handler keys on: `tab/pane`.
     fn coordinate(self) -> &'static str {
         match self {
             Pane::Dispatched | Pane::HandOrders => "fleet/dispatched", // one row shape: an order
-            Pane::Impl | Pane::Hands | Pane::Boatswains => "fleet/impl", // one row shape: a cog on a ticket
+            Pane::Impl | Pane::Hands => "fleet/impl", // one row shape: a cog on a ticket
             Pane::Merge => "fleet/merge",
             Pane::Reviews => "fleet/reviews",
             Pane::Convoys => "fleet/convoys",
@@ -113,12 +111,11 @@ impl Pane {
         match self {
             Pane::Dispatched => &[Pane::Dispatched, Pane::HandOrders, Pane::Proposals, Pane::Held],
             Pane::Impl => &[Pane::Impl, Pane::Hands],
-            Pane::Navigators => &[Pane::Navigators, Pane::Boatswains],
+            Pane::Navigators => &[Pane::Navigators],
             Pane::HandOrders => &[Pane::HandOrders],
             Pane::Hands => &[Pane::Hands],
             Pane::Proposals => &[Pane::Proposals],
             Pane::Held => &[Pane::Held],
-            Pane::Boatswains => &[Pane::Boatswains],
             Pane::Merge => &[Pane::Merge],
             Pane::Reviews => &[Pane::Reviews],
             Pane::Convoys => &[Pane::Convoys],
@@ -133,8 +130,6 @@ impl Pane {
             Pane::HandOrders | Pane::Hands => "Hands",
             Pane::Proposals => "Proposals",
             Pane::Held => "Held",
-            Pane::Navigators => "Navigators",
-            Pane::Boatswains => "Boatswains",
             _ => "",
         }
     }
@@ -246,9 +241,8 @@ impl App {
             Pane::Reviews => f.lookouts().count(),
             Pane::Convoys => f.convoys.len(),
             Pane::Proposals => f.proposals.len(),
-            Pane::Navigators => f.navigated().count(),
+            Pane::Navigators => f.chart().len(),
             Pane::Held => f.held.len(),
-            Pane::Boatswains => f.boatswains.len(),
             Pane::Log => f.log.len(),
         }
     }
@@ -263,13 +257,14 @@ impl App {
     ///   fleet/merge        ticket  mr_iid  url  sailor_tmux  sailor_state
     ///   fleet/reviews      mr_iid  url  lookout_tmux
     ///   fleet/convoys      key  title  captain_tmux  navigator_tmux
-    ///   fleet/navigators   key  title  navigator_tmux
+    ///   fleet/navigators   key  title  navigator_tmux   (a boatswain's row: fleet/impl)
     ///   fleet/proposals    kind(proposal|anchored)  ref(proposal id | ticket key)
     fn focused_action(&self) -> Option<(String, Vec<String>)> {
         let pane = self.pane();
         let i = self.cursor(pane);
         let f = &self.fleet;
         let key = |k: Option<&domain::TicketKey>| k.map(|k| k.0.clone()).unwrap_or_default();
+        let mut coordinate = pane.coordinate();
         let fields = match pane {
             Pane::Dispatched | Pane::HandOrders => self.orders(pane).get(i).map(|o| {
                 let crew = if o.order.auto_impl { "worker" } else { "hand" };
@@ -308,17 +303,20 @@ impl App {
                 vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), tmux(f.captain_of(&c.key)), tmux(f.navigator_of(&c.key))]
             }),
             Pane::Proposals => f.proposals.get(i).map(|p| vec!["proposal".into(), p.id.0.to_string()]),
-            Pane::Navigators => f.navigated().nth(i).map(|c| {
-                let tmux = f.navigator_of(&c.key).map(|n| n.session.tmux_session.clone()).unwrap_or_default();
-                vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), tmux]
+            Pane::Navigators => f.chart().into_iter().nth(i).map(|row| match row {
+                source::Charted::Navigator(c) => {
+                    let tmux = f.navigator_of(&c.key).map(|n| n.session.tmux_session.clone()).unwrap_or_default();
+                    vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), tmux]
+                }
+                source::Charted::Boatswain { cog: c, .. } => {
+                    coordinate = Pane::Impl.coordinate();
+                    vec![key(c.session.ticket.as_ref()), c.session.kind.as_str().into(), c.session.tmux_session.clone(), c.state.clone().unwrap_or_default(), String::new()]
+                }
             }),
             Pane::Held => f.held.get(i).map(|t| vec!["anchored".into(), t.key.0.clone()]),
-            Pane::Boatswains => f.boatswains.get(i).map(|c| {
-                vec![key(c.session.ticket.as_ref()), c.session.kind.as_str().into(), c.session.tmux_session.clone(), c.state.clone().unwrap_or_default(), String::new()]
-            }),
             Pane::Log => None, // no row actions; `y` yanks
         }?;
-        Some((pane.coordinate().to_string(), fields))
+        Some((coordinate.to_string(), fields))
     }
 
     /// Say something back to the operator: every reply and error the dashboard shows comes through
@@ -613,7 +611,6 @@ mod tests {
             assert_eq!(slot.ring()[0], *slot, "{slot:?}'s ring starts at it");
         }
         assert_eq!(Pane::Dispatched.ring(), [Pane::Dispatched, Pane::HandOrders, Pane::Proposals, Pane::Held]);
-        assert_eq!(Pane::Navigators.ring(), [Pane::Navigators, Pane::Boatswains]);
     }
 
     #[test]

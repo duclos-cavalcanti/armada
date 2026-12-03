@@ -26,8 +26,9 @@ Cycle with `Tab` / `S-Tab`:
     is starred beside the convoy (`#2*`);
   - **Navigators** — each convoy with a goal and its navigator: its state and liveness, its last
     report, when its last pass launched, its path's size, held tickets and open proposals (`enter`
-    switches to it, `t` opens the convoy's epic). Turn to **Boatswains**: each one grooming a held
-    ticket (`enter` switches to one);
+    switches to it, `t` opens the convoy's epic). Under it, each boatswain grooming one of its
+    convoy's tickets (`└─ 2.1 PROJ-7`); a boatswain on any other ticket gets its own row below
+    (`enter` switches to one, `t` opens its ticket);
   - **Dispatch** — the workers' orders (auto-implemented), with their phase (waiting /
     implementation / merge) and what they wait on (anchored ⚓ / blocked ⛔). Turn to the hands'
     orders (operator-driven); then to **Proposals**, what waits on you before it can enter the line
@@ -71,11 +72,11 @@ check, with why and its fix. Below, its last 5 changes, newest first. `!` or `Es
 | `↑` / `↓`, `C-p` / `C-n` | previous / next pane |
 | `1`–`6` | focus the Nth pane |
 | `j` / `k` | move the cursor within the focused pane |
-| `h` / `l` | turn a slot to its previous / next pane: Dispatch → hand orders → Proposals → Held, Workers ↔ Hands, Navigators ↔ Boatswains. The title peeks at the others: `/ Hands (3)` |
+| `h` / `l` | turn a slot to its previous / next pane: Dispatch → hand orders → Proposals → Held, Workers ↔ Hands. The title peeks at the others: `/ Hands (3)` |
 | `space` | zoom the focused pane (toggle) |
 | `!` | the health check, over any tab (toggle) |
-| `c` | show only the open convoys' critical paths (toggle): Dispatch, Workers/Hands, Merge, Reviews, Held and Boatswains keep their tickets on one; the footer says `[CRITICAL PATH]` |
-| `u` | hide the anchored convoys (toggle): Convoys drops them, Proposals the ones that would join them, and Dispatch, Workers/Hands, Merge, Reviews, Held and Boatswains drop their tickets; the footer says `[UNDER WAY]` |
+| `c` | show only the open convoys' critical paths (toggle): Dispatch, Workers/Hands, Merge, Reviews, Held and the boatswains keep their tickets on one; the footer says `[CRITICAL PATH]` |
+| `u` | hide the anchored convoys (toggle): Convoys drops them, Proposals the ones that would join them, and Dispatch, Workers/Hands, Merge, Reviews, Held and the boatswains drop their tickets; the footer says `[UNDER WAY]` |
 | `y` / `Y` | yank the focused pane (every row, in view or not) / the page as drawn: `pbcopy` on macOS, else OSC 52 to your terminal's clipboard (over ssh too; tmux needs `set-clipboard on`) |
 | `enter` | switch to the row's tmux session (its cog) |
 | `m` | open the row's MR |
