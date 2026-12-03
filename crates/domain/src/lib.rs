@@ -1539,7 +1539,8 @@ impl EntityKind {
 /// injected from config (fleetd), so they change without a recompile.
 pub const GROOM_ROUNDS: u64 = 2;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
 pub struct LinePolicy {
     pub captain_sleep_secs: u64,
     pub navigator_sleep_secs: u64,
@@ -1553,6 +1554,25 @@ pub struct LinePolicy {
     pub review_rounds: u64,
     pub trial_rounds: u64,
     pub max_rulings: u64,
+}
+
+impl Default for LinePolicy {
+    fn default() -> Self {
+        Self {
+            captain_sleep_secs: 900,
+            navigator_sleep_secs: 3600,
+            review_settle_secs: 300,
+            boatswains: 3,
+            lookouts: 3,
+            self_lookouts: -1,
+            workers: -1,
+            sailors: -1,
+            priority: Vec::new(),
+            review_rounds: 5,
+            trial_rounds: 5,
+            max_rulings: 6,
+        }
+    }
 }
 
 pub fn after(a: &str, b: &str) -> bool {

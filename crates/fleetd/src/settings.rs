@@ -58,32 +58,32 @@ pub fn reconcile_secs(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, Some("FLEET_RECONCILE_SECS"), "reconcile_secs", cfg.reconcile_secs)
 }
 pub fn captain_sleep_secs(cfg: &Config, l: &impl Ledger) -> u64 {
-    resolve_u64(l, Some("FLEET_CAPTAIN_SLEEP_SECS"), "captain_sleep_secs", cfg.captain_sleep_secs)
+    resolve_u64(l, Some("FLEET_CAPTAIN_SLEEP_SECS"), "captain_sleep_secs", cfg.policy.captain_sleep_secs)
 }
 pub fn navigator_sleep_secs(cfg: &Config, l: &impl Ledger) -> u64 {
-    resolve_u64(l, None, "navigator_sleep_secs", cfg.navigator_sleep_secs)
+    resolve_u64(l, None, "navigator_sleep_secs", cfg.policy.navigator_sleep_secs)
 }
 pub fn review_settle_secs(cfg: &Config, l: &impl Ledger) -> u64 {
-    resolve_u64(l, None, "review_settle_secs", cfg.review_settle_secs)
+    resolve_u64(l, None, "review_settle_secs", cfg.policy.review_settle_secs)
 }
 pub fn boatswains(cfg: &Config, l: &impl Ledger) -> i64 {
-    resolve_i64(l, None, "boatswains", cfg.boatswains)
+    resolve_i64(l, None, "boatswains", cfg.policy.boatswains)
 }
 pub fn lookouts(cfg: &Config, l: &impl Ledger) -> i64 {
-    resolve_i64(l, None, "lookouts", cfg.lookouts)
+    resolve_i64(l, None, "lookouts", cfg.policy.lookouts)
 }
 pub fn self_lookouts(cfg: &Config, l: &impl Ledger) -> i64 {
-    resolve_i64(l, None, "self_lookouts", cfg.self_lookouts)
+    resolve_i64(l, None, "self_lookouts", cfg.policy.self_lookouts)
 }
 pub fn workers(cfg: &Config, l: &impl Ledger) -> i64 {
-    resolve_i64(l, None, "workers", cfg.workers)
+    resolve_i64(l, None, "workers", cfg.policy.workers)
 }
 pub fn sailors(cfg: &Config, l: &impl Ledger) -> i64 {
-    resolve_i64(l, None, "sailors", cfg.sailors)
+    resolve_i64(l, None, "sailors", cfg.policy.sailors)
 }
 /// The convoys whose work is seated first, by number, in order (`"2,4"`; `""` = none).
 pub fn priority(cfg: &Config, l: &impl Ledger) -> Vec<i64> {
-    setting(l, "priority").and_then(|v| convoy_numbers(&v)).unwrap_or_else(|| cfg.priority.clone())
+    setting(l, "priority").and_then(|v| convoy_numbers(&v)).unwrap_or_else(|| cfg.policy.priority.clone())
 }
 
 pub fn path_only(l: &impl Ledger) -> Vec<i64> {
@@ -100,13 +100,13 @@ fn convoy_numbers(value: &str) -> Option<Vec<i64>> {
         .collect()
 }
 pub fn review_rounds(cfg: &Config, l: &impl Ledger) -> u64 {
-    resolve_u64(l, None, "review_rounds", cfg.review_rounds)
+    resolve_u64(l, None, "review_rounds", cfg.policy.review_rounds)
 }
 pub fn trial_rounds(cfg: &Config, l: &impl Ledger) -> u64 {
-    resolve_u64(l, None, "trial_rounds", cfg.trial_rounds)
+    resolve_u64(l, None, "trial_rounds", cfg.policy.trial_rounds)
 }
 pub fn max_rulings(cfg: &Config, l: &impl Ledger) -> u64 {
-    resolve_u64(l, None, "max_rulings", cfg.max_rulings)
+    resolve_u64(l, None, "max_rulings", cfg.policy.max_rulings)
 }
 pub fn refloat_secs(cfg: &Config, l: &impl Ledger) -> i64 {
     resolve_i64(l, None, "refloat_secs", cfg.refloat_secs)
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn priority_resolves_as_a_convoy_list() {
         let l = SqliteLedger::in_memory().unwrap();
-        let c = Config { priority: vec![3], ..cfg() };
+        let c = Config { policy: LinePolicy { priority: vec![3], ..cfg().policy }, ..cfg() };
         assert_eq!(priority(&c, &l), [3]);
         l.setting_set("priority", "2,#4").unwrap();
         assert_eq!(priority(&c, &l), [2, 4]);

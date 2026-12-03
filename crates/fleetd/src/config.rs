@@ -13,7 +13,7 @@
 //! an env override — the same pattern serves every future lever.
 
 use anyhow::{ensure, Context, Result};
-use domain::LivenessThresholds;
+use domain::{LinePolicy, LivenessThresholds};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -23,38 +23,8 @@ pub struct Config {
     pub poll_secs: u64,
     pub sync_secs: u64,
     pub reconcile_secs: u64,
-    /// How long a convoy rests between captain passes, counted from the last captain's finish.
-    pub captain_sleep_secs: u64,
-    /// A navigator's least rest between passes, counted from the last one's finish: it passes only
-    /// once its convoy moved since, and has rested this long.
-    pub navigator_sleep_secs: u64,
-    /// How many boatswains may sit at once, each grooming a ticket its captain held as not Ready:
-    /// -1 = no cap, 0 = none convened.
-    pub boatswains: i64,
-    /// How many lookouts may review allied MRs at once, one MR each: -1 = no cap, 0 = none.
-    pub lookouts: i64,
-    /// How many lookouts may review our own MRs at once (a worker's `review`), apart from the
-    /// allies' cap: -1 = no cap (the default), 0 = none.
-    pub self_lookouts: i64,
-    /// How many workers may run at once: -1 = no cap (the default), 0 = none. A spawn or heal past
-    /// it waits for a seat, the critical paths first.
-    pub workers: i64,
-    /// How many sailors may run at once, as `workers`.
-    pub sailors: i64,
-    /// The convoys, by number, whose work takes a worker's or sailor's seat first, in this order:
-    /// their own tickets and every ticket their goal waits on, in any convoy. Empty = none.
-    pub priority: Vec<i64>,
-    /// Review rounds a worker gets on its MR: past them with threads still open, it escalates.
-    pub review_rounds: u64,
-    /// Red pipelines a worker gets on its MR: at that many, it escalates instead of repairing.
-    pub trial_rounds: u64,
-    /// How long an MR must hold still before the fleet acts on it: its review threads, before a
-    /// sailor answers them (a reviewer may be mid-review); an ally's head, before a lookout reviews it
-    /// (its author may push again). 0 = at once.
-    pub review_settle_secs: u64,
-    /// Rulings a ticket may need from the operator, since it was last weighed, before its sailors
-    /// stop: at that many, reconcile anchors it and escalates it to the operator instead of a sweep.
-    pub max_rulings: u64,
+    #[serde(flatten)]
+    pub policy: LinePolicy,
     /// How long a cog's pane must sit quiet, its last turn ended on an API error, before fleetd
     /// refloats it (sends `Please continue.`): the first try's wait, each next one ×3.
     pub refloat_secs: i64,
@@ -243,18 +213,7 @@ impl Default for Config {
             poll_secs: 5,
             sync_secs: 300,
             reconcile_secs: 60,
-            captain_sleep_secs: 900,
-            navigator_sleep_secs: 3600,
-            boatswains: 3,
-            lookouts: 3,
-            self_lookouts: -1,
-            workers: -1,
-            sailors: -1,
-            priority: Vec::new(),
-            review_rounds: 5,
-            trial_rounds: 5,
-            review_settle_secs: 300,
-            max_rulings: 6,
+            policy: LinePolicy::default(),
             refloat_secs: 300,
             refloats: 3,
             review_skill: None,
@@ -300,7 +259,7 @@ impl Config {
             c.reconcile_secs = v;
         }
         if let Some(v) = env_num("FLEET_CAPTAIN_SLEEP_SECS") {
-            c.captain_sleep_secs = v;
+            c.policy.captain_sleep_secs = v;
         }
         if let Some(v) = env_bool("FLEET_DRY_RUN") {
             c.dry_run = v;
@@ -454,7 +413,7 @@ mod tests {
         assert_eq!(c.poll_secs, 5);
         assert_eq!(c.sync_secs, 300);
         assert_eq!(c.reconcile_secs, 60);
-        assert_eq!(c.captain_sleep_secs, 900);
+        assert_eq!(c.policy.captain_sleep_secs, 900);
         assert!(!c.dry_run, "live is the default post-cutover (dry-run is opt-in)");
         assert_eq!(c.active_secs, 120);
         assert_eq!(c.quiet_secs, 1800);
@@ -536,6 +495,13 @@ mod tests {
     #[test]
     fn unknown_forge_kind_is_a_parse_error() {
         assert!(toml::from_str::<Config>("[forge]\nkind = \"bitbucket\"\nproject = \"1\"\n").is_err());
+    }
+
+    #[test]
+    fn a_flat_policy_key_lands_in_the_policy_base() {
+        let c: Config = toml::from_str("boatswains = 7\nworkers = 2\npriority = [3, 4]\n").unwrap();
+        assert_eq!((c.policy.boatswains, c.policy.workers, c.policy.priority), (7, 2, vec![3, 4]));
+        assert_eq!(c.policy.lookouts, LinePolicy::default().lookouts, "an absent knob keeps its default");
     }
 
 
