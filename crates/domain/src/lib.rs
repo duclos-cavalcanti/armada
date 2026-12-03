@@ -225,6 +225,16 @@ pub enum EventKind {
     CogRefloated, // fleetd nudged a cog its last turn's API error left aground
 }
 
+pub const CONVOY_MOVED_BY: [EventKind; 7] = [
+    EventKind::TicketHeld,
+    EventKind::TicketReleased,
+    EventKind::TicketAmended,
+    EventKind::TicketBlocked,
+    EventKind::TicketUnblocked,
+    EventKind::TicketRecalled,
+    EventKind::TicketDecommissioned,
+];
+
 // ── entities (facts) ───────────────────────────────────────────────────────────
 
 /// A running crew member (PLAN §3.1 `sessions`). Lifecycle = `created_at` +

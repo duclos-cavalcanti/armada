@@ -1858,17 +1858,7 @@ impl ConvoyRepo for Ledger {
     }
 
     fn convoy_changed_since(&self, convoy: &ConvoyKey, since: &str) -> Result<bool> {
-        let kinds = [
-            EventKind::TicketHeld,
-            EventKind::TicketReleased,
-            EventKind::TicketAmended,
-            EventKind::TicketBlocked,
-            EventKind::TicketUnblocked,
-            EventKind::TicketRecalled,
-            EventKind::TicketDecommissioned,
-        ]
-        .map(|k| format!("'{}'", k.as_str()))
-        .join(",");
+        let kinds = domain::CONVOY_MOVED_BY.map(|k| format!("'{}'", k.as_str())).join(",");
         let sql = format!(
             "WITH members AS (SELECT t.key FROM tickets t LEFT JOIN convoy_members m ON m.ticket = t.key WHERE coalesce(m.convoy, t.convoy) = ?1)
              SELECT EXISTS (SELECT 1 FROM events e WHERE e.entity_kind = ?3 AND e.entity_ref IN members AND e.kind IN ({kinds}) AND julianday(e.created_at) > julianday(?2))
