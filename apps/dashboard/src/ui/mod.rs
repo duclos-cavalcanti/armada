@@ -508,12 +508,11 @@ fn navigator_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
     ])
 }
 
-/// Proposals · a proposal: accept or drop it. A draft held before proposals were filed on propose
-/// has no ticket yet.
 /// A convoy's own color, by its number: the same on every pane and every refresh, distinct for the
-/// first eight, and clear of the status colors (green, yellow, red, cyan). No number: dimmed.
+/// first twelve, and clear of the status colors (green, yellow, red, cyan). No number: dimmed.
 fn convoy_style(no: Option<i64>) -> Style {
-    const HUES: [u8; 8] = [75, 216, 141, 115, 213, 67, 147, 139]; // 256-color: sky, peach, violet, seafoam, pink, steel, lavender, mauve
+    // 256-color: sky, peach, violet, seafoam, pink, steel, lavender, mauve, tan, teal, rose, slate
+    const HUES: [u8; 12] = [75, 216, 141, 115, 213, 67, 147, 139, 180, 73, 174, 103];
     match no {
         Some(n) if n > 0 => Style::default().fg(Color::Indexed(HUES[(n as usize - 1) % HUES.len()])),
         _ => dim(),
@@ -554,6 +553,8 @@ fn convoy_cell(no: Option<i64>, key: Option<&str>, width: usize) -> (String, usi
     (text, width, convoy_style(no))
 }
 
+/// Proposals · a proposal: accept or drop it. A draft held before proposals were filed on propose
+/// has no ticket yet.
 fn proposal_row(p: &Proposal, convoy_no: Option<i64>) -> Line<'static> {
     let key = |k: Option<&String>| k.cloned().unwrap_or_else(|| "—".into());
     let (ticket, detail) = match &p.proposed {
