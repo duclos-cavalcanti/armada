@@ -145,6 +145,7 @@ pub trait ConvoyRepo {
     fn remove_member(&self, convoy: &ConvoyKey, ticket: &TicketKey) -> Result<()>;
     /// Every ticket added to a convoy — sync keeps the off-board ones fresh.
     fn added_members(&self) -> Result<Vec<TicketKey>>;
+    fn tickets(&self, convoy: &ConvoyKey) -> Result<Vec<Ticket>>;
     fn convoy_by_no(&self, no: i64) -> Result<Option<ConvoyKey>>;
     fn convoy_changed_since(&self, convoy: &ConvoyKey, since: &str) -> Result<bool>;
 }

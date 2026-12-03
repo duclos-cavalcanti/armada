@@ -1922,6 +1922,16 @@ impl ConvoyRepo for SqliteLedger {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    fn tickets(&self, convoy: &ConvoyKey) -> Result<Vec<Ticket>> {
+        let mut stmt = self.conn.prepare(&format!("{TICKET_READ} WHERE coalesce(m.convoy, t.convoy) = ?1 ORDER BY t.key"))?;
+        let rows = stmt.query_map(params![convoy.0], row_to_ticket)?;
+        let mut tickets: Vec<Ticket> = rows.collect::<rusqlite::Result<_>>()?;
+        for t in &mut tickets {
+            t.blocked_by = self.blockers_of(&t.key)?;
+        }
+        Ok(tickets)
+    }
+
     fn open(&self, key: &ConvoyKey, title: Option<&str>, standing: bool, now: &str) -> Result<()> {
         // Idempotent create; re-opening a closed convoy clears ended_at and keeps its number, its
         // title unless a new one is given, and its standing. A new one takes the next number.

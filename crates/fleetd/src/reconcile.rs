@@ -330,9 +330,8 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
                     && c.session.convoy.as_ref() == Some(&convoy.key)
             });
         let finished = ledger.last_captain_finish(&convoy.key)?;
-        let due = rested(finished.as_deref(), captain_sleep_secs)
-            || escalated_since(ledger, &convoy.key, finished.as_deref())?
-            || amended_since(ledger, &convoy.key, finished.as_deref())?;
+        let due = has_urgent_work(ledger, convoy, finished.as_deref())?
+            || (rested(finished.as_deref(), captain_sleep_secs) && has_paced_work(ledger, convoy, &armada, stacks, &held_paths)?);
         if !has_live_captain && due {
             actions.push(Action::LaunchCaptain { convoy: convoy.key.0.clone() });
         }
@@ -828,39 +827,83 @@ fn rested(finished: Option<&str>, sleep_secs: u64) -> bool {
 /// pass is due to inspect it. Keyed on the finish, not on a missing verdict, so a pass that fails to
 /// inspect doesn't relaunch every tick — the escalation waits for the convoy's rest. Keyed on the
 /// case, not the report, so a re-report of the same question (a heal's) wakes no one.
-fn escalated_since(ledger: &impl Ledger, convoy: &ConvoyKey, finished: Option<&str>) -> Result<bool> {
-    let since = finished.and_then(instant);
-    for t in TicketRepo::board(ledger)?.into_iter().filter(|t| t.convoy.as_ref() == Some(convoy)) {
-        if let Some((s, r)) = escalation(ledger, &t.key)? {
-            let raised = ledger.open_case(&s.id)?.map_or(r.reported_at, |c| c.raised_at);
-            if since.is_none_or(|s| instant(&raised).is_none_or(|at| at > s)) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn amended_since(ledger: &impl Ledger, convoy: &ConvoyKey, finished: Option<&str>) -> Result<bool> {
-    let since = finished.and_then(instant);
-    for a in ledger.open_amendments()?.into_iter().filter(|a| a.referred.is_none()) {
-        let theirs = TicketRepo::get(ledger, &a.from_ticket)?.and_then(|t| t.convoy);
-        if theirs.as_ref() == Some(convoy) && since.is_none_or(|s| instant(&a.created_at).is_none_or(|at| at > s)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn settled_amendments(ledger: &impl Ledger, ticket: &TicketKey) -> Result<usize> {
     Ok(ledger.amendments_from(ticket)?.iter().filter(|a| matches!(a.outcome, Some(AmendmentOutcome::Applied | AmendmentOutcome::Refused))).count())
 }
 
 /// Some ticket of the convoy is still open: not Done or Cancelled.
 fn holds_open_ticket(ledger: &impl Ledger, convoy: &ConvoyKey) -> Result<bool> {
-    Ok(TicketRepo::board(ledger)?.iter().any(|t| {
-        t.convoy.as_ref() == Some(convoy) && !matches!(t.status, Some(TicketStatus::Done | TicketStatus::Cancelled))
-    }))
+    Ok(ConvoyRepo::tickets(ledger, convoy)?.iter().any(|t| !terminal(t)))
+}
+
+fn terminal(t: &Ticket) -> bool {
+    matches!(t.status, Some(TicketStatus::Done | TicketStatus::Cancelled))
+}
+
+/// A member of `convoy` — the ticket's convoy (added membership, else its epic) is this one.
+fn in_convoy_of(ledger: &impl Ledger, ticket: &TicketKey, convoy: &ConvoyKey) -> Result<bool> {
+    Ok(TicketRepo::get(ledger, ticket)?.and_then(|t| t.convoy).as_ref() == Some(convoy))
+}
+
+/// A captain's URGENT work — an escalation to inspect, a confirmed case to settle in a delegated
+/// convoy, or an open amendment to answer, each RAISED since the captain's last finish (`finished`).
+/// It never waits on the convoy's rest — a blocked cog can't — but the newness guard keeps it from
+/// relaunching on a case a past captain already had its pass at. Iterates the fleet's few live cogs
+/// + open amendments, not the convoy's tickets.
+fn has_urgent_work(ledger: &impl Ledger, convoy: &domain::Convoy, finished: Option<&str>) -> Result<bool> {
+    let since = finished.and_then(instant);
+    let fresh = |at: &str| since.is_none_or(|s| instant(at).is_none_or(|t| t > s));
+    for s in SessionRepo::live(ledger)? {
+        if !matches!(s.kind, CrewKind::Worker | CrewKind::Sailor) {
+            continue;
+        }
+        let Some(ticket) = &s.ticket else { continue };
+        if !in_convoy_of(ledger, ticket, &convoy.key)? {
+            continue;
+        }
+        if !ReportRepo::latest(ledger, &s.id)?.is_some_and(|r| r.state.is_escalated()) {
+            continue;
+        }
+        let Some(case) = ledger.open_case(&s.id)?.filter(|c| fresh(&c.raised_at)) else { continue };
+        match ledger.verdict(&case.id)? {
+            None => return Ok(true),
+            Some(v) if v.verdict == Verdict::Confirm && convoy.delegation && case.ruling.is_none() && case.recommendation.is_none() => {
+                return Ok(true)
+            }
+            _ => {}
+        }
+    }
+    for a in ledger.open_amendments()? {
+        if a.referred.is_none() && fresh(&a.created_at) && in_convoy_of(ledger, &a.from_ticket, &convoy.key)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A captain's PACED work — a convoy to close or a ticket to dispatch. Gated on the convoy's rest
+/// (the caller ANDs it with `rested`), so an idle timer pass never spawns a captain. Scoped to the
+/// convoy's tickets, never the board; reuses `classify` so the dispatch rule lives once.
+fn has_paced_work(
+    ledger: &impl Ledger,
+    convoy: &domain::Convoy,
+    armada: &[Ship],
+    stacks: bool,
+    held_paths: &[(ConvoyKey, HashSet<TicketKey>)],
+) -> Result<bool> {
+    let tickets = ConvoyRepo::tickets(ledger, &convoy.key)?;
+    if !convoy.standing && !tickets.is_empty() && tickets.iter().all(terminal) {
+        return Ok(true);
+    }
+    for t in tickets.iter().filter(|t| !off_path(held_paths, t)) {
+        if OrderRepo::get(ledger, &t.key)?.is_some() {
+            continue; // already dispatched — a worker's, not the captain's
+        }
+        if matches!(classify(ledger, t, armada, stacks)?, Some(Classification::Clean | Classification::Stacked)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An RFC 3339 time, parsed: the ledger's text times vary in their fraction, so never compare them as text.
@@ -4507,10 +4550,38 @@ mod tests {
     fn launches_a_captain_on_a_convoy_never_commanded() {
         let db = db();
         db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
-        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::InProgress); // nothing to do: it looks anyway
+        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::Done); // delivered: a pass would close it
         assert_eq!(
             plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap(),
             vec![Action::LaunchCaptain { convoy: "PROJ-100".into() }]
+        );
+    }
+
+    #[test]
+    fn no_captain_for_a_convoy_with_no_work() {
+        let db = db();
+        db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
+        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::InProgress); // in flight: nothing to dispatch, close or inspect
+        assert!(plan(&db, &[], true, &LIVE).unwrap().is_empty(), "a rested convoy with no work gets no captain");
+    }
+
+    #[test]
+    fn a_confirmed_case_in_a_delegated_convoy_is_urgent_work() {
+        let db = db();
+        let convoy = ConvoyKey("PROJ-100".into());
+        db.open(&convoy, None, false, "t1").unwrap();
+        db.set_delegation(&convoy, true, "t2").unwrap();
+        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::InProgress);
+        let w = live_cog(&db, CrewKind::Worker, "PROJ-1", Liveness::Active);
+        let at = "2026-01-01T00:00:00Z".to_string();
+        ReportRepo::record(&db, &Report { session: w.session.id.clone(), state: CogState::Worker(WorkerState::Escalated), last_action: None, reported_at: at.clone() }).unwrap();
+        let case = db.open_case(&w.session.id).unwrap().map(|c| c.id);
+        InspectionRepo::inspect(&db, &Inspection { session: w.session.id.clone(), case, reported_at: at.clone(), verdict: Verdict::Confirm, body: "v".into(), inspected_at: at }).unwrap();
+        let rest = Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE };
+        assert_eq!(
+            plan(&db, &[w], true, &rest).unwrap(),
+            vec![Action::LaunchCaptain { convoy: "PROJ-100".into() }],
+            "a delegated convoy's confirmed case is the captain's to settle — rest or not"
         );
     }
 
@@ -4530,6 +4601,7 @@ mod tests {
     fn a_convoy_rests_captain_sleep_secs_after_its_last_captain_finished() {
         let db = db();
         db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
+        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::Done); // close work, so rest is the only gate
         let id = SessionRepo::start(&db, &captain_cog("PROJ-100").session).unwrap().expect("session start");
         SessionRepo::end(&db, &id, &now_rfc3339()).unwrap();
         assert!(plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap().is_empty(), "finished just now: resting");
