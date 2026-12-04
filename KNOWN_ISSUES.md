@@ -2,6 +2,44 @@
 
 Accepted edge cases: understood, not fixed, each with its workaround.
 
+- **Some contract v2.2 fields stay `0`: we can't price them yet.**
+  *Scenario:* the Grafana segment sends `cache_rebuild_cost_usd`, `failed_compaction_cost_usd` and
+  `fast_mode_cost_usd` as `0`, and never `waste_reason = "loop"`. Claude Code's telemetry gives a
+  request's total cost but not each model's cache write and read rates, carries no compaction
+  `success`, and no fast-mode share; stuck tool loops aren't detected. `/darkfactories` under-counts
+  those wastes for armada.
+  *Workaround:* none needed for compliance: the fields are optional, and `0` is read as "measured,
+  none". Compare armada's waste with the other factories' knowing these four are missing.
+  *Fix if it bites:* price cache rebuilds from a per-model rate table in fleet.toml, read
+  compaction outcomes once Claude Code emits them, and flag a session's repeated near-identical
+  tool calls as `loop`.
+
+- **Past sessions carry no findings, dispositions or noop sweeps.**
+  *Scenario:* findings (`--severity`), dispositions (`--disposition`) and whether a sailor's ship had
+  changed (`session_started.changed`) are recorded only from the build that added them (2026-12-04).
+  Every lookout before reads as `clean`, every sailor sweep as `settled` and productive, and none
+  as `noop` waste, in a segment or a `fleetd segments --csv` backfill.
+  *Workaround:* read reviewer precision and noop waste only from 2026-12-04 on.
+  *Fix if it bites:* none planned; the data was never kept.
+
+- **A lookout's untagged finding counts as `should_fix`.**
+  *Scenario:* a project's own review skill (e.g. `mr-review`) posts its threads with
+  plain `fleetc review-post --thread`, no `--severity`. fleetd records each as `should_fix`, so the
+  segment's `findings_*` blur must-fixes and nits into the middle bucket.
+  *Workaround:* the lookout's prompt asks it to tag each finding; check `findings_must_fix` against
+  the MR when it matters.
+  *Fix if it bites:* add `--severity` to the project's review skill (the project's `.claude/skills`).
+
+- **A teammate's own review comment counts as their bot's.**
+  *Scenario:* `[grafana.reviewers]` maps each review bot by the GitLab user it posts as, and every
+  bot posts as its owner (reviewbot1 as Casey, reviewbot2 as Morgan, reviewbot3 as Jack, our
+  lookout as the operator). A thread its owner writes by hand is attributed to the bot in
+  `reviewer_dispositions` and `feedback_source`.
+  *Workaround:* accepted (operator, 2026-12-04): owners rarely hand-write review threads.
+  *Fix if it bites:* match each bot by the signature it leaves in its threads (reviewbot1's
+  `<!-- reviewbot1-watch -->`, reviewbot4's `<!-- mr-review-summary`, reviewbot2's
+  `🐎 Reviewbot2 Scout`), keeping the user map as the fallback.
+
 - **A blocker added after the sailor armed the MR doesn't stop the merge.**
   *Scenario:* the sailor arms PROJ-2's MR (auto-merge) while CI runs. You then add
   "PROJ-2 is blocked by PROJ-9". `fleetc arm` refuses new arms while blocked, but this

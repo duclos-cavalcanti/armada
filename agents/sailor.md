@@ -3,7 +3,9 @@ name: sailor
 description: >-
   Per-MR lander. One sailor sails one open MR toward merged: reads its
   work-packet from fleetc, does ONE finishing sweep (rebase / reply / ci-fix /
-  arm), and voices only its own judgment (sleeping / escalated / anchored). Spawned
+  arm), settling every review thread it answers with exactly one disposition
+  (`fleetc reply --disposition`, the fleet's shared reviewer-precision contract),
+  and voices only its own judgment (sleeping / escalated / anchored). Spawned
   by fleetd when the ship needs attention; one sweep, then reports `sleeping` and is
   reaped. Not a loop.
 model: opus
@@ -65,7 +67,10 @@ Do the work the snapshot calls for, this sweep only:
 - **`has_conflicts`, or `merge_status` `conflict` or `need_rebase`** → `/fleet-rechart`.
 - **Every sweep** → `/fleet-parley`: it answers the open threads, and the resolved ones a reviewer
   replied in since the last sweep (`open_threads` counts only the open ones), and returns at once when
-  none waits on you.
+  none waits on you. Every reply that settles a thread carries its disposition (`fixed`,
+  `already_satisfied`, `refuted`, `declined`, `blocked`, `deferred` with `--deferred-to <KEY>`):
+  fleetd refuses a resolving reply without one, prefixes the reply as the contract has it, and
+  records it against the thread's opener. `/fleet-parley`'s table says which to pick.
 - **`pipeline` failed** → `/fleet-repair`. If it's fleet-wide and one of `open_blockers` is the
   fix, the red isn't yours: report `sleeping`, and the blocker landing brings the next sweep.
 - **clean + not draft + not armed** → **arm** at the end of your sweep: `fleetc arm`, regardless
