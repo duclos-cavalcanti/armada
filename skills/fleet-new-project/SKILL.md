@@ -15,7 +15,7 @@ and its runtime state in `.fleet/` (fleetd creates that). Your job: ask what you
 folder, prove it with preflight.
 
 Run from the **armada repo root** (there's no project yet, so `fleetc` can't help). The
-tracked showcase `projects/armada-test/fleet.toml` is the worked example of every field.
+fleet.toml you write carries a worked comment on every field.
 
 ## Step 1 — Grill the operator
 
@@ -27,7 +27,7 @@ as you go.
    - `github`: `owner/repo`. Check it: `gh repo view <owner/repo>` (and `gh auth status`).
    - `gitlab`: the numeric project id. Check it: `glab api projects/<id>` (and `glab auth status`).
    - Does the repo exist yet? If not, ask whether to create it (`gh repo create … --private`,
-     with CI and branch protection like `armada-test`) or stop until they've made it.
+     with CI and branch protection) or stop until they've made it.
    - For GitHub: does the repo allow auto-merge, and does the default branch require a CI
      check? (`gh api repos/<owner/repo>` → `allow_auto_merge`; preflight warns on both.)
 3. **Tracker** — where tickets live:
@@ -39,8 +39,15 @@ as you go.
    `main`), and the clone URL (`git@github.com:<owner/repo>.git`, or the GitLab SSH URL). Does
    the repo share build caches across worktrees (`worktree.symlinkDirectories` in its
    `.claude/settings.json`, e.g. `target/`)? Then every ticket's builds pile up in the checkout's:
-   ask for the command that prunes them (a Rust repo: `cargo sweep --time 7 .`), as
-   `[project] prune`. fleetd runs it there once a day.
+   ask for the command that prunes them (a Rust repo: `cargo sweep --time 7 .`), as a
+   `[[daily]]` job. fleetd runs each `[[daily]]` command once a day — in the checkout, or in `dir`
+   if set, at boot and every 24h (or at a local `at = "HH:MM"`):
+
+   ```toml
+   [[daily]]
+   name = "prune"
+   command = "cargo sweep --time 7 ."
+   ```
 5. **Merge policy** — `auto_merge`: should the sailor arm auto-merge (true), or land each MR
    to clean and wait for the operator to merge (false)?
 6. **Review** — does the project have its own review skill, in the checkout's

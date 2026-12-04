@@ -121,8 +121,9 @@ pub fn run(
     pulse: Pulse,
     backlog: Option<std::sync::Arc<std::sync::Mutex<crate::grafana::Backlog>>>,
 ) {
-    let (mut next_poll, mut next_sync, mut next_reconcile, mut next_prune) =
-        (Instant::now(), Instant::now(), Instant::now(), Instant::now());
+    let (mut next_poll, mut next_sync, mut next_reconcile) =
+        (Instant::now(), Instant::now(), Instant::now());
+    let mut daily: Vec<DailyTimer> = cfg.daily.iter().map(|j| DailyTimer::new(j, Instant::now())).collect();
     // The last health check (`None`: not run yet). Boot passed it; each sync re-runs it.
     let mut health: Option<Vec<domain::HealthCheck>> = None;
     let mut reach = crate::health::Reach::default();
@@ -148,13 +149,16 @@ pub fn run(
             }
             next_sync = now + Duration::from_secs(settings::sync_secs(&cfg, &ledger));
         }
-        if now >= next_prune {
-            match &cfg.project.prune {
-                Some(_) if settings::dry_run(&cfg, &ledger) => tracing::info!("prune skipped (dry-run)"),
-                Some(cmd) => drop(prune(cmd, &cfg.project.path)),
-                None => {}
+        let today = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        for (job, timer) in cfg.daily.iter().zip(daily.iter_mut()) {
+            if !timer.due(now, today) {
+                continue;
             }
-            next_prune = now + PRUNE_EVERY;
+            if settings::dry_run(&cfg, &ledger) {
+                tracing::info!("daily {}: skipped (dry-run)", job.name);
+            } else {
+                drop(run_job(&job.name, &job.command, job.dir.as_deref().unwrap_or(&cfg.project.path)));
+            }
         }
         if now >= next_reconcile {
             // Reconcile through the executor. dry_run (live) = plan + log, execute nothing; false =
@@ -1716,20 +1720,52 @@ pub fn tick_sync(ledger: &impl Ledger, forge: &dyn Forge, tracker: &dyn Tracker,
     Ok(())
 }
 
-/// How often fleetd prunes the checkout's build caches (`[project] prune`): once a day, and at boot.
-const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// A day — the cadence of a `[[daily]]` job with no `at`: it fires at boot and every 24h after.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Run the project's prune command in its checkout, off the scheduler's thread: the line never
-/// waits on it. Its outcome is logged, its last line of output with it.
-fn prune(cmd: &str, checkout: &str) -> std::thread::JoinHandle<()> {
-    let (cmd, checkout) = (cmd.to_string(), checkout.to_string());
+/// Tracks when one `[[daily]]` job next fires. With `at`, it fires once each local day the clock
+/// reaches `HH:MM` (tracked by the last date it fired); without, at boot and every 24h after.
+enum DailyTimer {
+    Every(Instant),
+    At { minute: u32, last: Option<time::Date> },
+}
+
+impl DailyTimer {
+    fn new(job: &crate::config::DailyJob, now: Instant) -> Self {
+        match job.at.as_deref().and_then(crate::config::parse_hhmm) {
+            Some(minute) => DailyTimer::At { minute, last: None },
+            None => DailyTimer::Every(now),
+        }
+    }
+
+    /// Whether the job is due, advancing the timer when it is.
+    fn due(&mut self, now: Instant, local: time::OffsetDateTime) -> bool {
+        match self {
+            DailyTimer::Every(next) if now >= *next => {
+                *next = now + DAY;
+                true
+            }
+            DailyTimer::Every(_) => false,
+            DailyTimer::At { minute, last } => {
+                let reached = u32::from(local.hour()) * 60 + u32::from(local.minute()) >= *minute;
+                let fresh = *last != Some(local.date());
+                (reached && fresh).then(|| *last = Some(local.date())).is_some()
+            }
+        }
+    }
+}
+
+/// Run a `[[daily]]` job in `dir`, off the scheduler's thread: the line never waits on it. Its
+/// outcome is logged, its last line of output with it.
+fn run_job(name: &str, cmd: &str, dir: &str) -> std::thread::JoinHandle<()> {
+    let (name, cmd, dir) = (name.to_string(), cmd.to_string(), dir.to_string());
     std::thread::spawn(move || {
-        let out = std::process::Command::new("sh").args(["-c", &cmd]).current_dir(&checkout).stdin(std::process::Stdio::null()).output();
+        let out = std::process::Command::new("sh").args(["-c", &cmd]).current_dir(&dir).stdin(std::process::Stdio::null()).output();
         let last = |b: &[u8]| String::from_utf8_lossy(b).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
         match out {
-            Ok(o) if o.status.success() => tracing::info!("prune: {cmd}: {}", last(&o.stdout).trim()),
-            Ok(o) => tracing::warn!("prune: {cmd} failed ({}): {}", o.status, last(&o.stderr).trim()),
-            Err(e) => tracing::warn!("prune: {cmd} didn't run: {e}"),
+            Ok(o) if o.status.success() => tracing::info!("daily {name}: {}", last(&o.stdout).trim()),
+            Ok(o) => tracing::warn!("daily {name}: failed ({}): {}", o.status, last(&o.stderr).trim()),
+            Err(e) => tracing::warn!("daily {name}: didn't run: {e}"),
         }
     })
 }
@@ -4053,14 +4089,48 @@ mod tests {
     }
 
     #[test]
-    fn prune_runs_the_projects_command_in_its_checkout() {
-        let dir = std::env::temp_dir().join(format!("fleetd-prune-{}", std::process::id()));
+    fn run_job_runs_the_command_in_its_dir() {
+        let dir = std::env::temp_dir().join(format!("fleetd-daily-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        prune("touch pruned", &dir.to_string_lossy()).join().unwrap();
-        assert!(dir.join("pruned").exists(), "run in the checkout");
-        prune("exit 3", &dir.to_string_lossy()).join().unwrap(); // a failure is logged, never fatal
+        run_job("prune", "touch ran", &dir.to_string_lossy()).join().unwrap();
+        assert!(dir.join("ran").exists(), "run in the job's dir");
+        run_job("prune", "exit 3", &dir.to_string_lossy()).join().unwrap(); // a failure is logged, never fatal
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_timer_fires_at_boot_then_waits_a_day() {
+        let boot = Instant::now();
+        let now = time::OffsetDateTime::now_utc();
+        let mut t = DailyTimer::Every(boot);
+        assert!(t.due(boot, now), "fires at boot");
+        assert!(!t.due(boot, now), "not again before the next day");
+        assert!(t.due(boot + DAY, now), "fires a day later");
+    }
+
+    #[test]
+    fn at_timer_fires_once_a_day_past_its_minute() {
+        let now = Instant::now();
+        let day = time::macros::date!(2026 - 12 - 03);
+        let at = |h, m| time::OffsetDateTime::new_utc(day, time::Time::from_hms(h, m, 0).unwrap());
+        let next = |h, m| time::OffsetDateTime::new_utc(day.next_day().unwrap(), time::Time::from_hms(h, m, 0).unwrap());
+        let mut t = DailyTimer::At { minute: 10 * 60, last: None };
+        assert!(!t.due(now, at(9, 59)), "before 10:00");
+        assert!(t.due(now, at(10, 0)), "at 10:00");
+        assert!(!t.due(now, at(10, 1)), "not twice the same day");
+        assert!(t.due(now, next(10, 0)), "the next day");
+    }
+
+    #[test]
+    fn parses_hhmm() {
+        use crate::config::parse_hhmm;
+        assert_eq!(parse_hhmm("10:00"), Some(600));
+        assert_eq!(parse_hhmm("23:59"), Some(1439));
+        assert_eq!(parse_hhmm("00:00"), Some(0));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("9:60"), None);
+        assert_eq!(parse_hhmm("nope"), None);
     }
 
     #[test]

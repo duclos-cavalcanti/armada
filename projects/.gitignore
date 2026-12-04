@@ -1,5 +1,5 @@
 # Every project folder is local (projects/<name>/: config, .fleet/ state, checkout, worktrees),
-# except the armada-test showcase, which ships with the repo as the worked example.
+# except files a project's own .gitignore stub re-includes (e.g. armada-test's fleet.toml).
 /*
 !/.gitignore
 !/armada-test/

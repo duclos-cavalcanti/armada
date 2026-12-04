@@ -88,6 +88,8 @@ pub struct Config {
     /// `[project]` — the product's main checkout, which owns the ticket worktrees and the lookouts'
     /// review clones (`review/`, beside it). Captains carry no worktree, so they launch here.
     pub project: ProjectConfig,
+    /// `[[daily]]` — commands fleetd runs once a day (cache prunes, report publishes, …).
+    pub daily: Vec<DailyJob>,
 }
 
 /// `[project]` in fleet.toml — the product's main checkout. A relative `path` resolves against
@@ -96,15 +98,26 @@ pub struct Config {
 #[serde(default)]
 pub struct ProjectConfig {
     pub path: String,
-    /// The command that prunes the checkout's build caches, which every worktree shares (e.g.
-    /// `cargo sweep --time 7 .`): fleetd runs it there once a day. `None` = nothing is pruned.
-    pub prune: Option<String>,
 }
 
 impl Default for ProjectConfig {
     fn default() -> Self {
-        Self { path: "main".into(), prune: None }
+        Self { path: "main".into() }
     }
+}
+
+/// A `[[daily]]` job — a command fleetd runs once a day off the line's thread (the generalization of
+/// the old `[project] prune`). `at` is a local-clock `HH:MM`; absent, it fires at boot and every 24h
+/// after. `dir` is where it runs, resolved against the project folder; absent, the checkout.
+/// Examples: a cache prune (`cargo sweep …`), a `fleetc` read-verb, a publish script.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DailyJob {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
 }
 
 /// `[forge]` in fleet.toml — which forge adapter, the project on it, and the merge policy.
@@ -237,6 +250,7 @@ impl Default for Config {
             efforts: BTreeMap::new(),
             grafana: None,
             project: ProjectConfig::default(),
+            daily: Vec::new(),
         }
     }
 }
@@ -282,6 +296,9 @@ impl Config {
         c.project.path = project.resolve(&c.project.path);
         let tickets = c.tracker.path.as_deref().unwrap_or("tickets");
         c.tracker.path = Some(project.resolve(tickets));
+        for job in &mut c.daily {
+            job.dir = Some(job.dir.as_deref().map_or_else(|| c.project.path.clone(), |d| project.resolve(d)));
+        }
         c.validate()?;
         Ok(c)
     }
@@ -326,6 +343,15 @@ impl Config {
         }
         for kind in self.efforts.keys() {
             ensure!(domain::CrewKind::parse(kind).is_some(), "{path}: [efforts] {kind:?} is not a cog kind");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for job in &self.daily {
+            ensure!(!job.name.trim().is_empty(), "{path}: [[daily]] name is required");
+            ensure!(!job.command.trim().is_empty(), "{path}: [[daily]] {:?} command is required", job.name);
+            ensure!(seen.insert(&job.name), "{path}: [[daily]] name {:?} is used twice", job.name);
+            if let Some(at) = &job.at {
+                ensure!(parse_hhmm(at).is_some(), "{path}: [[daily]] {:?} at must be \"HH:MM\" (00:00–23:59), got {at:?}", job.name);
+            }
         }
         Ok(())
     }
@@ -391,6 +417,14 @@ pub(crate) fn env_num(var: &str) -> Option<u64> {
 /// Read a boolean env var (via `parse_bool`). `pub(crate)` for the `settings` overlay.
 pub(crate) fn env_bool(var: &str) -> Option<bool> {
     parse_bool(&std::env::var(var).ok()?)
+}
+
+/// Parse a `[[daily]]` `at` — a local-clock `"HH:MM"` — into its minute of the day (0–1439).
+/// `None` if it isn't two fields of digits in range.
+pub(crate) fn parse_hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
 /// Parse a boolean: 1/0, true/false, yes/no, on/off (case-insensitive). Shared by env + settings
