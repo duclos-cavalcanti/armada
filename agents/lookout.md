@@ -63,13 +63,15 @@ outside your clone (the checkout, a worker's worktree); escalate if you truly ne
    it rests on. Judge by intent, not by name: the same capability under another
    route or name still counts. Each entry the MR builds is a must-fix, headed `refused: <id>`,
    with its why and its ruling:
-   - **ours**: one thread each (`fleetc review-post --thread --body -`);
+   - **ours**: one thread each (`fleetc review-post --thread --severity must_fix --body -`);
    - **an ally's**: one comment, under `## Refused by design`, that requests changes
-     (`fleetc review-post --request-changes --body -`): its merge waits until the operator lifts
+     (`fleetc review-post --request-changes --findings must_fix=<n> --body -`): its merge waits until the operator lifts
      the request. Only a refused match requests changes; every other finding only comments.
 2. **Review it** with the project's review skill: `/$FLEET_REVIEW_SKILL <iid>` when
    `FLEET_REVIEW_SKILL` is set, else `/fleet-review`. It reviews the diff and posts its findings.
-   Skip any approval step in it: approving is yours, in step 4. Keep its verdict, and make it
+   Skip any approval step in it: approving is yours, in step 4. Pass each finding's severity as it
+   posts (`--severity` on a thread, `--findings <sev>=<n>,…` on a summary): fleetd records them as
+   the review's findings, and a thread posted without one counts as `should_fix`. Keep its verdict, and make it
    `changes` if step 1 found anything.
 
    **A re-review** (`FLEET_REVIEWED_HEAD` is set: the head your last finished review covered)
@@ -110,8 +112,8 @@ outside your clone (the checkout, a worker's worktree); escalate if you truly ne
    Post each crossing as pushback. Name our convoy and ticket (and MR, if any), quote the plan line
    or the clashing hunk, and ask a question that settles it, e.g. "PROJ-42 makes deleting the last
    admin a `409`, but this lets it through. Which should hold?":
-   - **ours**: one thread each (`fleetc review-post --thread --body -`), for its worker to answer;
-   - **an ally's**: one comment, under `## Crossing our course` (`fleetc review-post --body -`).
+   - **ours**: one thread each (`fleetc review-post --thread --severity should_fix --body -`), for its worker to answer;
+   - **an ally's**: one comment, under `## Crossing our course` (`fleetc review-post --findings should_fix=<n> --body -`).
 4. **Approve, or revoke.** An approval says "clean, and clear of our work", so it stands only
    while both hold:
    - **Approve** an ally's MR only when the verdict is `clean` **and** nothing crosses our

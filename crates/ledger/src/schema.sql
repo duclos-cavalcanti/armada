@@ -294,6 +294,24 @@ CREATE TABLE IF NOT EXISTS memory (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_memory ON memory(id) WHERE ended_at IS NULL;
 
+-- What the review loop's cogs recorded on an MR's threads, as they posted: a lookout's finding (its
+-- severity) or a sailor's disposition of a reviewer's thread, with that thread's opener. One per
+-- (MR, thread, kind): a later outcome replaces the earlier. Read by the Grafana segment export.
+CREATE TABLE IF NOT EXISTS outcomes (
+    id          INTEGER PRIMARY KEY,
+    session_id  INTEGER NOT NULL REFERENCES sessions(id),
+    iid         INTEGER NOT NULL,
+    thread      TEXT    NOT NULL CHECK (length(trim(thread)) > 0),
+    kind        TEXT    NOT NULL CHECK (kind IN ('finding','disposition')),
+    bucket      TEXT    NOT NULL CHECK (
+                    (kind = 'finding' AND bucket IN ('must_fix','should_fix','nit','held'))
+                 OR (kind = 'disposition' AND bucket IN ('fixed','already_satisfied','refuted','declined','blocked','deferred'))),
+    reviewer    TEXT    CHECK (reviewer IS NULL OR length(trim(reviewer)) > 0),
+    created_at  TEXT    NOT NULL,
+    UNIQUE (iid, thread, kind)
+);
+CREATE INDEX IF NOT EXISTS outcomes_by_session ON outcomes(session_id);
+
 -- Live config: a KV mirror of fleet.toml's overridable levers (the cadences, dry_run,
 -- the liveness thresholds). An ABSENT key falls through to fleet.toml/default — the
 -- absence IS the precedence (defaults < toml < settings < env). fleetd reads these live

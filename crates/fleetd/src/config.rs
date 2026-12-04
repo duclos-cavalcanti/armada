@@ -193,6 +193,9 @@ pub struct GrafanaConfig {
     pub endpoint: String,
     pub tenant: String,
     pub export_secs: u64,
+    /// `[grafana.reviewers]` — each review bot's GitLab user and its contract lane
+    /// (`"Robin" = "reviewbot3"`): a thread its user opened is that bot's; anyone else's, a human's.
+    pub reviewers: BTreeMap<String, String>,
 }
 
 impl Default for GrafanaConfig {
@@ -203,6 +206,7 @@ impl Default for GrafanaConfig {
             endpoint: "https://otel-gateway.example.internal".into(),
             tenant: "agent-factory".into(),
             export_secs: 60,
+            reviewers: BTreeMap::new(),
         }
     }
 }
@@ -337,6 +341,9 @@ impl Config {
                 g.endpoint
             );
             ensure!(g.export_secs > 0, "{path}: [grafana] export_secs must be positive");
+            for (user, lane) in &g.reviewers {
+                ensure!(crate::grafana::BOT_LANES.contains(&lane.as_str()), "{path}: [grafana.reviewers] {user:?} = {lane:?} is not a contract lane: {}", crate::grafana::BOT_LANES.join(", "));
+            }
         }
         if let Some(s) = &self.substrate_skill {
             ensure!(!s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c)), "{path}: substrate_skill must be a skill's name, got {s:?}");

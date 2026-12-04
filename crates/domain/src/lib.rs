@@ -994,6 +994,63 @@ pub struct Ruling {
     pub by: Ruler,
 }
 
+/// A review finding's severity, as the lookout posts it (`fleetc review-post --thread --severity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity { MustFix, ShouldFix, Nit, Held }
+
+/// How a sailor settled one review thread (`fleetc reply --disposition`): the contract's six buckets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition { Fixed, AlreadySatisfied, Refuted, Declined, Blocked, Deferred }
+
+/// One outcome a cog recorded on an MR's thread: a lookout's finding, or a sailor's disposition of
+/// another reviewer's. `reviewer` is the thread's opener (`None` for our own finding).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    pub session: SessionId,
+    pub iid: i64,
+    pub thread: String,
+    pub bucket: OutcomeBucket,
+    pub reviewer: Option<String>,
+    pub at: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeBucket {
+    Finding(Severity),
+    Disposition(Disposition),
+}
+
+macro_rules! snake {
+    ($t:ty { $($v:ident => $s:literal),+ $(,)? }) => {
+        impl $t {
+            pub const ALL: &'static [$t] = &[$(<$t>::$v),+];
+            pub fn as_str(&self) -> &'static str {
+                match self { $(<$t>::$v => $s),+ }
+            }
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($s => Some(<$t>::$v),)+ _ => None }
+            }
+        }
+    };
+}
+snake!(Severity { MustFix => "must_fix", ShouldFix => "should_fix", Nit => "nit", Held => "held" });
+snake!(Disposition { Fixed => "fixed", AlreadySatisfied => "already_satisfied", Refuted => "refuted", Declined => "declined", Blocked => "blocked", Deferred => "deferred" });
+
+impl Disposition {
+    /// The contract's reply prefix: `fixed`, `rejected-with-reason:` (the three noise buckets), or
+    /// `deferred-to-ticket:`; a blocked thread stays open with its question, unprefixed.
+    pub fn prefix(&self) -> Option<&'static str> {
+        match self {
+            Disposition::Fixed => Some("fixed"),
+            Disposition::AlreadySatisfied | Disposition::Refuted | Disposition::Declined => Some("rejected-with-reason:"),
+            Disposition::Deferred => Some("deferred-to-ticket:"),
+            Disposition::Blocked => None,
+        }
+    }
+}
+
 /// Who ruled: the operator, or a delegated convoy's captain on its own judgment (its admiral, before).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

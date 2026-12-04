@@ -69,6 +69,7 @@ pub enum Command {
     Arm { ticket: TicketKey, reply: Reply }, // an action: arm the ticket's MR, unless held/blocked (forge)
     Moor { ticket: TicketKey, moored: bool, reply: Reply }, // keep its MR sailing but never armed, or cast it off
     LinkTicket { ticket: TicketKey, other: TicketKey, link: domain::TicketLink, on: bool, lane: Option<Lane>, reply: Reply }, // an action: add or remove a link (tracker, + ledger)
+    RecordOutcomes { cog: String, iid: i64, outcomes: Vec<(Outcome, Option<String>)> }, // a review post's findings or dispositions, after the forge took it; no reply
     EditTicket { ticket: TicketKey, description: String, amend: Option<Amend>, amendment: Option<AmendmentId>, reply: Reply }, // an action: replace its description (tracker)
     FileAmendment { from: TicketKey, ticket: TicketKey, edit: String, threads: Vec<String>, reply: UrlReply },
     SettleAmendment { id: AmendmentId, refer: bool, applied: bool, why: String, captain: Option<ConvoyKey>, reply: UrlReply },
@@ -366,6 +367,11 @@ fn apply(ledger: &impl Ledger, tracker: &dyn Tracker, host: &TmuxHost, forge: &d
         Command::Moor { ticket, moored, reply } => {
             let res = ensure_ticket(ledger, tracker, &ticket).and_then(|()| moor(ledger, forge, &ticket, moored));
             let _ = reply.send(res.map_err(|e| format!("{e:#}")));
+        }
+        Command::RecordOutcomes { cog, iid, outcomes } => {
+            if let Err(e) = record_outcomes(ledger, &cog, iid, &outcomes) {
+                tracing::warn!("!{iid}: {cog}'s review outcomes not recorded: {e:#}");
+            }
         }
         Command::LinkTicket { ticket, other, link, on, lane, reply } => {
             let res = match &lane {
@@ -738,10 +744,21 @@ fn iid_of(url: &str) -> Result<i64> {
 /// Post a lookout's review — a summary comment, or one finding as a resolvable thread — approving
 /// or requesting changes only on an ally's MR: our own merges on the team's approvals, never on the
 /// fleet's own say, and is held by its open threads.
-pub(crate) fn post_review(ledger: &impl Ledger, forge: &dyn Forge, cmd: &wire::ReviewPostCmd) -> Result<()> {
+pub(crate) fn post_review(ledger: &impl Ledger, forge: &dyn Forge, cmd: &wire::ReviewPostCmd) -> Result<Vec<Outcome>> {
     if cmd.thread {
-        return forge.post_thread(cmd.iid, &cmd.body);
+        let thread = forge.post_thread(cmd.iid, &cmd.body)?;
+        let severity = cmd.severity.as_deref().and_then(domain::Severity::parse).unwrap_or(domain::Severity::ShouldFix);
+        return Ok(vec![(thread, domain::OutcomeBucket::Finding(severity))]);
     }
+    let summary = |done: Result<()>| {
+        done.map(|()| {
+            cmd.findings
+                .iter()
+                .filter_map(|(sev, n)| domain::Severity::parse(sev).map(|s| (s, *n)))
+                .flat_map(|(s, n)| (0..n).map(move |i| (format!("summary:{}:{i}", s.as_str()), domain::OutcomeBucket::Finding(s))))
+                .collect()
+        })
+    };
     if cmd.approve || cmd.request_changes || cmd.unapprove {
         let ours = match ShipRepo::get_by_iid(ledger, cmd.iid)? {
             Some(ship) => reconcile::is_ours(ledger, &ship)?,
@@ -750,13 +767,54 @@ pub(crate) fn post_review(ledger: &impl Ledger, forge: &dyn Forge, cmd: &wire::R
         anyhow::ensure!(!ours, "!{} is ours — a lookout never approves our own MR, nor requests changes on it: post a thread", cmd.iid);
     }
     if cmd.request_changes {
-        return forge.request_changes(cmd.iid, &cmd.body);
+        return summary(forge.request_changes(cmd.iid, &cmd.body));
     }
     if cmd.unapprove {
         forge.post_review(cmd.iid, &cmd.body, false)?;
-        return forge.unapprove(cmd.iid);
+        return summary(forge.unapprove(cmd.iid));
     }
-    forge.post_review(cmd.iid, &cmd.body, cmd.approve)
+    summary(forge.post_review(cmd.iid, &cmd.body, cmd.approve))
+}
+
+/// The thread outcomes a post settled, as `(thread, bucket)`; recorded under the posting cog's session.
+pub(crate) type Outcome = (String, domain::OutcomeBucket);
+
+/// A sailor's reply, prefixed by its disposition as the contract has it (`fixed`, `rejected-with-reason:`,
+/// `deferred-to-ticket: <KEY>`), with the thread's opener: the outcome it records.
+pub(crate) fn reply_review(forge: &dyn Forge, cmd: &wire::ReplyCmd, pilot: &str) -> Result<Vec<(Outcome, Option<String>)>> {
+    let disposition = cmd.disposition.as_deref().and_then(domain::Disposition::parse);
+    let body = match disposition.and_then(|d| d.prefix()) {
+        Some("deferred-to-ticket:") => format!("deferred-to-ticket: {} — {}", cmd.deferred_to.as_deref().unwrap_or("?"), cmd.body.trim()),
+        Some(p) if cmd.body.trim_start().starts_with(p) => cmd.body.clone(),
+        Some(p) => format!("{p} {}", cmd.body.trim()),
+        None => cmd.body.clone(),
+    };
+    let Some(d) = disposition else {
+        forge.reply(cmd.iid, &cmd.thread, &body, cmd.resolve)?;
+        return Ok(Vec::new());
+    };
+    let opener = forge.review_state(cmd.iid, pilot)?.threads.into_iter().find(|t| t.id == cmd.thread).and_then(|t| t.author);
+    forge.reply(cmd.iid, &cmd.thread, &body, cmd.resolve)?;
+    Ok(vec![((cmd.thread.clone(), domain::OutcomeBucket::Disposition(d)), opener)])
+}
+
+/// Record a review post's outcomes under the cog that posted them (`lookout:<iid>` or
+/// `sailor:<ticket>`), its live session found here; a cog no longer live records nothing.
+fn record_outcomes(ledger: &impl Ledger, cog: &str, iid: i64, outcomes: &[(Outcome, Option<String>)]) -> Result<()> {
+    let session = match cog.split_once(':') {
+        Some(("lookout", ship)) => {
+            let ship = ShipRepo::get_by_iid(ledger, ship.parse().context("lookout:<iid>")?)?.map(|s| s.id);
+            SessionRepo::live(ledger)?.into_iter().find(|s| s.kind == CrewKind::Lookout && s.ship == ship)
+        }
+        Some(("sailor", ticket)) => SessionRepo::live(ledger)?.into_iter().find(|s| s.kind == CrewKind::Sailor && s.ticket.as_ref().is_some_and(|t| t.0 == ticket)),
+        _ => anyhow::bail!("{cog:?}: lookout:<iid> or sailor:<ticket>"),
+    };
+    let Some(session) = session else { return Ok(()) };
+    let at = now_rfc3339();
+    for ((thread, bucket), reviewer) in outcomes {
+        ledger.record_outcome(&domain::Outcome { session: session.id.clone(), iid, thread: thread.clone(), bucket: *bucket, reviewer: reviewer.clone(), at: at.clone() })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn ship_view(ledger: &impl Ledger, forge: &dyn Forge, iid: i64) -> Result<domain::ShipView> {
@@ -1870,6 +1928,7 @@ mod tests {
         threads: i64,             // the open review threads `snapshot` reports
         paths: Vec<(i64, Vec<String>)>, // what `changed_paths` reports
         head: Option<String>,     // the head `snapshot` reports (None: "sha")
+        replied: std::cell::RefCell<Vec<String>>, // each reply's body
     }
     impl Forge for FakeForge {
         fn preflight(&self) -> Result<String> {
@@ -1916,7 +1975,8 @@ mod tests {
             })
         }
         fn review_state(&self, _: i64, _: &str) -> Result<ReviewState> {
-            unimplemented!()
+            let thread = domain::ReviewThread { id: "t1".into(), path: None, line: None, author: Some("Robin".into()), body: "finding".into(), resolved: false, tail: vec![] };
+            Ok(ReviewState { open_threads: 1, total_threads: 1, threads: vec![thread], floating_notes: vec![], notes: 1 })
         }
         fn rebase(&self, _: i64) -> Result<()> {
             Ok(())
@@ -1949,7 +2009,8 @@ mod tests {
         fn retry_ci(&self, _: i64) -> Result<()> {
             Ok(())
         }
-        fn reply(&self, _: i64, _: &str, _: &str, _: bool) -> Result<()> {
+        fn reply(&self, _: i64, _: &str, body: &str, _: bool) -> Result<()> {
+            self.replied.borrow_mut().push(body.into());
             Ok(())
         }
         fn fetch_ref(&self, iid: i64) -> String {
@@ -2201,6 +2262,37 @@ mod tests {
         let refused = edit_ticket(&db, &tracker, &TicketKey("PROJ-1".into()), "new text", Some(&amend), None).unwrap_err();
         assert!(refused.to_string().contains("--not-ready"), "{refused}");
         assert!(db.events_of(EventKind::TicketAmended).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sailors_reply_is_prefixed_by_its_disposition_and_names_the_threads_opener() {
+        let forge = FakeForge::default();
+        let reply = |disposition: Option<&str>, deferred_to: Option<&str>, body: &str| wire::ReplyCmd {
+            iid: 7,
+            thread: "t1".into(),
+            body: body.into(),
+            resolve: true,
+            disposition: disposition.map(Into::into),
+            deferred_to: deferred_to.map(Into::into),
+            cog: Some("sailor:PROJ-1".into()),
+        };
+        let recorded = reply_review(&forge, &reply(Some("refuted"), None, "src/a.rs:L12 already checks it"), "me").unwrap();
+        assert_eq!(recorded, [(("t1".to_string(), domain::OutcomeBucket::Disposition(domain::Disposition::Refuted)), Some("Robin".to_string()))]);
+        reply_review(&forge, &reply(Some("fixed"), None, "fixed in 1a2b3c, the test now covers it"), "me").unwrap();
+        reply_review(&forge, &reply(Some("deferred"), Some("PROJ-9"), "out of this ticket's scope"), "me").unwrap();
+        reply_review(&forge, &reply(Some("blocked"), None, "Which owner decides X?"), "me").unwrap();
+        assert!(reply_review(&forge, &reply(None, None, "thanks"), "me").unwrap().is_empty(), "a plain reply records nothing");
+        assert_eq!(
+            forge.replied.borrow().as_slice(),
+            [
+                "rejected-with-reason: src/a.rs:L12 already checks it",
+                "fixed in 1a2b3c, the test now covers it",
+                "deferred-to-ticket: PROJ-9 — out of this ticket's scope",
+                "Which owner decides X?",
+                "thanks",
+            ],
+            "the contract's prefix, never doubled; a blocked thread keeps its question"
+        );
     }
 
     #[test]
@@ -2750,7 +2842,7 @@ mod tests {
         let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         our_ship(&db, "PROJ-1", 7);
-        let post = |iid, approve| wire::ReviewPostCmd { iid, body: "clean".into(), approve, thread: false, request_changes: false, unapprove: false };
+        let post = |iid, approve| wire::ReviewPostCmd { iid, body: "clean".into(), approve, thread: false, request_changes: false, unapprove: false, severity: None, findings: vec![], cog: None };
         let e = post_review(&db, &FakeForge::default(), &post(7, true)).unwrap_err().to_string();
         assert!(e.contains("never approves our own"), "{e}");
         post_review(&db, &FakeForge::default(), &post(7, false)).unwrap();
@@ -2761,7 +2853,7 @@ mod tests {
         let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         our_ship(&db, "PROJ-1", 7);
-        let refuse = |iid| wire::ReviewPostCmd { iid, body: "refused: x".into(), approve: false, thread: false, request_changes: true, unapprove: false };
+        let refuse = |iid| wire::ReviewPostCmd { iid, body: "refused: x".into(), approve: false, thread: false, request_changes: true, unapprove: false, severity: None, findings: vec![], cog: None };
         let forge = FakeForge::default();
         let e = post_review(&db, &forge, &refuse(7)).unwrap_err().to_string();
         assert!(e.contains("nor requests changes"), "{e}");
@@ -2775,7 +2867,7 @@ mod tests {
         let db = SqliteLedger::in_memory().unwrap();
         sync::sync_board(&db, &FakeTracker::new(vec![tt("PROJ-1", TicketStatus::InProgress)]), "now").unwrap();
         our_ship(&db, "PROJ-1", 7);
-        let revoke = |iid| wire::ReviewPostCmd { iid, body: "Approval withdrawn: x".into(), approve: false, thread: false, request_changes: false, unapprove: true };
+        let revoke = |iid| wire::ReviewPostCmd { iid, body: "Approval withdrawn: x".into(), approve: false, thread: false, request_changes: false, unapprove: true, severity: None, findings: vec![], cog: None };
         let forge = FakeForge::default();
         assert!(post_review(&db, &forge, &revoke(7)).is_err(), "ours carries no approval of the fleet's");
         post_review(&db, &forge, &revoke(77)).unwrap();

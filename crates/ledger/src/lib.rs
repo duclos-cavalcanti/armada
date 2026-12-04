@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use domain::ports::{
-    AmendmentRepo, CaseRepo, ConvoyRepo, EventLog, InspectionRepo, Ledger, LookoutRepo, MemoryRepo, OrderRepo, ProposalRepo, ReportRepo,
+    AmendmentRepo, CaseRepo, ConvoyRepo, EventLog, InspectionRepo, Ledger, LookoutRepo, MemoryRepo, OrderRepo, OutcomeRepo, ProposalRepo, ReportRepo,
     SessionRepo, ShipRepo, TicketRepo,
 };
 use domain::*;
@@ -311,6 +311,9 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE ship_snapshots ADD COLUMN head_changed_at TEXT;",
     // v21: every convoy with a goal is navigated; the flag goes.
     "ALTER TABLE convoys DROP COLUMN navigation;",
+    // v22: the review loop's outcomes (findings, dispositions) — a new table, so schema.sql's
+    // CREATE TABLE IF NOT EXISTS adds it; the step only marks the version.
+    "SELECT 1;",
 ];
 
 /// The ledger's schema version (SQLite `user_version`): one past its last migration.
@@ -2477,6 +2480,22 @@ fn row_to_amendment(r: &rusqlite::Row) -> rusqlite::Result<Amendment> {
         outcome,
         reason: r.get("reason")?,
     })
+}
+
+impl OutcomeRepo for SqliteLedger {
+    fn record_outcome(&self, o: &domain::Outcome) -> Result<()> {
+        let (kind, bucket) = match o.bucket {
+            domain::OutcomeBucket::Finding(s) => ("finding", s.as_str()),
+            domain::OutcomeBucket::Disposition(d) => ("disposition", d.as_str()),
+        };
+        self.conn.execute(
+            "INSERT INTO outcomes(session_id, iid, thread, kind, bucket, reviewer, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(iid, thread, kind) DO UPDATE SET session_id = excluded.session_id, bucket = excluded.bucket,
+               reviewer = excluded.reviewer, created_at = excluded.created_at",
+            params![o.session.0, o.iid, o.thread, kind, bucket, o.reviewer, o.at],
+        )?;
+        Ok(())
+    }
 }
 
 impl AmendmentRepo for SqliteLedger {

@@ -108,8 +108,8 @@ Then classify each proven finding — the first that fires wins:
    - **Fix the class.** A finding is one sighting of a mistake. Name the mistake (the wrong
      claim, assumption or shape), search your whole diff for it, and fix every instance now: the
      reply lists each site. Fix only the sighting, and the next round finds the rest one by one.
-6. **Asks nothing** (a verdict, a pass, an acknowledgement): reply with the disposition and
-   resolve it now.
+6. **Asks nothing** (a verdict, a pass, an acknowledgement): reply with the disposition
+   (`--disposition already_satisfied`: nothing to change) and resolve it now.
 
 **Your settled amendments first.** `fleetc amendments` lists your asks. For each one settled
 since its threads were last answered: **applied** → quote the new lines from `fleetc ticket
@@ -146,13 +146,26 @@ Only once every thread is settled (Step 1) and every fix is in the worktree: com
 bullet per thread: its file:line and ask). If it's already proposed (`fleetc proposal` lists
 it), add this round's bullets to it — `fleetc ticket edit <KEY> --body -`, starting from
 `fleetc ticket <KEY>`, since it replaces the description whole. Otherwise propose it with
-`/fleet-propose`. Then reply on each deferred thread "Deferred to <KEY>: <a nit | not a defect,
-and the MR is approved>." and resolve it.
+`/fleet-propose`. Then reply on each deferred thread with `--disposition deferred --deferred-to
+<KEY>` and "<a nit | not a defect, and the MR is approved>.", and resolve it.
+
+Every reply that settles a thread says how, by **exactly one** disposition (the fleet's shared
+reviewer-precision contract): fleetd writes its prefix (`fixed`, `rejected-with-reason:`,
+`deferred-to-ticket: <KEY>`) on the reply and records it against the thread's opener.
+
+| You… | `--disposition` |
+|---|---|
+| pushed a code, test or doc change for it | `fixed` (name the commit and how you verified it) |
+| proved it already holds at HEAD, an earlier commit fixed it, or another thread duplicates it | `already_satisfied` |
+| proved it wrong against the code, docs or CI | `refuted` (cite the file and line) |
+| declined an uncodified preference no repo rule enforces (never correctness, security, data integrity, error handling or a test gap) | `declined` |
+| sent it to a follow-up ticket: the nits' ticket, a proposal, or an amendment to another ticket | `deferred`, with `--deferred-to <KEY>` |
+| can't settle it without a ruling: an escalation, or a pending amendment | `blocked` (leave it open, its one question in the reply) |
 
 For each other thread you handled (a push-back cites its evidence):
 
 ```bash
-fleetc reply --thread <id> --resolve --body - <<'EOF'
+fleetc reply --thread <id> --resolve --disposition <one of the above> --body - <<'EOF'
 <what you changed and why, and every site of the class — or, for "right problem, wrong
 remedy", the diagnosis you accepted and the fix you chose instead>
 EOF

@@ -175,6 +175,15 @@ pub struct ReviewPostCmd {
     /// Request changes with the comment: the forge holds the MR's merge until they're lifted.
     #[serde(default)]
     pub request_changes: bool,
+    /// A finding's severity (`must_fix` | `should_fix` | `nit` | `held`), on a `thread`.
+    #[serde(default)]
+    pub severity: Option<String>,
+    /// A summary's finding counts by severity, on an ally's one comment.
+    #[serde(default)]
+    pub findings: Vec<(String, u32)>,
+    /// The posting cog's session (`FLEET_COG` + its ticket or ship), which fleetd records the outcome under.
+    #[serde(default)]
+    pub cog: Option<String>,
     /// Withdraw the fleet's approval with the comment (nothing to do if it hadn't approved).
     #[serde(default)]
     pub unapprove: bool,
@@ -188,6 +197,15 @@ pub struct ReplyCmd {
     pub body: String,
     #[serde(default)]
     pub resolve: bool,
+    /// How the reply settles the thread (`fixed` | `already_satisfied` | `refuted` | `declined` |
+    /// `blocked` | `deferred`): fleetd prefixes the reply and records it.
+    #[serde(default)]
+    pub disposition: Option<String>,
+    /// The follow-up ticket of a `deferred` disposition, named in its prefix.
+    #[serde(default)]
+    pub deferred_to: Option<String>,
+    #[serde(default)]
+    pub cog: Option<String>,
 }
 
 /// Re-request a review from a reviewer holding a change request (`POST /rereview`, `fleetc rereview`).

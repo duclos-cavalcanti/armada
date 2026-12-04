@@ -83,17 +83,17 @@ Don't invent problems. A category with nothing in it gets one line saying so.
 - **Ours**: each must-fix and should-fix as its own thread, which its worker answers and
   resolves; then one summary comment with the verdict and the nits:
   ```bash
-  fleetc review-post --thread --body - <<'EOF'
+  fleetc review-post --thread --severity must_fix|should_fix --body - <<'EOF'
   <one finding>
   EOF
-  fleetc review-post --body - <<'EOF'
+  fleetc review-post --findings nit=<n> --body - <<'EOF'
   VERDICT: clean | changes
   <nits, or "no nits">
   EOF
   ```
 - **An ally's**: one summary comment, the verdict and every finding, most severe first:
   ```bash
-  fleetc review-post --body - <<'EOF'
+  fleetc review-post --findings must_fix=<n>,should_fix=<n>,nit=<n> --body - <<'EOF'
   VERDICT: clean | changes
   <findings>
   EOF

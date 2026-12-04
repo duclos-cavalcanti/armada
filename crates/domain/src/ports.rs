@@ -233,6 +233,11 @@ pub trait AmendmentRepo {
     fn settle_amendment(&self, id: &AmendmentId, outcome: AmendmentOutcome, reason: &str, at: &str) -> Result<()>;
 }
 
+pub trait OutcomeRepo {
+    /// Record one outcome on its thread; a later one of the same kind on that thread replaces it.
+    fn record_outcome(&self, o: &crate::Outcome) -> Result<()>;
+}
+
 pub trait EventLog {
     /// Append one change-log entry; returns the assigned `seq`.
     fn append(
@@ -266,6 +271,7 @@ pub trait Ledger:
     + MemoryRepo
     + ProposalRepo
     + AmendmentRepo
+    + OutcomeRepo
     + EventLog
 {
     fn setting_get(&self, key: &str) -> Result<Option<String>>;
@@ -324,9 +330,9 @@ pub trait Forge {
     /// Post one review comment on the MR, then approve it when `approve` (the comment stands even
     /// if the forge refuses the approval, e.g. on your own MR).
     fn post_review(&self, iid: i64, body: &str, approve: bool) -> Result<()>;
-    /// Open one resolvable review thread on the MR (a finding its author must answer and resolve).
-    /// A forge without top-level threads refuses.
-    fn post_thread(&self, iid: i64, _body: &str) -> Result<()> {
+    /// Open one resolvable review thread on the MR (a finding its author must answer and resolve),
+    /// returning its thread id. A forge without top-level threads refuses.
+    fn post_thread(&self, iid: i64, _body: &str) -> Result<String> {
         anyhow::bail!("!{iid}: this forge has no top-level review threads")
     }
     /// Post one review comment on the MR and request changes on it, as the fleet's user: where the

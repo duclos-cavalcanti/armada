@@ -1738,7 +1738,9 @@ fn launch_sailor<H: SessionHost, F: Forge + ?Sized>(
     let brief = brief.as_deref();
 
     let snap = fresh_snapshot(ledger, forge, &ship)?;
-    ShipRepo::set_swept(ledger, &ship.id, Some(&ship_fingerprint(&snap, has_open_blocker(ledger, &tkey)?, settled_amendments(ledger, &tkey)?)))?;
+    let fingerprint = ship_fingerprint(&snap, has_open_blocker(ledger, &tkey)?, settled_amendments(ledger, &tkey)?);
+    let changed = ship.swept.as_deref() != Some(fingerprint.as_str());
+    ShipRepo::set_swept(ledger, &ship.id, Some(&fingerprint))?;
     ShipRepo::count_round(ledger, &ship.id)?;
 
     let worktree = OrderRepo::get(ledger, &tkey)?
@@ -1779,7 +1781,7 @@ fn launch_sailor<H: SessionHost, F: Forge + ?Sized>(
         EventKind::SessionStarted,
         EntityKind::Session,
         &session_id.0.to_string(),
-        &serde_json::json!({ "ticket": ticket, "kind": "sailor" }),
+        &serde_json::json!({ "ticket": ticket, "kind": "sailor", "changed": changed }),
     )?;
     Ok(Some(session_id))
 }
@@ -1991,7 +1993,7 @@ fn launch_cmd(kind: &str, launch: Launch, effort: Option<Effort>) -> String {
 /// (as a captain's convoy rides in `FLEET_CONVOY`), so the cog never infers it from its branch.
 /// The key is `<PREFIX>-<n>`-validated on the way in, so it is shell-safe here.
 fn ticket_launch_cmd(kind: &str, ticket: &str, launch: Launch, effort: Option<Effort>) -> String {
-    format!("FLEET_TICKET={ticket} {}", launch_cmd(kind, launch, effort))
+    format!("FLEET_COG={kind} FLEET_TICKET={ticket} {}", launch_cmd(kind, launch, effort))
 }
 
 /// Mint a fresh harness session id — a v4 UUID fleetd hands to `claude --session-id` so the
@@ -3052,7 +3054,7 @@ mod tests {
         assert_eq!(name, "worker-PROJ-1");
         assert_eq!(cwd, "/wt/PROJ-1");
         assert!(
-            cmd.starts_with("FLEET_TICKET=PROJ-1 claude --session-id ") && cmd.ends_with(" --agent worker"),
+            cmd.starts_with("FLEET_COG=worker FLEET_TICKET=PROJ-1 claude --session-id ") && cmd.ends_with(" --agent worker"),
             "cmd was: {cmd}"
         );
         // a SessionStarted CDC event was emitted for the ticket.
@@ -3668,7 +3670,7 @@ mod tests {
         let (name, cwd, cmd) = &spawned[0];
         assert_eq!((name.as_str(), cwd.as_str()), ("sailor-PROJ-1", "/wt/PROJ-1"));
         assert!(
-            cmd.starts_with("FLEET_TICKET=PROJ-1 claude --session-id ") && cmd.ends_with(" --agent sailor"),
+            cmd.starts_with("FLEET_COG=sailor FLEET_TICKET=PROJ-1 claude --session-id ") && cmd.ends_with(" --agent sailor"),
             "cmd was: {cmd}"
         );
         // the fresh poll was written to the ledger (pipeline now Failed, head_sha advanced).
@@ -4239,7 +4241,7 @@ mod tests {
         // the tmux was relaunched in place (same session name, same worktree).
         assert_eq!(
             host.spawned.borrow().as_slice(),
-            &[("worker-PROJ-1".to_string(), "/wt".to_string(), "FLEET_TICKET=PROJ-1 claude --agent worker".to_string())]
+            &[("worker-PROJ-1".to_string(), "/wt".to_string(), "FLEET_COG=worker FLEET_TICKET=PROJ-1 claude --agent worker".to_string())]
         );
         // the session row stays LIVE — the cog resumes from its status drop.
         let sessions = SessionRepo::for_ticket(&db, &TicketKey("PROJ-1".into())).unwrap();

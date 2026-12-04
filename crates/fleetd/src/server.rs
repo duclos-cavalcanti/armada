@@ -91,7 +91,7 @@ fn handle(
     let request = read_request(stream)?;
     let (method, path) = parse_request_line(&request);
     let (method, path) = (method.as_deref(), path.as_deref());
-    let response = match off_loop_route(method, path, &request, snapshot, deployment, reader) {
+    let response = match off_loop_route(method, path, &request, snapshot, deployment, reader, cmds) {
         Some(answer) => answer,
         None => busy(pulse, STALLED).unwrap_or_else(|| loop_route(method, path, &request, cmds, deployment, reader)),
     };
@@ -108,6 +108,7 @@ fn off_loop_route(
     snapshot: &Snapshot,
     deployment: &Deployment,
     reader: &Reader,
+    cmds: &Sender<Command>,
 ) -> Option<String> {
     Some(match (method, path) {
         (Some("GET"), Some(p)) if p.starts_with("/context?convoy=") => handle_convoy_view(reader, p),
@@ -131,8 +132,8 @@ fn off_loop_route(
         (Some("GET"), Some(p)) if p.starts_with("/diff?") => handle_diff(reader, p),
         (Some("GET"), Some(p)) if p.starts_with("/ticket?") => handle_ticket_view(reader, p),
         (Some("POST"), Some("/ticket-search")) => handle_ticket_search(request, reader),
-        (Some("POST"), Some("/review-post")) => handle_review_post(request, reader),
-        (Some("POST"), Some("/reply")) => handle_reply(request, reader),
+        (Some("POST"), Some("/review-post")) => handle_review_post(request, reader, cmds),
+        (Some("POST"), Some("/reply")) => handle_reply(request, reader, cmds),
         (Some("POST"), Some("/rereview")) => handle_rereview(request, reader),
         (Some("POST"), Some(p)) if p.starts_with("/rebase") => handle_rebase(reader, p),
         (Some("POST"), Some(p)) if p.starts_with("/retry-ci?") => handle_retry_ci(reader, deployment.ci_retries, p),
@@ -468,7 +469,7 @@ fn query<'a>(path: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// `POST /review-post` — post one review comment on an MR, approving it when asked.
-fn handle_review_post(request: &str, reader: &Reader) -> String {
+fn handle_review_post(request: &str, reader: &Reader, cmds: &Sender<Command>) -> String {
     let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
     let cmd: wire::ReviewPostCmd = match serde_json::from_str(body) {
         Ok(d) => d,
@@ -477,7 +478,13 @@ fn handle_review_post(request: &str, reader: &Reader) -> String {
     if cmd.body.trim().is_empty() {
         return http_response("400 Bad Request", "text/plain", "a review needs a body");
     }
-    said(reader.ledger().and_then(|l| crate::scheduler::post_review(&l, &*reader.forge, &cmd)).map(|()| "posted".into()))
+    said(reader.ledger().and_then(|l| crate::scheduler::post_review(&l, &*reader.forge, &cmd)).map(|outcomes| {
+        if let Some(cog) = cmd.cog.clone().filter(|_| !outcomes.is_empty()) {
+            let outcomes = outcomes.into_iter().map(|o| (o, None)).collect();
+            let _ = cmds.send(Command::RecordOutcomes { cog, iid: cmd.iid, outcomes });
+        }
+        "posted".into()
+    }))
 }
 
 /// `POST /rereview` — re-request a review from a reviewer holding a change request.
@@ -497,7 +504,7 @@ fn handle_rereview(request: &str, reader: &Reader) -> String {
 }
 
 /// `POST /reply` — answer one review thread, resolving it when asked.
-fn handle_reply(request: &str, reader: &Reader) -> String {
+fn handle_reply(request: &str, reader: &Reader, cmds: &Sender<Command>) -> String {
     let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
     let cmd: wire::ReplyCmd = match serde_json::from_str(body) {
         Ok(d) => d,
@@ -506,7 +513,13 @@ fn handle_reply(request: &str, reader: &Reader) -> String {
     if cmd.thread.trim().is_empty() || cmd.body.trim().is_empty() {
         return http_response("400 Bad Request", "text/plain", "a reply needs a thread and a body");
     }
-    said(reader.forge.reply(cmd.iid, &cmd.thread, &cmd.body, cmd.resolve).map(|()| "replied".into()))
+    let pilot = reader.ledger().ok().and_then(|l| l.get_by_iid(cmd.iid).ok().flatten()).map(|s| s.pilot).unwrap_or_default();
+    said(crate::scheduler::reply_review(&*reader.forge, &cmd, &pilot).map(|outcomes| {
+        if let Some(cog) = cmd.cog.clone().filter(|_| !outcomes.is_empty()) {
+            let _ = cmds.send(Command::RecordOutcomes { cog, iid: cmd.iid, outcomes });
+        }
+        "replied".into()
+    }))
 }
 
 /// `GET /ci?iid=N` — the MR's CI: status + every failed job with its log tail.
@@ -1347,7 +1360,8 @@ mod tests {
         drop(SqliteLedger::open(&ledger).unwrap());
         let (snapshot, reader) = (Arc::new(Mutex::new(vec![])), reader(&ledger));
         let deployment = Deployment { project: "/wt/project".into(), default_branch: "origin/main".into(), stacks: true, provider_env: Default::default(), ci_retries: 1 };
-        let route = |method, path: &str| off_loop_route(Some(method), Some(path), "", &snapshot, &deployment, &reader);
+        let (cmds, _writer) = std::sync::mpsc::channel();
+        let route = |method, path: &str| off_loop_route(Some(method), Some(path), "", &snapshot, &deployment, &reader, &cmds);
 
         let packet = route("GET", "/packet?ticket=PROJ-1").unwrap();
         assert!(packet.starts_with("HTTP/1.1 200") && packet.contains(r#""order":null"#), "no scheduler needed: {packet}");
@@ -1455,7 +1469,8 @@ mod tests {
         drop(db);
         let reader = Reader { tracker: Box::new(crate::filesystem::FsTracker::new(&tickets, "PROJ", "me")), ..reader(&ledger) };
         let (snapshot, deployment) = (Arc::new(Mutex::new(vec![])), Deployment { project: "/p".into(), default_branch: "origin/main".into(), stacks: true, provider_env: Default::default(), ci_retries: 1 });
-        let search = |body: &str| off_loop_route(Some("POST"), Some("/ticket-search"), &format!("POST /ticket-search HTTP/1.1\r\n\r\n{body}"), &snapshot, &deployment, &reader).unwrap();
+        let (cmds, _writer) = std::sync::mpsc::channel();
+        let search = |body: &str| off_loop_route(Some("POST"), Some("/ticket-search"), &format!("POST /ticket-search HTTP/1.1\r\n\r\n{body}"), &snapshot, &deployment, &reader, &cmds).unwrap();
         let both = search(r#"{"terms":["audit","rustsec"]}"#);
         assert!(both.contains("PROJ-1") && both.contains("PROJ-2"), "{both}");
         let tender = search(r#"{"terms":["audit","rustsec"],"convoy":"PROJ-100"}"#);
@@ -1587,6 +1602,7 @@ mod tests {
                     | Command::EditTicket { reply, .. }
                     | Command::SetEpic { reply, .. } => { let _ = reply.send(Ok(())); }
                     Command::Arm { reply, .. } | Command::Moor { reply, .. } => { let _ = reply.send(Ok(())); }
+                    Command::RecordOutcomes { .. } => {}
                 }
             }
         });
@@ -1648,6 +1664,7 @@ mod tests {
                     | Command::EditTicket { reply, .. }
                     | Command::SetEpic { reply, .. } => { let _ = reply.send(Ok(())); }
                     Command::Arm { reply, .. } | Command::Moor { reply, .. } => { let _ = reply.send(Ok(())); }
+                    Command::RecordOutcomes { .. } => {}
                 }
             }
         });

@@ -56,12 +56,12 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc plan                       (fleetd's latest reconcile plan — the parity lens)\n  \
      fleetc transcript --cog <kind> [--ticket <KEY-N>|--convoy <KEY>] [--open]   (resolve a cog's transcript)\n  \
      fleetc review   [--iid <N>]       (an MR's fresh review surface: open threads + floating notes)\n  \
-     fleetc reply    [--iid <N>] --thread <id> --body <text|-> [--resolve]   (answer a review thread)\n  \
+     fleetc reply    [--iid <N>] --thread <id> --body <text|-> [--resolve] [--disposition <fixed|already_satisfied|refuted|declined|blocked|deferred> [--deferred-to <KEY-N>]]   (answer a review thread; a sailor says how it settled it, and fleetd prefixes the reply and records it)\n  \
      fleetc rereview [--iid <N>] --user <username>   (re-request the review of a reviewer holding a change request; else nothing)\n  \
      fleetc ship     [--iid <N>]       (one MR, ours or an ally's: ship + snapshot + fetch ref, as JSON)\n  \
      fleetc crossings [--iid <N>] [--brief]   (the MR beside our open tickets: shared paths + folders, and each ticket's text unless --brief, as JSON)\n  \
      fleetc diff     --iid <N> --path <file>   (one MR's diff of one file)\n  \
-     fleetc review-post [--iid <N>] --body <text|-> [--approve | --unapprove | --thread | --request-changes]   (post one review comment, approving if clean, withdrawing that approval, or requesting changes on a refused match; or open one review thread)\n  \
+     fleetc review-post [--iid <N>] --body <text|-> [--approve | --unapprove | --thread --severity <must_fix|should_fix|nit|held> | --request-changes] [--findings <sev>=<n>,…]   (post one review comment, approving if clean, withdrawing that approval, or requesting changes on a refused match; or open one review thread, one finding; --findings: a summary's counts)\n  \
      fleetc rebase   [--iid <N>]       (server-side rebase an MR)\n  \
      fleetc ci       [--iid <N>] [--job <name>]   (the MR's CI: status + each failed job's log excerpt, as JSON; --job: is that job's failure fleet-wide — the same job on up to 15 other open red MRs, newest first, stopping at 2 that fail it too, each with its first failure line)\n  \
      fleetc retry-ci [--iid <N>]       (re-run the MR's failed CI jobs)\n  \
@@ -1279,7 +1279,7 @@ fn rereview(args: &[String]) -> Result<()> {
 /// `fleetc reply --iid <N> --thread <id> --body <text|-> [--resolve]` — answer one review thread
 /// (`--body -` reads stdin), resolving it once its ask is addressed.
 fn reply(args: &[String]) -> Result<()> {
-    let (mut iid, mut thread, mut body, mut resolve) = (None, None, None, false);
+    let (mut iid, mut thread, mut body, mut resolve, mut disposition, mut deferred_to) = (None, None, None, false, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut take = || it.next().cloned().ok_or_else(|| anyhow!("{flag} needs a value"));
@@ -1288,8 +1288,19 @@ fn reply(args: &[String]) -> Result<()> {
             "--thread" => thread = Some(take()?),
             "--body" => body = Some(take()?),
             "--resolve" => resolve = true,
+            "--disposition" => disposition = Some(take()?),
+            "--deferred-to" => deferred_to = Some(ticket_key(&take()?, "reply --deferred-to")?),
             other => bail!("unknown flag: {other}"),
         }
+    }
+    if let Some(d) = &disposition {
+        let names = domain::Disposition::ALL.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(" | ");
+        let d = domain::Disposition::parse(d).ok_or_else(|| anyhow!("--disposition {d:?}: one of {names}"))?;
+        anyhow::ensure!((d == domain::Disposition::Deferred) == deferred_to.is_some(), "--deferred-to <KEY> goes with --disposition deferred, and only with it");
+    }
+    let cog = outcome_cog();
+    if cog.as_deref().is_some_and(|c| c.starts_with("sailor:")) && resolve && disposition.is_none() {
+        bail!("a sailor's resolving reply says how it settled the thread: --disposition fixed | already_satisfied | refuted | declined | blocked | deferred");
     }
     let body = body_text(body.ok_or_else(|| anyhow!("--body required"))?)?;
     post_and_print("/reply", &wire::ReplyCmd {
@@ -1297,7 +1308,31 @@ fn reply(args: &[String]) -> Result<()> {
         thread: thread.ok_or_else(|| anyhow!("--thread required"))?,
         body,
         resolve,
+        disposition,
+        deferred_to,
+        cog,
     })
+}
+
+/// The review-loop cog posting, as fleetd records its outcomes: `lookout:<iid>` (`FLEET_SHIP`) or
+/// `sailor:<ticket>` (`FLEET_TICKET`, a sailor's — a worker's own replies aren't dispositions).
+fn outcome_cog() -> Option<String> {
+    if let Some(iid) = own("FLEET_SHIP") {
+        return Some(format!("lookout:{iid}"));
+    }
+    let ticket = own("FLEET_TICKET")?;
+    (own("FLEET_COG").as_deref() == Some("sailor")).then(|| format!("sailor:{ticket}"))
+}
+
+fn findings_counts(spec: &str) -> Result<Vec<(String, u32)>> {
+    spec.split(',')
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| {
+            let (sev, n) = p.split_once('=').ok_or_else(|| anyhow!("--findings {p:?}: severity=count"))?;
+            let sev = domain::Severity::parse(sev.trim()).ok_or_else(|| anyhow!("--findings {sev:?}: must_fix | should_fix | nit | held"))?;
+            Ok((sev.as_str().to_string(), n.trim().parse().map_err(|_| anyhow!("--findings {p:?}: a count"))?))
+        })
+        .collect()
 }
 
 /// `fleetc export <file>` — snapshot the project's ledger (its state: tickets, ships, orders,
@@ -1460,6 +1495,7 @@ fn diff(args: &[String]) -> Result<()> {
 /// approval, or request changes on it, when asked; or open it as one resolvable thread.
 fn review_post(args: &[String]) -> Result<()> {
     let (mut iid, mut body, mut approve, mut unapprove, mut thread, mut request_changes) = (None, None, false, false, false, false);
+    let (mut severity, mut findings) = (None, Vec::new());
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut take = || it.next().cloned().ok_or_else(|| anyhow!("{flag} needs a value"));
@@ -1470,15 +1506,22 @@ fn review_post(args: &[String]) -> Result<()> {
             "--unapprove" => unapprove = true,
             "--thread" => thread = true,
             "--request-changes" => request_changes = true,
+            "--severity" => {
+                let v = take()?;
+                severity = Some(domain::Severity::parse(&v).ok_or_else(|| anyhow!("--severity {v:?}: must_fix | should_fix | nit | held"))?.as_str().to_string());
+            }
+            "--findings" => findings = findings_counts(&take()?)?,
             other => bail!("unknown flag: {other}"),
         }
     }
+    anyhow::ensure!(severity.is_none() || thread, "--severity goes on one finding's --thread");
+    let cog = outcome_cog();
     anyhow::ensure!(
         [approve, unapprove, thread, request_changes].iter().filter(|&&f| f).count() <= 1,
         "--approve, --unapprove, --thread and --request-changes don't mix: one verdict per post"
     );
     let body = body_text(body.ok_or_else(|| anyhow!("--body required"))?)?;
-    let cmd = wire::ReviewPostCmd { iid: iid_or_own(iid, "review-post")?, body, approve, thread, request_changes, unapprove };
+    let cmd = wire::ReviewPostCmd { iid: iid_or_own(iid, "review-post")?, body, approve, thread, request_changes, unapprove, severity, findings, cog };
     post_and_print("/review-post", &cmd)
 }
 
