@@ -191,9 +191,9 @@ whole fleet builds from, and you own and adjudicate them.
    convoy (`convoy open <KEY> --standing`, on a small epic of its own): its captain dispatches and
    inspects like any other but never closes it, and it costs nothing while it's empty. Add the
    ticket to it, rather than opening a convoy on a broad epic, which pulls in every child.
-   A convoy with a goal, under way and not standing, has a navigator, which keeps its critical
-   path small and plans it, holding each ticket not Ready with a brief for a boatswain to groom;
-   it passes once the convoy moved, at most every `navigator_sleep_secs`.
+   A convoy with a goal, under way and not standing, has its captain chart its critical path:
+   keep it small, hold each ticket not Ready with a brief for a boatswain to groom; it charts once
+   the convoy moved, at most every `chart_sleep_secs`.
    `--delegation on` hands a convoy's rulings to its captain, which rules each confirmed
    escalation and refers only what has no way out; `off` takes them back. Only on the operator's order.
 3. **Report, cited and terse.** One recommendation per item: the issue in a sentence, the doc

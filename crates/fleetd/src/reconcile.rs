@@ -57,9 +57,7 @@ pub enum Action {
     ReviewWake { ticket: String },             // a worker in review: a lookout reviewed its head → resume it with the review
     StandDown { ticket: String, kind: String }, // dead COLD session (sailor) → end it; re-spawn on change. A boatswain too
     LaunchCaptain { convoy: String },          // active convoy with a pass of work + no live captain → launch
-    StandDownCaptain { convoy: String },       // captain finished its pass / convoy gone → end its session
-    LaunchNavigator { convoy: String },
-    StandDownNavigator { convoy: String },
+    StandDownCaptain { convoy: String, charted: bool }, // captain finished its pass / convoy gone → end its session; a `done` pass that held the chart job records the chart
     LaunchSailor { ticket: String },           // open ship changed since last sweep → launch a sailor
     Cede { ticket: String },
     Capped { ticket: String, rulings: u64 },   // a sailor due, but the ticket needed max_rulings rulings → anchor + escalate it
@@ -72,7 +70,7 @@ pub enum Action {
 /// liveness). Pure (reads only). `cogs` carry liveness for the heal/terminal checks; `stacks` is
 /// the forge's capability (`Forge::stacks`) — without it, no STACKED spawn and no BLOCK.
 pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -> Result<Vec<Action>> {
-    let &LinePolicy { captain_sleep_secs, navigator_sleep_secs, boatswains, lookouts, self_lookouts, review_settle_secs, max_rulings, .. } = &levers.policy;
+    let &LinePolicy { captain_sleep_secs, chart_sleep_secs, boatswains, lookouts, self_lookouts, review_settle_secs, max_rulings, .. } = &levers.policy;
     let mut actions = Vec::new();
 
     // DISPATCH — iterate the order queue (intent). Spawn a CLEAN (all blockers terminal) ticket OR
@@ -313,7 +311,8 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
         let convoy_active = active.iter().any(|c| &c.key == convoy);
         let done = ReportRepo::latest(ledger, &cog.session.id)?.is_some_and(|r| r.state.is_done());
         if cog.session.anchored_at.is_none() && (done || cog.liveness == Liveness::Dead || !convoy_active) {
-            actions.push(Action::StandDownCaptain { convoy: convoy.0.clone() });
+            let charted = done && active.iter().find(|c| &c.key == convoy).map(|c| chart_due_at(ledger, c, &cog.session.created_at, chart_sleep_secs)).transpose()?.unwrap_or(false);
+            actions.push(Action::StandDownCaptain { convoy: convoy.0.clone(), charted });
             stood_down.push(convoy);
         }
     }
@@ -336,45 +335,10 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
         let finished = ledger.last_captain_finish(&convoy.key)?;
         let launched = ledger.last_captain_launch(&convoy.key)?;
         let due = has_urgent_work(ledger, convoy, launched.as_deref())?
+            || chart_due(ledger, convoy, chart_sleep_secs)?
             || (rested(finished.as_deref(), captain_sleep_secs) && has_paced_work(ledger, convoy, &armada, stacks, &held_paths)?);
         if !has_live_captain && due {
             actions.push(Action::LaunchCaptain { convoy: convoy.key.0.clone() });
-        }
-    }
-
-    // NAVIGATOR — every convoy with a goal, under way and not standing, gets one: a pass over its
-    // critical path once the convoy moved since its last finish (`convoy_changed_since`), and has
-    // rested `navigator_sleep_secs` since. STAND DOWN one that reported `done`, died, or whose convoy
-    // is no longer navigable; an escalated one waits in its pane. An operator anchor holds it.
-    let navigable = |c: &domain::Convoy| c.goal.is_some() && c.anchored_at.is_none() && !c.standing;
-    let mut charted = Vec::new();
-    for cog in cogs {
-        if cog.session.kind != CrewKind::Navigator || cog.session.ended_at.is_some() {
-            continue;
-        }
-        let Some(convoy) = &cog.session.convoy else { continue };
-        let navigated = active.iter().any(|c| &c.key == convoy && navigable(c));
-        let done = ReportRepo::latest(ledger, &cog.session.id)?.is_some_and(|r| r.state.is_done());
-        if cog.session.anchored_at.is_none() && (done || cog.liveness == Liveness::Dead || !navigated) {
-            actions.push(Action::StandDownNavigator { convoy: convoy.0.clone() });
-            charted.push(convoy);
-        }
-    }
-    for convoy in active.iter().filter(|c| navigable(c)) {
-        let live = charted.contains(&&convoy.key)
-            || cogs.iter().any(|c| {
-                c.session.kind == CrewKind::Navigator
-                    && c.session.ended_at.is_none()
-                    && c.liveness != Liveness::Dead
-                    && c.session.convoy.as_ref() == Some(&convoy.key)
-            });
-        let finished = ledger.last_navigator_finish(&convoy.key)?;
-        let moved = match finished.as_deref() {
-            Some(at) => ledger.convoy_changed_since(&convoy.key, at)?,
-            None => true,
-        };
-        if !live && moved && rested(finished.as_deref(), navigator_sleep_secs) {
-            actions.push(Action::LaunchNavigator { convoy: convoy.key.0.clone() });
         }
     }
 
@@ -835,8 +799,12 @@ fn in_review(ledger: &impl Ledger, ticket: &TicketKey) -> Result<bool> {
 /// an MR's review threads have held still. Never → rested. An unparseable time counts as rested: a
 /// needless pass is harmless.
 fn rested(finished: Option<&str>, sleep_secs: u64) -> bool {
-    let Some(at) = finished.and_then(instant) else { return true };
-    time::OffsetDateTime::now_utc() - at >= time::Duration::seconds(sleep_secs as i64)
+    rested_at(finished, &now_rfc3339(), sleep_secs)
+}
+
+fn rested_at(finished: Option<&str>, at: &str, sleep_secs: u64) -> bool {
+    let (Some(from), Some(to)) = (finished.and_then(instant), instant(at)) else { return true };
+    to - from >= time::Duration::seconds(sleep_secs as i64)
 }
 
 fn settled_amendments(ledger: &impl Ledger, ticket: &TicketKey) -> Result<usize> {
@@ -895,6 +863,30 @@ fn has_urgent_work(ledger: &impl Ledger, convoy: &domain::Convoy, launched: Opti
     Ok(false)
 }
 
+/// The chart job: a convoy with a goal, under way and not standing, that moved since its last chart
+/// (`convoy_changed_since`; never charted: due) and rested `chart_sleep_secs` since. It launches a
+/// captain, and its `context` slice carries it (`chart`), so the pass charts only when fleetd says.
+pub(crate) fn chart_due(ledger: &impl Ledger, convoy: &domain::Convoy, chart_sleep_secs: u64) -> Result<bool> {
+    chart_due_at(ledger, convoy, &now_rfc3339(), chart_sleep_secs)
+}
+
+fn chart_due_at(ledger: &impl Ledger, convoy: &domain::Convoy, at: &str, chart_sleep_secs: u64) -> Result<bool> {
+    let last = ledger.last_chart(&convoy.key)?;
+    Ok(chart_moved(ledger, convoy)? && rested_at(last.as_deref(), at, chart_sleep_secs))
+}
+
+/// A convoy to chart: it has a goal, is under way and not standing, and moved since its last chart
+/// (never charted: moved). The captain's slice carries it as `chart`; `chart_due` adds the rest.
+pub(crate) fn chart_moved(ledger: &impl Ledger, convoy: &domain::Convoy) -> Result<bool> {
+    if convoy.goal.is_none() || convoy.anchored_at.is_some() || convoy.standing {
+        return Ok(false);
+    }
+    match ledger.last_chart(&convoy.key)? {
+        Some(since) => ledger.convoy_changed_since(&convoy.key, &since),
+        None => Ok(true),
+    }
+}
+
 /// A captain's PACED work — a convoy to close or a ticket to dispatch. Gated on the convoy's rest
 /// (the caller ANDs it with `rested`), so an idle timer pass never spawns a captain. Scoped to the
 /// convoy's tickets, never the board; reuses `classify` so the dispatch rule lives once.
@@ -941,7 +933,7 @@ pub struct Levers {
     pub assess_skill: Option<String>,
     /// The project's ticket-filing skill, handed to each captain and boatswain in `FLEET_CREATE_SKILL`.
     pub create_skill: Option<String>,
-    /// The project's critical-path analysis, handed to each navigator in `FLEET_PATH_SKILL`.
+    /// The project's critical-path analysis, handed to each captain in `FLEET_PATH_SKILL`.
     pub path_skill: Option<String>,
     /// `cfg.provider` — the fleet-wide default provider name.
     pub provider: String,
@@ -1032,25 +1024,14 @@ fn execute<T: Tracker + ?Sized, H: SessionHost, F: Forge + ?Sized>(
             host,
             project,
             convoy,
-            &[("FLEET_ASSESS_SKILL", levers.assess_skill.as_deref()), ("FLEET_CREATE_SKILL", levers.create_skill.as_deref())],
-            &levers.rig("captain"),
-        ),
-        Action::StandDownCaptain { convoy } => stand_down_captain(ledger, host, convoy),
-        Action::LaunchNavigator { convoy } => launch_convoy_cog(
-            ledger,
-            host,
-            project,
-            CrewKind::Navigator,
-            convoy,
             &[
                 ("FLEET_PATH_SKILL", levers.path_skill.as_deref()),
                 ("FLEET_ASSESS_SKILL", levers.assess_skill.as_deref()),
-                ("FLEET_GROOM_SKILL", levers.groom_skill.as_deref()),
                 ("FLEET_CREATE_SKILL", levers.create_skill.as_deref()),
             ],
-            &levers.rig("navigator"),
+            &levers.rig("captain"),
         ),
-        Action::StandDownNavigator { convoy } => stand_down_convoy_cog(ledger, host, CrewKind::Navigator, convoy),
+        Action::StandDownCaptain { convoy, charted } => stand_down_captain(ledger, host, convoy, *charted),
         Action::LaunchSailor { ticket } => launch_sailor(ledger, forge, host, ticket, None, &levers.rig("sailor")).map(drop),
         Action::Cede { ticket } => clear(ledger, host, project, ticket, false),
         Action::Capped { ticket, rulings } => capped(ledger, forge, host, ticket, *rulings, &levers.rig("sailor")),
@@ -1545,18 +1526,7 @@ fn stand_down<H: SessionHost>(ledger: &impl Ledger, host: &H, ticket: &str, kind
 /// `TmuxHost` stays generic. `Ok(None)` from the `one_live_captain_per_convoy` lock means the slot
 /// is already held → a benign skip.
 fn launch_captain<H: SessionHost>(ledger: &impl Ledger, host: &H, project: &str, convoy: &str, skills: &[(&str, Option<&str>)], rig: &Rig) -> Result<()> {
-    launch_convoy_cog(ledger, host, project, CrewKind::Captain, convoy, skills, rig)
-}
-
-fn launch_convoy_cog<H: SessionHost>(
-    ledger: &impl Ledger,
-    host: &H,
-    project: &str,
-    kind: CrewKind,
-    convoy: &str,
-    skills: &[(&str, Option<&str>)],
-    rig: &Rig,
-) -> Result<()> {
+    let kind = CrewKind::Captain;
     let tmux_session = format!("{}-{convoy}", kind.as_str());
     let hid = new_session_id();
     let session_id = match SessionRepo::start(
@@ -1579,8 +1549,7 @@ fn launch_convoy_cog<H: SessionHost>(
         None => return Ok(()),
     };
 
-    let cog = if kind == CrewKind::Captain { String::new() } else { format!("FLEET_COG={} ", kind.as_str()) };
-    let cmd = format!("{}{}{cog}FLEET_CONVOY={convoy} {}", rig.env, skill_env(skills), launch_cmd(kind.as_str(), Launch::Fresh(&hid), rig.effort));
+    let cmd = format!("{}{}FLEET_CONVOY={convoy} {}", rig.env, skill_env(skills), launch_cmd(kind.as_str(), Launch::Fresh(&hid), rig.effort));
     host.spawn(&tmux_session, Path::new(project), &cmd)?;
 
     ledger.append(
@@ -1597,12 +1566,12 @@ fn launch_convoy_cog<H: SessionHost>(
 /// captain finished its pass (reported `done`, or Dead) or its convoy is gone, so end its session + kill its tmux
 /// (best-effort — it may already be dead, a finish not an error). No Jira, no order: a captain owns
 /// neither. The trigger re-launches on the convoy's next pass worth of work.
-fn stand_down_captain<H: SessionHost>(ledger: &impl Ledger, host: &H, convoy: &str) -> Result<()> {
-    stand_down_convoy_cog(ledger, host, CrewKind::Captain, convoy)
-}
-
-fn stand_down_convoy_cog<H: SessionHost>(ledger: &impl Ledger, host: &H, kind: CrewKind, convoy: &str) -> Result<()> {
+fn stand_down_captain<H: SessionHost>(ledger: &impl Ledger, host: &H, convoy: &str, charted: bool) -> Result<()> {
+    let kind = CrewKind::Captain;
     let ckey = ConvoyKey(convoy.to_string());
+    if charted {
+        ledger.append(&now_rfc3339(), EventKind::ConvoyCharted, EntityKind::Convoy, convoy, &serde_json::json!({}))?;
+    }
     for session in SessionRepo::live(ledger)? {
         if session.kind != kind || session.convoy.as_ref() != Some(&ckey) {
             continue;
@@ -1921,7 +1890,7 @@ fn launch_boatswain<H: SessionHost>(ledger: &impl Ledger, host: &H, project: &st
     let why = ledger.not_ready_reason(&TicketKey(ticket.to_string()))?.unwrap_or_default();
     let order = format!("Groom {ticket} to Ready, to its brief: {why}. Then weigh it back, or leave it held, and report done.");
     let order = order.replace('\'', r"'\''");
-    let cmd = format!("{}{}{} -- '{order}'", rig.env, skill_env(skills), launch_cmd("boatswain", Launch::Fresh(&hid), rig.effort));
+    let cmd = format!("{}{}FLEET_COG=boatswain {} -- '{order}'", rig.env, skill_env(skills), launch_cmd("boatswain", Launch::Fresh(&hid), rig.effort));
     host.spawn(&tmux_session, Path::new(project), &cmd)?;
     ledger.append(
         &now_rfc3339(),
@@ -2001,7 +1970,7 @@ mod tests {
 
     const POLICY: LinePolicy = LinePolicy {
         captain_sleep_secs: 0,
-        navigator_sleep_secs: 0,
+        chart_sleep_secs: 0,
         review_settle_secs: 0,
         boatswains: 0,
         lookouts: 1,
@@ -4807,7 +4776,7 @@ mod tests {
         // convoy never active (closed/gone) + a live captain → stand it down.
         assert_eq!(
             plan(&db, &[captain_cog("PROJ-100")], true, &LIVE).unwrap(),
-            vec![Action::StandDownCaptain { convoy: "PROJ-100".into() }]
+            vec![Action::StandDownCaptain { convoy: "PROJ-100".into(), charted: false }]
         );
     }
 
@@ -4821,7 +4790,7 @@ mod tests {
         let cog = Cog { session: SessionRepo::get(&db, &id).unwrap().unwrap(), liveness: Liveness::Active };
         assert!(plan(&db, std::slice::from_ref(&cog), true, &LIVE).unwrap().is_empty(), "mid-pass, it holds the slot");
         report(&db, &cog, CogState::Captain(CaptainState::Done));
-        assert_eq!(plan(&db, &[cog], true, &LIVE).unwrap(), vec![Action::StandDownCaptain { convoy: "PROJ-100".into() }]);
+        assert_eq!(plan(&db, &[cog], true, &LIVE).unwrap(), vec![Action::StandDownCaptain { convoy: "PROJ-100".into(), charted: false }]);
     }
 
     #[test]
@@ -5072,7 +5041,7 @@ mod tests {
         launch_boatswain(&db, &host, "/project", "PROJ-1", &skills, &BARE).unwrap();
         let (name, cwd, cmd) = host.spawned.borrow()[0].clone();
         assert_eq!((name.as_str(), cwd.as_str()), ("boatswain-PROJ-1", "/project"));
-        assert!(cmd.starts_with("FLEET_GROOM_SKILL=groom-ticket FLEET_ASSESS_SKILL=assess-ticket claude "), "the project's skills ride in: {cmd}");
+        assert!(cmd.starts_with("FLEET_GROOM_SKILL=groom-ticket FLEET_ASSESS_SKILL=assess-ticket FLEET_COG=boatswain claude "), "the project's skills ride in, and its kind: {cmd}");
         assert!(cmd.contains("--agent boatswain -- 'Groom PROJ-1 to Ready, to its brief: AC-GAP: AC2 doesn'\\''t say"), "{cmd}");
         assert!(!cmd.contains("FLEET_TICKET"), "a boatswain keeps the operator's verbs: {cmd}");
         let live = SessionRepo::live(&db).unwrap();
@@ -5087,7 +5056,7 @@ mod tests {
         cog.liveness = Liveness::Dead; // finished its pass (or crashed) on a still-active convoy
         assert_eq!(
             plan(&db, &[cog], true, &LIVE).unwrap(),
-            vec![Action::StandDownCaptain { convoy: "PROJ-100".into() }]
+            vec![Action::StandDownCaptain { convoy: "PROJ-100".into(), charted: false }]
         );
     }
 
@@ -5129,7 +5098,7 @@ mod tests {
         assert!(spawned[0].2.starts_with("FLEET_CONVOY=PROJ-100 claude --effort xhigh --session-id "), "{}", spawned[0].2);
     }
 
-    fn navigated(db: &impl Ledger, goal: bool, standing: bool) -> ConvoyKey {
+    fn goaled(db: &impl Ledger, goal: bool, standing: bool) -> ConvoyKey {
         let c = ConvoyKey("PROJ-100".into());
         db.open(&c, None, standing, "t1").unwrap();
         convoy_ticket(db, "PROJ-1", "PROJ-100", TicketStatus::InProgress);
@@ -5139,102 +5108,91 @@ mod tests {
         c
     }
 
-    fn navigator_pass(db: &impl Ledger, ended: &str) {
-        let pass = Session { kind: CrewKind::Navigator, tmux_session: "navigator-PROJ-100".into(), ..captain_cog("PROJ-100").session };
-        let id = SessionRepo::start(db, &pass).unwrap().expect("session start");
-        SessionRepo::end(db, &id, ended).unwrap();
+    fn charted_at(db: &impl Ledger, at: &str) {
+        db.append(at, EventKind::ConvoyCharted, EntityKind::Convoy, "PROJ-100", &serde_json::json!({})).unwrap();
     }
 
-    fn navigator_cogs(plan: Vec<Action>) -> Vec<Action> {
-        plan.into_iter().filter(|a| matches!(a, Action::LaunchNavigator { .. } | Action::StandDownNavigator { .. })).collect()
+    fn captains(plan: Vec<Action>) -> Vec<Action> {
+        plan.into_iter().filter(|a| matches!(a, Action::LaunchCaptain { .. } | Action::StandDownCaptain { .. })).collect()
     }
 
     #[test]
-    fn every_convoy_with_a_goal_has_a_navigator_but_a_standing_or_anchored_one() {
-        let launch = vec![Action::LaunchNavigator { convoy: "PROJ-100".into() }];
+    fn a_convoy_with_a_goal_is_due_a_chart_but_a_standing_or_anchored_one() {
         for (goal, standing) in [(false, false), (true, true)] {
             let db = db();
-            navigated(&db, goal, standing);
-            assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "goal {goal}, standing {standing}: none");
+            let c = goaled(&db, goal, standing);
+            let convoy = ConvoyRepo::active(&db).unwrap().into_iter().find(|v| v.key == c).unwrap();
+            assert!(!chart_due(&db, &convoy, 0).unwrap(), "goal {goal}, standing {standing}: never charted");
         }
         let db = db();
-        let c = navigated(&db, true, false);
-        assert_eq!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()), launch, "no pass yet: due");
+        let c = goaled(&db, true, false);
+        let convoy = |db: &SqliteLedger| ConvoyRepo::active(db).unwrap().into_iter().find(|v| v.key == c).unwrap();
+        assert!(chart_due(&db, &convoy(&db), 0).unwrap(), "never charted: due");
+        assert_eq!(captains(plan(&db, &[], true, &LIVE).unwrap()), [Action::LaunchCaptain { convoy: "PROJ-100".into() }], "a chart due launches its captain");
         ConvoyRepo::anchor(&db, &c, "t2").unwrap();
-        assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "an anchored convoy holds it");
+        assert!(!chart_due(&db, &convoy(&db), 0).unwrap(), "an anchored convoy holds it");
     }
 
     #[test]
-    fn a_navigator_passes_again_only_once_its_convoy_moved_and_it_rested() {
-        let launch = vec![Action::LaunchNavigator { convoy: "PROJ-100".into() }];
+    fn a_convoy_is_charted_again_only_once_it_moved_and_rested() {
         let db = db();
-        navigated(&db, true, false);
+        let c = goaled(&db, true, false);
+        let convoy = |db: &SqliteLedger| ConvoyRepo::active(db).unwrap().into_iter().find(|v| v.key == c).unwrap();
         convoy_ticket(&db, "PROJ-2", "PROJ-100", TicketStatus::Todo);
-        navigator_pass(&db, "2026-01-01T00:10:00Z");
-        assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "nothing moved since its pass: idle");
-
+        charted_at(&db, "2026-01-01T00:10:00Z");
+        assert!(!chart_due(&db, &convoy(&db), 0).unwrap(), "nothing moved since its chart");
         TicketRepo::set_held(&db, &TicketKey("PROJ-2".into()), true, Some("not Ready"), "2026-01-01T00:05:00Z").unwrap();
-        assert!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()).is_empty(), "a hold before its finish was its own pass's");
+        assert!(!chart_due(&db, &convoy(&db), 0).unwrap(), "a hold before the chart was its own pass's");
         TicketRepo::set_held(&db, &TicketKey("PROJ-2".into()), false, None, "2026-01-01T00:20:00Z").unwrap();
-        assert_eq!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()), launch, "a weigh since: due");
-        let rest = Levers { policy: LinePolicy { navigator_sleep_secs: 3600, ..LIVE.policy }, ..LIVE };
-        navigator_pass(&db, &now_rfc3339());
+        assert!(chart_due(&db, &convoy(&db), 0).unwrap(), "a weigh since: due");
+        charted_at(&db, &now_rfc3339());
         TicketRepo::set_held(&db, &TicketKey("PROJ-2".into()), true, Some("not Ready"), "2999-01-01T00:00:00Z").unwrap();
-        assert!(navigator_cogs(plan(&db, &[], true, &rest).unwrap()).is_empty(), "moved, but resting after its pass");
-        assert_eq!(navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()), launch, "moved and rested");
-
+        assert!(!chart_due(&db, &convoy(&db), 3600).unwrap(), "moved, but resting after its chart");
+        assert!(chart_due(&db, &convoy(&db), 0).unwrap(), "moved and rested");
     }
 
     #[test]
-    fn a_boatswain_finishing_on_a_convoys_ticket_makes_its_navigator_due() {
+    fn a_boatswain_finishing_on_a_convoys_ticket_makes_its_chart_due() {
         let db = db();
-        navigated(&db, true, false);
-        navigator_pass(&db, "2026-01-01T00:10:00Z");
+        let c = goaled(&db, true, false);
+        let convoy = |db: &SqliteLedger| ConvoyRepo::active(db).unwrap().into_iter().find(|v| v.key == c).unwrap();
+        charted_at(&db, "2026-01-01T00:10:00Z");
         convoy_ticket(&db, "PROJ-3", "PROJ-100", TicketStatus::Todo);
         let b = boatswain(&db, "PROJ-3", "2026-01-01T00:11:00Z", Liveness::Active);
-        assert!(navigator_cogs(plan(&db, std::slice::from_ref(&b), true, &LIVE).unwrap()).is_empty(), "a boatswain grooming: not yet");
+        assert!(!chart_due(&db, &convoy(&db), 0).unwrap(), "a boatswain grooming: not yet");
         SessionRepo::end(&db, &b.session.id, "2026-01-01T00:12:00Z").unwrap();
-        assert_eq!(
-            navigator_cogs(plan(&db, &[], true, &LIVE).unwrap()),
-            [Action::LaunchNavigator { convoy: "PROJ-100".into() }],
-            "its boatswain finished: the path is re-checked"
-        );
+        assert!(chart_due(&db, &convoy(&db), 0).unwrap(), "its boatswain finished: the path is re-checked");
     }
 
     #[test]
-    fn a_navigator_stands_down_when_done_or_dead_but_waits_escalated() {
+    fn a_done_pass_launched_with_its_chart_due_records_the_chart_and_one_without_doesnt() {
         let db = db();
-        let c = navigated(&db, true, false);
-        let pass = Session { kind: CrewKind::Navigator, tmux_session: "navigator-PROJ-100".into(), ..captain_cog("PROJ-100").session };
-        let id = SessionRepo::start(&db, &pass).unwrap().expect("session start");
-        let cog = |liveness| Cog { session: Session { id: id.clone(), ..pass.clone() }, liveness };
-        let report = |state| ReportRepo::record(&db, &Report { session: id.clone(), state: CogState::Navigator(state), last_action: None, reported_at: now_rfc3339() }).unwrap();
-        let down = vec![Action::StandDownNavigator { convoy: "PROJ-100".into() }];
-
-        assert!(navigator_cogs(plan(&db, &[cog(Liveness::Active)], true, &LIVE).unwrap()).is_empty(), "mid-pass");
-        report(domain::NavigatorState::Escalated);
-        assert!(navigator_cogs(plan(&db, &[cog(Liveness::Quiet)], true, &LIVE).unwrap()).is_empty(), "escalated: it waits for the operator");
-        assert_eq!(navigator_cogs(plan(&db, &[cog(Liveness::Dead)], true, &LIVE).unwrap()), down, "dead");
-        report(domain::NavigatorState::Done);
-        assert_eq!(navigator_cogs(plan(&db, &[cog(Liveness::Active)], true, &LIVE).unwrap()), down, "done");
-        report(domain::NavigatorState::Escalated);
-        ConvoyRepo::anchor(&db, &c, "t2").unwrap();
-        assert_eq!(navigator_cogs(plan(&db, &[cog(Liveness::Active)], true, &LIVE).unwrap()), down, "its convoy anchored");
+        let c = goaled(&db, true, false);
+        let pass = |at: &str| {
+            let s = Session { created_at: at.into(), ..captain_cog("PROJ-100").session };
+            let id = SessionRepo::start(&db, &s).unwrap().unwrap();
+            ReportRepo::record(&db, &Report { session: id.clone(), state: CogState::Captain(CaptainState::Done), last_action: None, reported_at: at.into() }).unwrap();
+            Cog { session: SessionRepo::get(&db, &id).unwrap().unwrap(), liveness: Liveness::Active }
+        };
+        let first = pass("2026-01-01T00:10:00Z");
+        assert_eq!(captains(plan(&db, std::slice::from_ref(&first), true, &LIVE).unwrap()), [Action::StandDownCaptain { convoy: "PROJ-100".into(), charted: true }], "never charted: its pass charted");
+        execute(&Action::StandDownCaptain { convoy: "PROJ-100".into(), charted: true }, &db, &FakeTracker::new(), &FakeHost::new(), &FakeForge::new(), "/project", &LIVE).unwrap();
+        assert!(db.last_chart(&c).unwrap().is_some(), "the chart is recorded");
+        assert!(SessionRepo::live(&db).unwrap().is_empty(), "and the pass stood down");
+        let second = pass(&now_rfc3339());
+        assert_eq!(captains(plan(&db, std::slice::from_ref(&second), true, &LIVE).unwrap()), [Action::StandDownCaptain { convoy: "PROJ-100".into(), charted: false }], "nothing moved: no chart");
     }
 
     #[test]
-    fn a_navigator_launches_in_the_project_with_its_convoy_its_kind_and_the_projects_skills() {
+    fn a_captain_is_handed_the_projects_path_analysis() {
         let db = db();
-        navigated(&db, true, false);
+        goaled(&db, true, false);
         let host = FakeHost::new();
-        let levers = Levers { path_skill: Some("assess-epic".into()), groom_skill: Some("groom-ticket".into()), ..LIVE };
-        execute(&Action::LaunchNavigator { convoy: "PROJ-100".into() }, &db, &FakeTracker::new(), &host, &FakeForge::new(), "/project", &levers).unwrap();
-        let (name, cwd, cmd) = host.spawned.borrow()[0].clone();
-        assert_eq!((name.as_str(), cwd.as_str()), ("navigator-PROJ-100", "/project"));
-        assert!(cmd.starts_with("FLEET_PATH_SKILL=assess-epic FLEET_GROOM_SKILL=groom-ticket FLEET_COG=navigator FLEET_CONVOY=PROJ-100 claude "), "{cmd}");
-        assert!(cmd.contains("--agent navigator"), "{cmd}");
-        execute(&Action::StandDownNavigator { convoy: "PROJ-100".into() }, &db, &FakeTracker::new(), &host, &FakeForge::new(), "/project", &levers).unwrap();
-        assert!(SessionRepo::live(&db).unwrap().is_empty());
+        let levers = Levers { path_skill: Some("assess-epic".into()), ..LIVE };
+        execute(&Action::LaunchCaptain { convoy: "PROJ-100".into() }, &db, &FakeTracker::new(), &host, &FakeForge::new(), "/project", &levers).unwrap();
+        let (name, _, cmd) = host.spawned.borrow()[0].clone();
+        assert_eq!(name, "captain-PROJ-100");
+        assert!(cmd.starts_with("FLEET_PATH_SKILL=assess-epic FLEET_CONVOY=PROJ-100 claude "), "{cmd}");
     }
 
     #[test]

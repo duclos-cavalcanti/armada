@@ -52,8 +52,8 @@ const HELP: &[(&str, &str)] = &[
 
 /// Each pane's keys, acting on its focused row (`handler.sh` maps them). The pane titles name none.
 const PANE_KEYS: &[(&str, &str)] = &[
-    ("Convoys", "enter its captain · n its navigator · t its epic · a admiral"),
-    ("Navigators", "enter its pane · t its epic; on a boatswain: enter its pane · t its ticket"),
+    ("Convoys", "enter its captain · t its epic · a admiral"),
+    ("Charts", "enter its captain · t its epic; on a boatswain: enter its pane · t its ticket"),
     ("Proposals", "enter read it · a accept · d drop"),
     ("Held", "enter its boatswain · t its ticket · w weigh it"),
     ("Dispatch", "t its ticket"),
@@ -259,11 +259,11 @@ fn pane_view(app: &App, pane: Pane) -> (String, Option<Line<'static>>, Vec<Line<
             Some(header(&[("Convoy", 16), ("Captain", 10), ("Live", 7), ("Launched", 9), ("Open", 6), ("Path", 6), ("Ref/Conf", 9), ("Title", 0)])),
             f.convoys.iter().map(|c| convoy_row(c, f)).collect(),
         ),
-        Pane::Navigators => (
-            format!(" Navigators · {} convoys · {} boatswains ", f.navigated().count(), f.boatswains.len()),
-            Some(header(&[("Convoy", 20), ("State", 10), ("Live", 7), ("Report", 7), ("Launched", 9), ("Path", 6), ("Held", 5), ("Prop", 5), ("Title", 0)])),
+        Pane::Charts => (
+            format!(" Charts · {} convoys · {} boatswains ", f.charted_convoys().count(), f.boatswains.len()),
+            Some(header(&[("Convoy", 20), ("Chart", 10), ("Live", 7), ("Report", 7), ("Charted", 9), ("Path", 6), ("Held", 5), ("Prop", 5), ("Title", 0)])),
             f.chart().into_iter().map(|row| match row {
-                Charted::Navigator(c) => navigator_row(c, f),
+                Charted::Chart(c) => chart_row(c, f),
                 Charted::Boatswain { cog, branch } => boatswain_row(cog, branch, f),
             }).collect(),
         ),
@@ -476,18 +476,17 @@ fn convoy_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
     ])
 }
 
-/// Navigators · a convoy with a goal: its navigator, when its last pass launched, and its critical
-/// path (`open/total`), how many path tickets are held, and the proposals naming it.
-fn navigator_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
+/// Charts · a convoy with a goal: whether its captain charts it next (`due`: it moved since its last
+/// chart) or it stands `charted`, the captain's liveness and report, when it was last charted, and its
+/// critical path (`open/total`), how many path tickets are held, and the proposals naming it.
+fn chart_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
     let is_open = |t: &&&Ticket| !matches!(t.status, Some(domain::TicketStatus::Done) | Some(domain::TicketStatus::Cancelled));
     let path = f.path_of(&c.key);
-    let (state, live, report) = match f.navigator_of(&c.key) {
-        Some(r) => {
-            let state = r.state.clone().unwrap_or_else(|| "·".into());
-            let style = state_style(&state);
-            ((state, 10, style), live_cell(r.liveness.as_deref(), f.is_up(r)), (fmt_age(r.age_secs), 7, dim()))
-        }
-        None => (("resting".into(), 10, dim()), ("off".into(), 7, dim()), ("—".into(), 7, dim())),
+    let (last, moved) = f.charted.get(&c.key.0).cloned().unwrap_or((None, true));
+    let state = if moved { ("due".to_string(), 10, yellow()) } else { ("charted".to_string(), 10, green()) };
+    let (live, report) = match f.captain_of(&c.key) {
+        Some(r) => (live_cell(r.liveness.as_deref(), f.is_up(r)), (fmt_age(r.age_secs), 7, dim())),
+        None => (("off".into(), 7, dim()), ("—".into(), 7, dim())),
     };
     let proposals = f.proposals.iter().filter(|p| p.proposed.convoy() == Some(&c.key)).count();
     cells(vec![
@@ -495,7 +494,7 @@ fn navigator_row(c: &Convoy, f: &crate::source::Fleet) -> Line<'static> {
         state,
         live,
         report,
-        (fmt_age(f.navigator_launched.get(&c.key.0).and_then(|at| age_of(at))), 9, dim()),
+        (fmt_age(last.as_deref().and_then(age_of)), 9, dim()),
         match c.goal {
             Some(_) => (format!("{}/{}", path.iter().filter(is_open).count(), path.len()), 6, Style::default()),
             None => ("—".into(), 6, dim()),
@@ -600,8 +599,8 @@ fn why_held(f: &crate::source::Fleet, ticket: Option<&domain::TicketKey>) -> (St
     (why, 0, dim())
 }
 
-/// Navigators · a boatswain, under its convoy's navigator (`├─ 2.1 ARMT-7`), or on its own row when
-/// its ticket's convoy has no navigator (`ARMT-7 · #4`, or `ARMT-7` outside every open convoy).
+/// Charts · a boatswain, under its convoy's chart (`├─ 2.1 ARMT-7`), or on its own row when its
+/// ticket's convoy has no goal to chart (`ARMT-7 · #4`, or `ARMT-7` outside every open convoy).
 fn boatswain_row(c: &CogRow, branch: Option<Branch>, f: &crate::source::Fleet) -> Line<'static> {
     let ticket = c.session.ticket.as_ref();
     let key = ticket.map(|t| t.0.clone()).unwrap_or_default();

@@ -876,7 +876,6 @@ pub struct Amend {
     pub captain: ConvoyKey,
     pub why: String,
     pub case: Option<CaseId>,
-    pub by: CrewKind,
 }
 
 pub(crate) fn delegated(ledger: &impl Ledger, convoy: &ConvoyKey) -> Result<()> {
@@ -901,13 +900,13 @@ fn settles(ledger: &impl Ledger, lane: Option<&Lane>, id: &ProposalId, into: Opt
     let Some(l) = lane else { return Ok(()) };
     let c = &l.convoy;
     let p = open_proposal(ledger, id)?;
-    if l.by == CrewKind::Navigator {
-        let on = ConvoyRepo::active(ledger)?.iter().any(|v| &v.key == c && v.goal.is_some() && !v.standing);
-        anyhow::ensure!(on, "convoy {} has no navigator: its proposals are the operator's", c.0);
+    if ConvoyRepo::active(ledger)?.iter().any(|v| &v.key == c && v.goal.is_some() && !v.standing) {
+        anyhow::ensure!(!l.why.trim().is_empty(), "a charted convoy's settle says why (--why): the path it serves, or the ticket that covers it");
         let raised_here = p.from_ticket.as_ref().is_some_and(|f| in_convoy(ledger, c, f).is_ok());
         anyhow::ensure!(raised_here || p.proposed.convoy() == Some(c), "proposal {} isn't convoy {}'s: neither raised from its tickets nor bound for it", id.0, c.0);
         let target = into.or(p.proposed.convoy()).unwrap_or(c);
-        anyhow::ensure!(target == c, "a navigator accepts into its own convoy {}, not {}", c.0, target.0);
+        let standing = ConvoyRepo::active(ledger)?.iter().any(|s| s.standing && &s.key == target);
+        anyhow::ensure!(target == c || standing, "a captain accepts into its own convoy {} or a standing one, not {}", c.0, target.0);
         return Ok(());
     }
     delegated(ledger, c)?;
@@ -926,7 +925,7 @@ fn settled(ledger: &impl Ledger, id: &ProposalId, lane: Option<&Lane>, accepted_
         EventKind::ProposalSettled,
         EntityKind::Convoy,
         &l.convoy.0,
-        &serde_json::json!({ "proposal": id.0, "accepted_as": accepted_as.map(|k| &k.0), "cog": l.by.as_str(), "why": l.why }),
+        &serde_json::json!({ "proposal": id.0, "accepted_as": accepted_as.map(|k| &k.0), "cog": CrewKind::Captain.as_str(), "why": l.why }),
     )?;
     Ok(())
 }
@@ -962,10 +961,10 @@ fn amend_ticket(ledger: &impl Ledger, tracker: &dyn Tracker, ticket: &TicketKey,
         EventKind::TicketAmended,
         EntityKind::Ticket,
         &ticket.0,
-        &serde_json::json!({ "captain": a.captain.0, "by": a.by.as_str(), "case": a.case.as_ref().map(|c| c.0), "why": a.why, "diff": diff }),
+        &serde_json::json!({ "captain": a.captain.0, "by": CrewKind::Captain.as_str(), "case": a.case.as_ref().map(|c| c.0), "why": a.why, "diff": diff }),
     )?;
     let case = a.case.as_ref().map(|c| format!(", case #{}", c.0)).unwrap_or_default();
-    let head = format!("Amended by the {} of convoy {}{case}: {}", a.by.as_str(), a.captain.0, a.why.trim());
+    let head = format!("Amended by the captain of convoy {}{case}: {}", a.captain.0, a.why.trim());
     tracker.comment(ticket, &amended_note(&head, &diff)).with_context(|| format!("{} edited and its diff recorded in the ledger, but its comment failed", ticket.0))
 }
 
@@ -1010,9 +1009,6 @@ fn file_amendment(ledger: &impl Ledger, tracker: &dyn Tracker, from: TicketKey, 
 fn edit_ticket(ledger: &impl Ledger, tracker: &dyn Tracker, ticket: &TicketKey, description: &str, amend: Option<&Amend>, amendment: Option<&AmendmentId>) -> Result<()> {
     let applying = amendment.map(|id| open_amendment_on(ledger, id, ticket)).transpose()?;
     match amend {
-        Some(a) if a.by == CrewKind::Navigator => {
-            bail!("a navigator never edits a ticket's text: hold it not-Ready with a brief (fleetc anchor {} --not-ready --reason \"<the brief>\"), and its boatswain grooms it", ticket.0)
-        }
         Some(a) => {
             match &applying {
                 Some(asked) => amendable(ledger, tracker, &a.captain, asked)?,
@@ -1073,7 +1069,6 @@ fn settle_amendment(ledger: &impl Ledger, id: &AmendmentId, refer: bool, why: &s
 pub struct Lane {
     pub convoy: ConvoyKey,
     pub why: String,
-    pub by: CrewKind,
 }
 
 fn lane_link(ledger: &impl Ledger, tracker: &dyn Tracker, ticket: &TicketKey, other: &TicketKey, link: domain::TicketLink, on: bool, l: &Lane) -> Result<()> {
@@ -1094,10 +1089,10 @@ fn lane_link(ledger: &impl Ledger, tracker: &dyn Tracker, ticket: &TicketKey, ot
         kind,
         EntityKind::Ticket,
         &ticket.0,
-        &serde_json::json!({ "by_ticket": other.0, "convoy": l.convoy.0, "cog": l.by.as_str(), "why": l.why }),
+        &serde_json::json!({ "by_ticket": other.0, "convoy": l.convoy.0, "cog": CrewKind::Captain.as_str(), "why": l.why }),
     )?;
     let verb = if on { "blocked by" } else { "no longer blocked by" };
-    let note = format!("Edge by the {} of convoy {}: {verb} {}. {}", l.by.as_str(), l.convoy.0, other.0, l.why.trim());
+    let note = format!("Edge by the captain of convoy {}: {verb} {}. {}", l.convoy.0, other.0, l.why.trim());
     tracker.comment(ticket, &note).with_context(|| format!("{}'s edge set and recorded in the ledger, but its comment failed", ticket.0))
 }
 
@@ -1390,8 +1385,11 @@ pub(crate) fn build_convoy_view(ledger: &impl Ledger, convoy: &ConvoyKey, stacks
             confirmed,
         });
     }
-    let (standing, delegation) = ConvoyRepo::active(ledger)?.iter().find(|c| &c.key == convoy).map_or((false, false), |c| (c.standing, c.delegation));
-    Ok(ConvoyView { convoy: convoy.clone(), plan: ConvoyRepo::plan(ledger, convoy)?, goal, standing, delegation, tickets })
+    let active = ConvoyRepo::active(ledger)?;
+    let open = active.iter().find(|c| &c.key == convoy);
+    let (standing, delegation) = open.map_or((false, false), |c| (c.standing, c.delegation));
+    let chart = open.map(|c| crate::reconcile::chart_moved(ledger, c)).transpose()?.unwrap_or(false);
+    Ok(ConvoyView { convoy: convoy.clone(), plan: ConvoyRepo::plan(ledger, convoy)?, goal, standing, delegation, chart, tickets })
 }
 
 /// Compose a cog's work-packet from the ledger: its dispatch order, its open ship + the ship's
@@ -1433,7 +1431,6 @@ pub enum Verb {
 pub enum ControlTarget {
     Cog { cog: CrewKind, ticket: TicketKey }, // the homogeneous ticketed surface
     Captain { convoy: ConvoyKey },
-    Navigator { convoy: ConvoyKey },
     Lookout { iid: Option<i64> },
 }
 
@@ -1452,13 +1449,10 @@ impl ControlTarget {
                 let ticket = TicketKey::parse(&ticket).map_err(|e| e.to_string())?;
                 Ok(ControlTarget::Cog { cog, ticket })
             }
-            CrewKind::Captain | CrewKind::Navigator => {
+            CrewKind::Captain => {
                 let convoy = t.convoy.ok_or_else(|| format!("--cog {} needs --convoy", cog.as_str()))?;
                 let convoy = ConvoyKey::parse(&convoy).map_err(|e| e.to_string())?;
-                Ok(match cog {
-                    CrewKind::Captain => ControlTarget::Captain { convoy },
-                    _ => ControlTarget::Navigator { convoy },
-                })
+                Ok(ControlTarget::Captain { convoy })
             }
             CrewKind::Lookout => Ok(ControlTarget::Lookout { iid: t.iid }),
         }
@@ -1468,7 +1462,6 @@ impl ControlTarget {
         match self {
             ControlTarget::Cog { cog, .. } => *cog,
             ControlTarget::Captain { .. } => CrewKind::Captain,
-            ControlTarget::Navigator { .. } => CrewKind::Navigator,
             ControlTarget::Lookout { .. } => CrewKind::Lookout,
         }
     }
@@ -1477,7 +1470,7 @@ impl ControlTarget {
     fn key(&self) -> String {
         match self {
             ControlTarget::Cog { ticket, .. } => format!(" for {}", ticket.0),
-            ControlTarget::Captain { convoy } | ControlTarget::Navigator { convoy } => format!(" for {}", convoy.0),
+            ControlTarget::Captain { convoy } => format!(" for {}", convoy.0),
             ControlTarget::Lookout { iid: Some(iid) } => format!(" on !{iid}"),
             ControlTarget::Lookout { iid: None } => String::new(),
         }
@@ -1492,7 +1485,7 @@ fn live_sessions_for(ledger: &impl Ledger, target: &ControlTarget) -> Result<Vec
         ControlTarget::Cog { cog, ticket } => {
             live_cogs_on(ledger, ticket)?.into_iter().filter(|s| s.kind == *cog).collect()
         }
-        ControlTarget::Captain { convoy } | ControlTarget::Navigator { convoy } => SessionRepo::live(ledger)?
+        ControlTarget::Captain { convoy } => SessionRepo::live(ledger)?
             .into_iter()
             .filter(|s| s.kind == target.kind() && s.convoy.as_ref() == Some(convoy))
             .collect(),
@@ -1527,7 +1520,6 @@ fn control<H: SessionHost>(ledger: &impl Ledger, host: &H, verb: Verb, target: &
     match target {
         ControlTarget::Cog { cog, ticket } => control_cog(ledger, host, verb, *cog, ticket),
         ControlTarget::Captain { convoy } => control_captain(ledger, host, verb, convoy),
-        ControlTarget::Navigator { .. } => hold_sessions(ledger, host, verb, live_sessions_for(ledger, target)?),
         ControlTarget::Lookout { iid } => control_lookout(ledger, host, verb, *iid),
     }
 }
@@ -1562,8 +1554,7 @@ fn control_captain<H: SessionHost>(ledger: &impl Ledger, host: &H, verb: Verb, c
         Verb::Anchor | Verb::Sink => ConvoyRepo::anchor(ledger, convoy, &now)?,
         Verb::Weigh => ConvoyRepo::weigh(ledger, convoy, &now)?,
     }
-    let navigator = ControlTarget::Navigator { convoy: convoy.clone() };
-    for s in live_sessions_for(ledger, &ControlTarget::Captain { convoy: convoy.clone() })?.into_iter().chain(live_sessions_for(ledger, &navigator)?) {
+    for s in live_sessions_for(ledger, &ControlTarget::Captain { convoy: convoy.clone() })? {
         signal(ledger, host, verb, &s)?;
     }
     Ok(())
@@ -1880,7 +1871,7 @@ mod tests {
         healthy: true,
         policy: domain::LinePolicy {
             captain_sleep_secs: 0,
-            navigator_sleep_secs: 0,
+            chart_sleep_secs: 0,
             review_settle_secs: 0,
             boatswains: 0,
             lookouts: 1,
@@ -2241,7 +2232,7 @@ mod tests {
         let e = in_convoy(&db, &c9, &three).unwrap_err().to_string();
         assert!(e.contains("isn't in convoy PROJ-9"), "{e}");
 
-        let amend = Amend { captain: c9.clone(), why: "AC2 points at the blocker that owns it; behaviour kept".into(), case: Some(CaseId(12)), by: CrewKind::Captain };
+        let amend = Amend { captain: c9.clone(), why: "AC2 points at the blocker that owns it; behaviour kept".into(), case: Some(CaseId(12)) };
         amend_ticket(&db, &tracker, &one, "## ACs\n- AC2: as PROJ-2 delivers it\n", &amend).unwrap();
         let (on, note) = tracker.comments.borrow()[0].clone();
         assert_eq!(on, one);
@@ -2250,18 +2241,6 @@ mod tests {
         assert_eq!(db.events_of(EventKind::TicketAmended).unwrap().len(), 1);
         assert!(edit_ticket(&db, &tracker, &three, "x", Some(&amend), None).is_err(), "outside its convoy: refused");
         assert_eq!(tracker.comments.borrow().len(), 1, "…before anything is written");
-    }
-
-    #[test]
-    fn a_navigator_never_edits_a_tickets_text() {
-        let db = SqliteLedger::in_memory().unwrap();
-        let c9 = ConvoyKey("PROJ-9".into());
-        let tracker = FakeTracker::new(vec![TrackerTicket { convoy: Some(c9.clone()), ..tt("PROJ-1", TicketStatus::Todo) }]);
-        sync::sync_board(&db, &tracker, "now").unwrap();
-        let amend = Amend { captain: c9, why: "AC4 narrowed".into(), case: None, by: CrewKind::Navigator };
-        let refused = edit_ticket(&db, &tracker, &TicketKey("PROJ-1".into()), "new text", Some(&amend), None).unwrap_err();
-        assert!(refused.to_string().contains("--not-ready"), "{refused}");
-        assert!(db.events_of(EventKind::TicketAmended).unwrap().is_empty());
     }
 
     #[test]
@@ -2302,7 +2281,7 @@ mod tests {
         let tracker = FakeTracker::new(vec![TrackerTicket { convoy: Some(c9.clone()), ..tt("PROJ-1", TicketStatus::Todo) }]);
         sync::sync_board(&db, &tracker, "now").unwrap();
         let one = TicketKey("PROJ-1".into());
-        let amend = Amend { captain: c9, why: "AC4 narrowed to live mode".into(), case: None, by: CrewKind::Captain };
+        let amend = Amend { captain: c9, why: "AC4 narrowed to live mode".into(), case: None };
         let long: String = (0..4000).map(|i| format!("- AC line {i}\n")).collect();
         amend_ticket(&db, &tracker, &one, &long, &amend).unwrap();
 
@@ -2316,7 +2295,7 @@ mod tests {
     }
 
     #[test]
-    fn a_navigator_settles_its_convoys_proposals_into_it_and_says_why() {
+    fn a_charted_convoys_captain_settles_its_proposals_undelegated_and_says_why() {
         let db = SqliteLedger::in_memory().unwrap();
         let (c9, c8) = (ConvoyKey("PROJ-9".into()), ConvoyKey("PROJ-8".into()));
         db.open(&c9, None, false, "t1").unwrap();
@@ -2328,19 +2307,20 @@ mod tests {
         let raised = propose(&db, &tracker, Some(TicketKey("PROJ-1".into())), existing(None)).unwrap().0;
         let bound = propose(&db, &tracker, Some(TicketKey("PROJ-2".into())), existing(Some(&c9))).unwrap().0;
         let elsewhere = propose(&db, &tracker, Some(TicketKey("PROJ-2".into())), existing(None)).unwrap().0;
-        let nav = Lane { convoy: c9.clone(), why: "side work, off the path".into(), by: CrewKind::Navigator };
+        let nav = Lane { convoy: c9.clone(), why: "side work, off the path".into() };
 
-        assert!(settles(&db, Some(&nav), &raised, Some(&c9)).unwrap_err().to_string().contains("has no navigator"), "a goal is its mandate");
+        assert!(settles(&db, Some(&nav), &raised, Some(&c9)).unwrap_err().to_string().contains("isn't delegated"), "no goal, undelegated: the operator's");
         db.set_goal(&c9, &TicketKey("PROJ-1".into()), "t2").unwrap();
         assert!(settles(&db, Some(&nav), &raised, Some(&c9)).is_ok(), "raised from its ticket, undelegated too");
         assert!(settles(&db, Some(&nav), &bound, Some(&c9)).is_ok(), "bound for it");
         assert!(settles(&db, Some(&nav), &elsewhere, Some(&c9)).is_err(), "another convoy's");
         assert!(settles(&db, Some(&nav), &raised, Some(&c8)).is_err(), "into its own convoy only");
+        assert!(settles(&db, Some(&Lane { why: " ".into(), ..nav.clone() }), &raised, Some(&c9)).unwrap_err().to_string().contains("says why"), "with a why");
 
         let key = accept_proposal(&db, &tracker, &raised, Some(c9.clone())).unwrap();
         settled(&db, &raised, Some(&nav), Some(&key)).unwrap();
         let e = &db.events_of(EventKind::ProposalSettled).unwrap()[0];
-        assert_eq!((e.entity_ref.as_str(), &e.payload["cog"], &e.payload["why"], &e.payload["accepted_as"]), ("PROJ-9", &serde_json::json!("navigator"), &serde_json::json!("side work, off the path"), &serde_json::json!("PROJ-7")));
+        assert_eq!((e.entity_ref.as_str(), &e.payload["cog"], &e.payload["why"], &e.payload["accepted_as"]), ("PROJ-9", &serde_json::json!("captain"), &serde_json::json!("side work, off the path"), &serde_json::json!("PROJ-7")));
     }
 
     #[test]
@@ -2363,7 +2343,7 @@ mod tests {
 
         let draft = TicketDraft { title: "Fix CI".into(), kind: "bug".into(), description: "…".into(), convoy: None, blocked_by: vec![], labels: vec![], components: vec![], points: None, priority: None, fix_versions: vec![] };
         let ours = propose(&db, &tracker, Some(one.clone()), Proposed::New(draft.clone())).unwrap().0;
-        let captain = Lane { convoy: c9.clone(), why: String::new(), by: CrewKind::Captain };
+        let captain = Lane { convoy: c9.clone(), why: String::new() };
         assert!(settles(&db, Some(&captain), &ours, None).is_ok(), "into its own convoy");
         assert!(settles(&db, Some(&captain), &ours, Some(&tender)).is_ok(), "into a standing one");
         assert!(settles(&db, Some(&captain), &ours, Some(&ConvoyKey("PROJ-77".into()))).is_err(), "never another convoy");
@@ -2450,7 +2430,7 @@ mod tests {
         let tracker = FakeTracker::new(vec![in_("PROJ-1", &nine), in_("PROJ-2", &nine), in_("PROJ-3", &eight)]);
         sync::sync_board(&db, &tracker, "now").unwrap();
         let (one, two, three) = (TicketKey("PROJ-1".into()), TicketKey("PROJ-2".into()), TicketKey("PROJ-3".into()));
-        let lane = Lane { convoy: nine.clone(), why: "deferrable: off the path".into(), by: CrewKind::Navigator };
+        let lane = Lane { convoy: nine.clone(), why: "deferrable: off the path".into() };
         let edge = |t: &TicketKey, o: &TicketKey, on| lane_link(&db, &tracker, t, o, domain::TicketLink::BlockedBy, on, &lane);
         let blockers = || TicketRepo::get(&db, &one).unwrap().unwrap().blocked_by;
 
@@ -2463,7 +2443,7 @@ mod tests {
         assert_eq!(blockers(), vec![two.clone()]);
 
         let (on, note) = tracker.comments.borrow().last().cloned().unwrap();
-        assert_eq!((on, note.as_str()), (one.clone(), "Edge by the navigator of convoy PROJ-9: blocked by PROJ-2. deferrable: off the path"));
+        assert_eq!((on, note.as_str()), (one.clone(), "Edge by the captain of convoy PROJ-9: blocked by PROJ-2. deferrable: off the path"));
         assert_eq!((db.events_of(EventKind::TicketUnblocked).unwrap().len(), db.events_of(EventKind::TicketBlocked).unwrap().len()), (1, 1));
     }
 
@@ -2509,7 +2489,7 @@ mod tests {
         assert!(settle_amendment(&db, &AmendmentId(2), false, "", Some(&nine)).is_err(), "a refusal says why");
         assert!(settle_amendment(&db, &AmendmentId(2), true, "security", Some(&nine)).unwrap().contains("referred"));
 
-        let amend = Amend { captain: nine.clone(), why: "AC4 added, behaviour kept".into(), case: None, by: CrewKind::Captain };
+        let amend = Amend { captain: nine.clone(), why: "AC4 added, behaviour kept".into(), case: None };
         assert!(edit_ticket(&db, &tracker, &TicketKey("PROJ-3".into()), "## Outcome", Some(&amend), Some(&AmendmentId(2))).is_err(), "applied on its own ticket only");
         edit_ticket(&db, &tracker, &p2, "## Outcome\n- AC4", Some(&amend), Some(&AmendmentId(2))).unwrap();
         let done = db.amendment(&AmendmentId(2)).unwrap().unwrap();
@@ -2530,7 +2510,7 @@ mod tests {
         let tracker = FakeTracker::new(vec![from, mine, tt("PROJ-3", TicketStatus::Todo), theirs, elsewhere]);
         sync::sync_board(&db, &tracker, "now").unwrap();
         let p1 = TicketKey("PROJ-1".into());
-        let amend = Amend { captain: nine, why: "AC1 names preprod, behaviour kept".into(), case: None, by: CrewKind::Captain };
+        let amend = Amend { captain: nine, why: "AC1 names preprod, behaviour kept".into(), case: None };
         let apply = |key: &str, n: i64| {
             let t = TicketKey(key.into());
             file_amendment(&db, &tracker, p1.clone(), t.clone(), "AC1 + preprod".into(), vec![]).unwrap();
@@ -2565,6 +2545,23 @@ mod tests {
         drop_proposal(&db, &tracker, &id).unwrap();
         close_convoy(&db, &c9, false).unwrap();
         assert!(ConvoyRepo::active(&db).unwrap().is_empty(), "settled: it closes");
+    }
+
+    #[test]
+    fn a_captains_slice_says_chart_only_when_its_goaled_convoy_moved_since_its_last_chart() {
+        let db = SqliteLedger::in_memory().unwrap();
+        let c9 = ConvoyKey("PROJ-9".into());
+        let tracker = FakeTracker::new(vec![TrackerTicket { convoy: Some(c9.clone()), ..tt("PROJ-1", TicketStatus::Todo) }]);
+        sync::sync_board(&db, &tracker, "now").unwrap();
+        db.open(&c9, None, false, "t1").unwrap();
+        let chart = |db: &SqliteLedger| build_convoy_view(db, &c9, false).unwrap().chart;
+        assert!(!chart(&db), "no goal: nothing to chart");
+        db.set_goal(&c9, &TicketKey("PROJ-1".into()), "2026-01-01T00:00:00Z").unwrap();
+        assert!(chart(&db), "never charted");
+        db.append("2026-01-01T00:10:00Z", EventKind::ConvoyCharted, EntityKind::Convoy, "PROJ-9", &serde_json::json!({})).unwrap();
+        assert!(!chart(&db), "charted, nothing moved since");
+        TicketRepo::set_held(&db, &TicketKey("PROJ-1".into()), true, Some("not Ready"), "2026-01-01T00:20:00Z").unwrap();
+        assert!(chart(&db), "a hold since: chart again");
     }
 
     #[test]

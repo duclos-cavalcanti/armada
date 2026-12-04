@@ -22,8 +22,8 @@
 #   fleet/impl         $1=ticket  $2=kind  $3=tmux_session  $4=state  $5=mr_iid
 #   fleet/merge        $1=ticket  $2=mr_iid  $3=url  $4=sailor_tmux  $5=sailor_state
 #   fleet/reviews      $1=mr_iid  $2=url  $3=lookout_tmux
-#   fleet/convoys      $1=key  $2=title  $3=captain_tmux  $4=navigator_tmux
-#   fleet/navigators   $1=key  $2=title  $3=navigator_tmux   (a boatswain's row: fleet/impl)
+#   fleet/convoys      $1=key  $2=title  $3=captain_tmux
+#   fleet/charts       $1=key  $2=title  $3=captain_tmux   (a boatswain's row: fleet/impl)
 #   fleet/proposals    $1=kind(proposal|anchored)  $2=ref(proposal id | ticket key)
 #
 # Forge- and tracker-neutral: links come from the fleet itself (`fleetc -C "$FLEET_PROJECT_DIR"`,
@@ -98,13 +98,12 @@ main() {
     case "$coord/$key" in
         # ---- Fleet · convoys ----------------------------------------------
         fleet/convoys/enter) launch_tmux "${3:-}" "convoy ${1:-} has no captain" ;;
-        fleet/convoys/n) launch_tmux "${4:-}" "convoy ${1:-} has no navigator" ;;
         fleet/convoys/t) copy_ticket "${1:-}" ;;
         fleet/convoys/a) [ -n "${1:-}" ] || fail "no convoy on this row"; convene "$1" "Let's take a look at convoy $1." ;;
 
-        # ---- Fleet · navigators ----------------------------------------------------
-        fleet/navigators/enter) launch_tmux "${3:-}" "convoy ${1:-} has no navigator at sea: it waits for its convoy to move" ;;
-        fleet/navigators/t) copy_ticket "${1:-}" ;;
+        # ---- Fleet · charts ---------------------------------------------------------
+        fleet/charts/enter) launch_tmux "${3:-}" "convoy ${1:-} has no captain at sea: it charts once its convoy moves" ;;
+        fleet/charts/t) copy_ticket "${1:-}" ;;
 
         # ---- Fleet · proposals and held tickets ($1 tells them apart) ------------
         # enter reads a proposal, or switches to an anchored ticket's boatswain; a/d settle a

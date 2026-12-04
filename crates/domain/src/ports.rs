@@ -64,8 +64,7 @@ pub trait SessionRepo {
     fn lookouts_launched(&self, ship: &ShipId) -> Result<u64>;
     fn last_captain_launch(&self, convoy: &ConvoyKey) -> Result<Option<String>>;
     fn last_captain_finish(&self, convoy: &ConvoyKey) -> Result<Option<String>>;
-    fn last_navigator_launch(&self, convoy: &ConvoyKey) -> Result<Option<String>>;
-    fn last_navigator_finish(&self, convoy: &ConvoyKey) -> Result<Option<String>>;
+    fn last_chart(&self, convoy: &ConvoyKey) -> Result<Option<String>>;
 }
 
 pub trait ShipRepo {

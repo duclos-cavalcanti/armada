@@ -11,7 +11,7 @@ single static binary, no runtime dependencies.
 
 Cycle with `Tab` / `S-Tab`:
 
-- **Fleet** — the line, top-down: the open convoys and their navigators, every order and what
+- **Fleet** — the line, top-down: the open convoys and their charts, every order and what
   waits to enter the line, then the builders and the ships being landed. Some slots hold more than
   one pane: `l` / `h` turn to the next / previous, and the title peeks at the others
   (`/ Hands (3) · Proposals (2) · Held (40)`). Every cog reads the same two ways. Its **state** is
@@ -24,9 +24,10 @@ Cycle with `Tab` / `S-Tab`:
     `enter` switches to the captain, `a` convenes an admiral to take a look at the convoy (in a
     window of your session, on the provider fleetd launches admirals with: `fleetc settings env admiral`). On every other pane, a ticket on its convoy's critical path
     is starred beside the convoy (`#2*`);
-  - **Navigators** — each convoy with a goal and its navigator: its state and liveness, its last
-    report, when its last pass launched, its path's size, held tickets and open proposals (`enter`
-    switches to it, `t` copies the convoy's epic's link). Under it, each boatswain grooming one of its
+  - **Charts** — each convoy with a goal, whose captain charts its critical path: `due` once it
+    moved since its last chart (its next captain pass charts it), else `charted`; the captain's
+    liveness and report, when it was last charted, its path's size, held tickets and open proposals
+    (`enter` switches to the captain, `t` copies the convoy's epic's link). Under it, each boatswain grooming one of its
     convoy's tickets (`└─ 2.1 PROJ-7`); a boatswain on any other ticket gets its own row below
     (`enter` switches to one, `t` copies its ticket's link);
   - **Dispatch** — the workers' orders (auto-implemented), with their phase (waiting /

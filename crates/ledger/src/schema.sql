@@ -26,9 +26,9 @@ CREATE TABLE IF NOT EXISTS ticket_blocks (
 -- Running crew members. ended_at NULL = live (the only lifecycle fact).
 CREATE TABLE IF NOT EXISTS sessions (
     id                 INTEGER PRIMARY KEY,
-    kind               TEXT NOT NULL CHECK (kind IN ('worker','sailor','hand','captain','lookout','admiral','boatswain','navigator')),
+    kind               TEXT NOT NULL CHECK (kind IN ('worker','sailor','hand','captain','lookout','admiral','boatswain')),
     ticket             TEXT REFERENCES tickets(key),    -- nullable; worker/sailor/admiral/boatswain require one (CHECK below)
-    convoy             TEXT,                             -- nullable; a captain commands one, a navigator charts one (CHECK below)
+    convoy             TEXT,                             -- nullable; a captain commands one (CHECK below)
     worktree_path      TEXT NOT NULL,
     tmux_session       TEXT NOT NULL,
     harness_session_id TEXT,
@@ -38,8 +38,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     ship               INTEGER REFERENCES ships(id),     -- the MR a lookout reviews
     -- a worker/sailor/admiral/boatswain is bound to a ticket; a captain/hand/lookout may be ticketless.
     CHECK (ticket IS NOT NULL OR kind NOT IN ('worker','sailor','admiral','boatswain')),
-    -- a captain commands a convoy; a navigator charts one.
-    CHECK (kind NOT IN ('captain','navigator') OR convoy IS NOT NULL)
+    -- a captain commands a convoy.
+    CHECK (kind <> 'captain' OR convoy IS NOT NULL)
 );
 -- DB-enforced spawn lock: one LIVE ticket-cog per (ticket, kind). NULLs are distinct
 -- in a unique index, so ticketless cogs (captains) never collide here — they get their
@@ -49,9 +49,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_live_crew_per_ticket
 -- ...and one LIVE captain per convoy.
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_captain_per_convoy
     ON sessions(convoy) WHERE kind = 'captain' AND ended_at IS NULL;
--- ...and one LIVE navigator per convoy.
-CREATE UNIQUE INDEX IF NOT EXISTS one_live_navigator_per_convoy
-    ON sessions(convoy) WHERE kind = 'navigator' AND ended_at IS NULL;
 -- ...and one LIVE lookout per allied ship it reviews.
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_lookout_per_ship
     ON sessions(ship) WHERE kind = 'lookout' AND ended_at IS NULL;

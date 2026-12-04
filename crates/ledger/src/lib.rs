@@ -42,13 +42,9 @@ impl SqliteLedger {
     }
 
     fn latest_captain(&self, column: &str, convoy: &ConvoyKey) -> Result<Option<String>> {
-        self.latest_of(CrewKind::Captain, column, convoy)
-    }
-
-    fn latest_of(&self, kind: CrewKind, column: &str, convoy: &ConvoyKey) -> Result<Option<String>> {
         Ok(self.conn.query_row(
             &format!("SELECT max({column}) FROM sessions WHERE kind = ?2 AND convoy = ?1"),
-            params![convoy.0, kind.as_str()],
+            params![convoy.0, CrewKind::Captain.as_str()],
             |r| r.get(0),
         )?)
     }
@@ -314,6 +310,29 @@ const MIGRATIONS: &[&str] = &[
     // v22: the review loop's outcomes (findings, dispositions) — a new table, so schema.sql's
     // CREATE TABLE IF NOT EXISTS adds it; the step only marks the version.
     "SELECT 1;",
+    // v23: the captain charts its convoy; a navigator's past passes become its captain's, each finish a chart.
+    "INSERT INTO events(created_at, kind, entity_kind, entity_ref, payload_json)
+        SELECT ended_at, 'convoy_charted', 'convoy', convoy, '{}' FROM sessions WHERE kind = 'navigator' AND ended_at IS NOT NULL;
+    UPDATE sessions SET ended_at = coalesce(ended_at, created_at) WHERE kind = 'navigator';
+    CREATE TABLE sessions_v23 (
+        id                 INTEGER PRIMARY KEY,
+        kind               TEXT NOT NULL CHECK (kind IN ('worker','sailor','hand','captain','lookout','admiral','boatswain')),
+        ticket             TEXT REFERENCES tickets(key),
+        convoy             TEXT,
+        worktree_path      TEXT NOT NULL,
+        tmux_session       TEXT NOT NULL,
+        harness_session_id TEXT,
+        created_at         TEXT NOT NULL,
+        ended_at           TEXT,
+        anchored_at        TEXT,
+        ship               INTEGER REFERENCES ships(id),
+        CHECK (ticket IS NOT NULL OR kind NOT IN ('worker','sailor','admiral','boatswain')),
+        CHECK (kind <> 'captain' OR convoy IS NOT NULL)
+    );
+    INSERT INTO sessions_v23 (id, kind, ticket, convoy, worktree_path, tmux_session, harness_session_id, created_at, ended_at, anchored_at, ship)
+        SELECT id, CASE kind WHEN 'navigator' THEN 'captain' ELSE kind END, ticket, convoy, worktree_path, tmux_session, harness_session_id, created_at, ended_at, anchored_at, ship FROM sessions;
+    DROP TABLE sessions;
+    ALTER TABLE sessions_v23 RENAME TO sessions;",
 ];
 
 /// The ledger's schema version (SQLite `user_version`): one past its last migration.
@@ -685,12 +704,12 @@ impl SessionRepo for SqliteLedger {
         self.latest_captain("ended_at", convoy)
     }
 
-    fn last_navigator_launch(&self, convoy: &ConvoyKey) -> Result<Option<String>> {
-        self.latest_of(CrewKind::Navigator, "created_at", convoy)
-    }
-
-    fn last_navigator_finish(&self, convoy: &ConvoyKey) -> Result<Option<String>> {
-        self.latest_of(CrewKind::Navigator, "ended_at", convoy)
+    fn last_chart(&self, convoy: &ConvoyKey) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT max(created_at) FROM events WHERE kind IN (?2, ?3) AND entity_kind = ?4 AND entity_ref = ?1",
+            params![convoy.0, EventKind::ConvoyCharted.as_str(), EventKind::ConvoyNavigated.as_str(), EntityKind::Convoy.as_str()],
+            |r| r.get(0),
+        )?)
     }
 
     fn start(&self, s: &Session) -> Result<Option<SessionId>> {
@@ -1229,9 +1248,18 @@ mod tests {
         db.start(&Session { created_at: "2026-01-02T00:00:00Z".into(), ..captain_on("PROJ-100") }).unwrap().unwrap();
         assert_eq!(db.last_captain_launch(&convoy).unwrap().as_deref(), Some("2026-01-02T00:00:00Z"));
         assert_eq!(db.last_captain_finish(&convoy).unwrap().as_deref(), Some("2026-01-01T00:05:00Z"), "the live one hasn't finished");
-        assert_eq!(db.last_navigator_launch(&convoy).unwrap(), None, "a captain's launch isn't a navigator's");
-        db.start(&Session { kind: CrewKind::Navigator, created_at: "2026-01-03T00:00:00Z".into(), ..captain_on("PROJ-100") }).unwrap().unwrap();
-        assert_eq!(db.last_navigator_launch(&convoy).unwrap().as_deref(), Some("2026-01-03T00:00:00Z"));
+    }
+
+    #[test]
+    fn a_convoys_last_chart_is_its_newest_charted_pass() {
+        let db = SqliteLedger::in_memory().unwrap();
+        let convoy = ConvoyKey("PROJ-100".into());
+        assert_eq!(db.last_chart(&convoy).unwrap(), None, "never charted");
+        for at in ["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"] {
+            db.append(at, EventKind::ConvoyCharted, EntityKind::Convoy, "PROJ-100", &serde_json::json!({})).unwrap();
+        }
+        db.append("2026-01-03T00:00:00Z", EventKind::ConvoyCharted, EntityKind::Convoy, "PROJ-200", &serde_json::json!({})).unwrap();
+        assert_eq!(db.last_chart(&convoy).unwrap().as_deref(), Some("2026-01-02T00:00:00Z"), "its own, newest");
     }
 
     #[test]
@@ -3029,22 +3057,6 @@ mod repo_tests {
     }
 
     #[test]
-    fn a_navigator_charts_one_convoy_at_a_time() {
-        let db = SqliteLedger::in_memory().unwrap();
-        let k = ConvoyKey("PROJ-100".into());
-        db.open(&k, None, false, "t1").unwrap();
-
-        let navigator = Session { kind: CrewKind::Navigator, tmux_session: "navigator-PROJ-100".into(), ..captain_on("PROJ-100") };
-        let id = db.start(&navigator).unwrap().expect("one per convoy");
-        assert!(db.start(&navigator).unwrap().is_none(), "a second live one is a benign skip");
-        assert!(db.start(&captain_on("PROJ-100")).unwrap().is_some(), "beside the convoy's captain");
-        assert!(db.start(&Session { convoy: None, tmux_session: "navigator-x".into(), ..navigator }).is_err(), "never convoyless");
-        SessionRepo::end(&db, &id, "t4").unwrap();
-        assert_eq!(db.last_navigator_finish(&k).unwrap().as_deref(), Some("t4"));
-        assert_eq!(db.last_captain_finish(&k).unwrap(), None, "the captain's rest is its own");
-    }
-
-    #[test]
     fn a_boatswain_sits_on_a_ticket() {
         let db = db_with("PROJ-1");
         let boatswain = Session { kind: CrewKind::Boatswain, tmux_session: "boatswain-PROJ-1".into(), ..worker_on("PROJ-1") };
@@ -3085,6 +3097,36 @@ mod repo_tests {
         assert!(db.start(&boatswain).unwrap().is_some(), "a boatswain is a kind now");
         let alone = Ruling { by: Ruler::Captain, ruled_at: "t3".into(), ..ruling.clone() };
         assert!(db.rule_alone(&TicketKey("PROJ-1".into()), &alone).is_ok(), "a captain rules now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_v21_ledger_turns_its_navigators_into_captains_and_their_finishes_into_charts() {
+        let dir = std::env::temp_dir().join(format!("ledger-migrate-v22-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ledger.db").to_string_lossy().into_owned();
+        let convoy = ConvoyKey("PROJ-100".into());
+        let db = SqliteLedger::open(&path).unwrap();
+        let pass = db.start(&captain_on("PROJ-100")).unwrap().unwrap();
+        db.record(&Report { session: pass.clone(), state: CogState::Captain(CaptainState::Done), last_action: None, reported_at: "t1".into() }).unwrap();
+        SessionRepo::end(&db, &pass, "2026-01-01T00:05:00Z").unwrap();
+        drop(db);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF; {} ALTER TABLE convoys DROP COLUMN navigation; UPDATE sessions SET kind = 'navigator', tmux_session = 'navigator-PROJ-100' WHERE id = {}; PRAGMA user_version = 21;",
+            MIGRATIONS.iter().find(|m| m.contains("sessions_v19")).unwrap(), pass.0
+        ))
+        .unwrap();
+        drop(conn);
+
+        let db = SqliteLedger::open(&path).unwrap();
+        assert_eq!(schema_version(&path).unwrap(), SCHEMA_VERSION, "stamped current");
+        assert_eq!(SessionRepo::get(&db, &pass).unwrap().map(|s| s.kind), Some(CrewKind::Captain), "its row kept, as its captain's");
+        assert!(ReportRepo::latest(&db, &pass).unwrap().is_some(), "its report kept");
+        assert_eq!(db.last_chart(&convoy).unwrap().as_deref(), Some("2026-01-01T00:05:00Z"), "its finish is the convoy's last chart");
+        assert!(db.start(&captain_on("PROJ-100")).unwrap().is_some(), "one live captain per convoy still holds");
+        assert!(db.start(&captain_on("PROJ-100")).unwrap().is_none(), "and still locks a second");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

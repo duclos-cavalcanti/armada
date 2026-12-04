@@ -25,7 +25,7 @@ through it instead of Steps 1 and 2: `/<that skill> [type]`. It drafts, checks t
 files it by its own discipline; `/fleet-ready-done`'s Ready is the floor beneath it, so check the
 filed ticket against it (`fleetc ticket <KEY>`) and fix a gap with `fleetc ticket edit`. A ticket
 bound for a convoy takes the convoy as its epic (`--convoy <C>`) whatever epic the skill would pick:
-a captain files only into its own. Wire its blockers after (`fleetc ticket block <KEY> --by <KEY>`, with `--why "<…>"` from a captain or navigator).
+a captain files only into its own. Wire its blockers after (`fleetc ticket block <KEY> --by <KEY>`, with `--why "<…>"` from a captain).
 
 ## Step 1 — Draft
 

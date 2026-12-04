@@ -38,7 +38,7 @@ pub struct CogRow {
 }
 
 pub enum Charted<'a> {
-    Navigator(&'a Convoy),
+    Chart(&'a Convoy),
     Boatswain { cog: &'a CogRow, branch: Option<Branch> },
 }
 
@@ -148,7 +148,8 @@ pub struct Fleet {
     pub critical: HashSet<TicketKey>,
     /// Each open convoy's latest captain launch (its key → when), if it ever had one.
     pub captain_launched: HashMap<String, String>,
-    pub navigator_launched: HashMap<String, String>,
+    /// Each charted convoy's last chart (its key → when) and whether it moved since: its next pass charts.
+    pub charted: HashMap<String, (Option<String>, bool)>,
     /// Each convoy's inspection verdicts: `(refuted, confirmed)`.
     pub verdicts: HashMap<String, (i64, i64)>,
     /// Work cogs found mid-ticket, waiting on the operator to accept or drop it.
@@ -218,7 +219,7 @@ impl Fleet {
             match session.kind {
                 CrewKind::Worker => workers.push(cog(session)?),
                 CrewKind::Hand => hands.push(cog(session)?),
-                CrewKind::Captain | CrewKind::Navigator | CrewKind::Lookout => crew.push(cog(session)?),
+                CrewKind::Captain | CrewKind::Lookout => crew.push(cog(session)?),
                 CrewKind::Sailor | CrewKind::Admiral => {}
                 CrewKind::Boatswain => boatswains.push(cog(session)?),
             }
@@ -306,13 +307,18 @@ impl Fleet {
 
         let convoys = ConvoyRepo::active(&db)?;
         let critical = domain::critical_paths(&convoys, &board);
-        let (mut captain_launched, mut navigator_launched) = (HashMap::new(), HashMap::new());
+        let (mut captain_launched, mut charted) = (HashMap::new(), HashMap::new());
         for c in &convoys {
             if let Some(at) = db.last_captain_launch(&c.key)? {
                 captain_launched.insert(c.key.0.clone(), at);
             }
-            if let Some(at) = db.last_navigator_launch(&c.key)? {
-                navigator_launched.insert(c.key.0.clone(), at);
+            if c.goal.is_some() && !c.standing {
+                let last = db.last_chart(&c.key)?;
+                let moved = match last.as_deref() {
+                    Some(since) => db.convoy_changed_since(&c.key, since)?,
+                    None => true,
+                };
+                charted.insert(c.key.0.clone(), (last, moved));
             }
         }
         // Held with no order, still open, in an open convoy: a captain's not-Ready ticket, or a
@@ -343,7 +349,7 @@ impl Fleet {
             convoys,
             critical,
             captain_launched,
-            navigator_launched,
+            charted,
             verdicts: db.verdicts()?.into_iter().map(|(c, r, k)| (c.0, (r, k))).collect(),
             held,
             // A ledger older than the proposals table has none — fleetd adds it on its next start.
@@ -415,12 +421,8 @@ impl Fleet {
         self.convoy_cog(CrewKind::Captain, convoy)
     }
 
-    pub fn navigator_of(&self, convoy: &domain::ConvoyKey) -> Option<&CogRow> {
-        self.convoy_cog(CrewKind::Navigator, convoy)
-    }
-
-    pub fn navigated(&self) -> impl Iterator<Item = &Convoy> {
-        self.convoys.iter().filter(|c| (c.goal.is_some() && !c.standing) || self.navigator_of(&c.key).is_some())
+    pub fn charted_convoys(&self) -> impl Iterator<Item = &Convoy> {
+        self.convoys.iter().filter(|c| c.goal.is_some() && !c.standing)
     }
 
     pub fn path_of(&self, convoy: &domain::ConvoyKey) -> Vec<&Ticket> {
@@ -436,15 +438,15 @@ impl Fleet {
 
     pub fn chart(&self) -> Vec<Charted<'_>> {
         let convoy_of = |b: &CogRow| self.board.iter().find(|t| Some(&t.key) == b.session.ticket.as_ref()).and_then(|t| t.convoy.clone());
-        let navigated: Vec<&Convoy> = self.navigated().collect();
+        let charted: Vec<&Convoy> = self.charted_convoys().collect();
         let mut rows = Vec::new();
-        for c in &navigated {
-            rows.push(Charted::Navigator(c));
+        for c in &charted {
+            rows.push(Charted::Chart(c));
             let crew: Vec<&CogRow> = self.boatswains.iter().filter(|b| convoy_of(b).as_ref() == Some(&c.key)).collect();
             let n = crew.len();
             rows.extend(crew.into_iter().enumerate().map(|(i, cog)| Charted::Boatswain { cog, branch: Some(Branch { convoy: c.no, nth: i + 1, last: i + 1 == n }) }));
         }
-        let adrift = |b: &&CogRow| !navigated.iter().any(|c| convoy_of(b).as_ref() == Some(&c.key));
+        let adrift = |b: &&CogRow| !charted.iter().any(|c| convoy_of(b).as_ref() == Some(&c.key));
         rows.extend(self.boatswains.iter().filter(adrift).map(|cog| Charted::Boatswain { cog, branch: None }));
         rows
     }
@@ -627,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn a_boatswain_charts_under_its_tickets_navigator_and_alone_off_every_navigated_convoy() {
+    fn a_boatswain_charts_under_its_tickets_convoy_and_alone_off_every_charted_one() {
         let boatswain = |id: i64, key: &str| CogRow {
             session: Session {
                 id: domain::SessionId(id),
@@ -646,9 +648,9 @@ mod tests {
             age_secs: None,
             liveness: None,
         };
-        let navigated = Convoy { goal: Some(TicketKey("P-9".into())), ..convoy("C-2", 2, false) };
+        let goaled = Convoy { goal: Some(TicketKey("P-9".into())), ..convoy("C-2", 2, false) };
         let f = Fleet {
-            convoys: vec![navigated, convoy("C-4", 4, false)],
+            convoys: vec![goaled, convoy("C-4", 4, false)],
             board: vec![ticket("P-1", Some("C-2")), ticket("P-2", Some("C-4")), ticket("P-3", Some("C-2"))],
             boatswains: vec![boatswain(1, "P-1"), boatswain(2, "P-2"), boatswain(3, "P-3")],
             ..Default::default()
@@ -657,7 +659,7 @@ mod tests {
             .chart()
             .iter()
             .map(|row| match row {
-                Charted::Navigator(c) => c.key.0.clone(),
+                Charted::Chart(c) => c.key.0.clone(),
                 Charted::Boatswain { cog, branch: Some(b) } => format!("{}.{}{} {}", b.convoy, b.nth, if b.last { "." } else { "" }, cog.session.ticket.as_ref().unwrap().0),
                 Charted::Boatswain { cog, branch: None } => cog.session.ticket.as_ref().unwrap().0.clone(),
             })

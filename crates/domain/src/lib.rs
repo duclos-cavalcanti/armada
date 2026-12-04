@@ -88,7 +88,7 @@ id_newtype!(/// Monotonic event cursor (`GET /events?since=`).
 /// moved to the captain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CrewKind { Worker, Sailor, Hand, Captain, Lookout, Admiral, Boatswain, Navigator }
+pub enum CrewKind { Worker, Sailor, Hand, Captain, Lookout, Admiral, Boatswain }
 
 /// One named check of the fleet's health check, as `health_checked` records it (`payload.checks`):
 /// its group and name, what it checks, and how it stands. A `Fail` holds the lookouts; a `Warn`
@@ -157,10 +157,6 @@ pub enum AdmiralState { Escalated }
 #[serde(rename_all = "snake_case")]
 pub enum BoatswainState { Done, Escalated }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NavigatorState { Done, Escalated }
-
 /// A crew member's self-reported state, typed per cog. The `reports` table stores the
 /// string (`as_str`); readers widen it back with the session's `kind` via `parse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +168,6 @@ pub enum CogState {
     Lookout(LookoutState),
     Admiral(AdmiralState),
     Boatswain(BoatswainState),
-    Navigator(NavigatorState),
 }
 
 /// A ticket's workflow status — a cached mirror of the tracker (re-synced,
@@ -216,6 +211,7 @@ pub enum EventKind {
     EscalationInspected, EscalationRuled, EscalationRecommended,
     ConvoyOpened, ConvoyClosed, ConvoyPlanned, ConvoyGoalSet, ConvoyDelegated,
     ConvoyNavigated, // retired with the navigation flag: kept to read the ledger's past events
+    ConvoyCharted, // a captain's pass charted the convoy's critical path: the next chart waits on a move after it
     SessionAnchored, SessionWeighed,
     ConvoyAnchored, ConvoyWeighed,
     LookoutAnchored, LookoutWeighed,
@@ -411,6 +407,10 @@ pub struct ConvoyView {
     pub standing: bool,
     #[serde(default)]
     pub delegation: bool,
+    /// Chart this pass: the convoy has a goal and moved since its last chart. Only then does the
+    /// captain re-chart its critical path (its edges, seams and proposals).
+    #[serde(default)]
+    pub chart: bool,
     pub tickets: Vec<ConvoyTicketView>,
 }
 
@@ -1211,7 +1211,7 @@ impl Verdict {
 }
 
 impl CrewKind {
-    pub const ALL: [CrewKind; 8] = [
+    pub const ALL: [CrewKind; 7] = [
         CrewKind::Worker,
         CrewKind::Sailor,
         CrewKind::Hand,
@@ -1219,7 +1219,6 @@ impl CrewKind {
         CrewKind::Lookout,
         CrewKind::Admiral,
         CrewKind::Boatswain,
-        CrewKind::Navigator,
     ];
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -1230,7 +1229,6 @@ impl CrewKind {
             CrewKind::Lookout => "lookout",
             CrewKind::Admiral => "admiral",
             CrewKind::Boatswain => "boatswain",
-            CrewKind::Navigator => "navigator",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1242,7 +1240,6 @@ impl CrewKind {
             "lookout" => Some(Self::Lookout),
             "admiral" => Some(Self::Admiral),
             "boatswain" => Some(Self::Boatswain),
-            "navigator" => Some(Self::Navigator),
             _ => None,
         }
     }
@@ -1378,22 +1375,6 @@ impl BoatswainState {
     }
 }
 
-impl NavigatorState {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            NavigatorState::Done => "done",
-            NavigatorState::Escalated => "escalated",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "done" => Some(Self::Done),
-            "escalated" => Some(Self::Escalated),
-            _ => None,
-        }
-    }
-}
-
 impl CogState {
     /// Which cog this state belongs to (the enum variant carries it).
     pub fn cog(&self) -> CrewKind {
@@ -1405,7 +1386,6 @@ impl CogState {
             CogState::Lookout(_) => CrewKind::Lookout,
             CogState::Admiral(_) => CrewKind::Admiral,
             CogState::Boatswain(_) => CrewKind::Boatswain,
-            CogState::Navigator(_) => CrewKind::Navigator,
         }
     }
     pub fn as_str(&self) -> &'static str {
@@ -1417,7 +1397,6 @@ impl CogState {
             CogState::Lookout(s) => s.as_str(),
             CogState::Admiral(s) => s.as_str(),
             CogState::Boatswain(s) => s.as_str(),
-            CogState::Navigator(s) => s.as_str(),
         }
     }
     /// Widen a stored string back to a typed state, given the session's cog. The cog
@@ -1431,7 +1410,6 @@ impl CogState {
             CrewKind::Lookout => LookoutState::parse(s).map(CogState::Lookout),
             CrewKind::Admiral => AdmiralState::parse(s).map(CogState::Admiral),
             CrewKind::Boatswain => BoatswainState::parse(s).map(CogState::Boatswain),
-            CrewKind::Navigator => NavigatorState::parse(s).map(CogState::Navigator),
         }
     }
     /// The states a cog may report, in the order a cog meets them.
@@ -1453,7 +1431,6 @@ impl CogState {
             self,
             CogState::Sailor(SailorState::Sleeping)
                 | CogState::Captain(CaptainState::Done)
-                | CogState::Navigator(NavigatorState::Done)
                 | CogState::Boatswain(BoatswainState::Done)
                 | CogState::Lookout(LookoutState::Reviewed)
         )
@@ -1468,7 +1445,6 @@ impl CogState {
                 | CogState::Lookout(LookoutState::Escalated)
                 | CogState::Admiral(AdmiralState::Escalated)
                 | CogState::Boatswain(BoatswainState::Escalated)
-                | CogState::Navigator(NavigatorState::Escalated)
         )
     }
     /// A DELIBERATE non-terminal hold (a wait on blockers, a pipeline or a review, an anchor).
@@ -1600,7 +1576,7 @@ pub const GROOM_ROUNDS: u64 = 2;
 #[serde(default)]
 pub struct LinePolicy {
     pub captain_sleep_secs: u64,
-    pub navigator_sleep_secs: u64,
+    pub chart_sleep_secs: u64,
     pub review_settle_secs: u64,
     pub boatswains: i64,
     pub lookouts: i64,
@@ -1617,7 +1593,7 @@ impl Default for LinePolicy {
     fn default() -> Self {
         Self {
             captain_sleep_secs: 900,
-            navigator_sleep_secs: 3600,
+            chart_sleep_secs: 3600,
             review_settle_secs: 300,
             boatswains: 10,
             lookouts: 3,
@@ -1724,6 +1700,7 @@ impl EventKind {
             EventKind::ConvoyGoalSet => "convoy_goal_set",
             EventKind::ConvoyDelegated => "convoy_delegated",
             EventKind::ConvoyNavigated => "convoy_navigated",
+            EventKind::ConvoyCharted => "convoy_charted",
             EventKind::SessionAnchored => "session_anchored",
             EventKind::SessionWeighed => "session_weighed",
             EventKind::ConvoyAnchored => "convoy_anchored",
@@ -1766,6 +1743,7 @@ impl EventKind {
             "convoy_goal_set" => Some(Self::ConvoyGoalSet),
             "convoy_delegated" => Some(Self::ConvoyDelegated),
             "convoy_navigated" => Some(Self::ConvoyNavigated),
+            "convoy_charted" => Some(Self::ConvoyCharted),
             "session_anchored" => Some(Self::SessionAnchored),
             "session_weighed" => Some(Self::SessionWeighed),
             "convoy_anchored" => Some(Self::ConvoyAnchored),

@@ -796,7 +796,7 @@ mod tests {
         let [s] = segments(vec![work("lookout", None, Some("2026-12-01T10:10:00Z"))], &cfg(), at("2026-12-02T00:00:00Z")).try_into().unwrap();
         assert_eq!(s.head_sha, "8536bd2d0ff37551beb22d185ed7b6cb21501fdf");
         assert_eq!((s.category, s.reviewer_lane), ("mr_review", "armada_lookout"));
-        let mut odd = work("navigator", None, Some("2026-12-01T10:10:00Z"));
+        let mut odd = work("captain", None, Some("2026-12-01T10:10:00Z"));
         (odd.effort, odd.provider, odd.head_sha) = (None, None, Some("abc".into()));
         let [s] = segments(vec![odd], &cfg(), at("2026-12-02T00:00:00Z")).try_into().unwrap();
         assert_eq!((s.effort.as_str(), s.provider, s.head_sha.as_str(), s.category), ("unspecified", "anthropic", "", "orchestration"));

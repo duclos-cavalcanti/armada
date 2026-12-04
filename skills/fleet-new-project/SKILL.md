@@ -100,7 +100,7 @@ poll_secs          = 5
 sync_secs          = 300
 reconcile_secs     = 60
 captain_sleep_secs = 900
-navigator_sleep_secs = 3600            # a navigator's least rest between passes; it passes only once its convoy moved
+chart_sleep_secs   = 3600              # a captain's least rest between charts of its convoy's path; it charts only once the convoy moved
 boatswains         = 10
 lookouts           = 3
 self_lookouts      = -1                # lookouts on our own MRs, apart from the allies': -1 = no cap

@@ -322,8 +322,6 @@ pub struct ProposalCmd {
     #[serde(default)]
     pub captain: Option<String>,
     #[serde(default)]
-    pub navigator: bool,
-    #[serde(default)]
     pub why: Option<String>,
 }
 
@@ -353,8 +351,9 @@ pub struct TicketLinkCmd {
     pub captain: Option<String>,
     #[serde(default)]
     pub why: Option<String>,
+    /// The cog sending it (`FLEET_COG`), when one does: fleetd refuses a boatswain's edge.
     #[serde(default)]
-    pub navigator: bool,
+    pub cog: Option<String>,
 }
 
 /// Move a ticket into the active sprint, or back to the backlog (`POST /ticket-sprint`,
@@ -388,8 +387,6 @@ pub struct TicketTextCmd {
     pub case: Option<i64>,
     #[serde(default)]
     pub amendment: Option<i64>,
-    #[serde(default)]
-    pub navigator: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

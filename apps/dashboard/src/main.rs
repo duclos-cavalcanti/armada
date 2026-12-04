@@ -53,7 +53,7 @@ impl TabId {
     /// opens on the open convoys, then what waits on the operator before it can enter the line.
     pub fn panes(self) -> &'static [Pane] {
         match self {
-            TabId::Fleet => &[Pane::Convoys, Pane::Navigators, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
+            TabId::Fleet => &[Pane::Convoys, Pane::Charts, Pane::Dispatched, Pane::Impl, Pane::Merge, Pane::Reviews],
             TabId::Log => &[Pane::Log],
         }
     }
@@ -71,7 +71,7 @@ pub enum Pane {
     Merge,
     Reviews,
     Convoys,
-    Navigators,
+    Charts,
     Proposals,
     Held,
     Log,
@@ -87,7 +87,7 @@ impl Pane {
         Pane::Merge,
         Pane::Reviews,
         Pane::Convoys,
-        Pane::Navigators,
+        Pane::Charts,
         Pane::Proposals,
         Pane::Held,
         Pane::Log,
@@ -100,7 +100,7 @@ impl Pane {
             Pane::Merge => "fleet/merge",
             Pane::Reviews => "fleet/reviews",
             Pane::Convoys => "fleet/convoys",
-            Pane::Navigators => "fleet/navigators",
+            Pane::Charts => "fleet/charts",
             Pane::Proposals | Pane::Held => "fleet/proposals", // the row's kind tells them apart
             Pane::Log => "log/fleetd",
         }
@@ -111,7 +111,7 @@ impl Pane {
         match self {
             Pane::Dispatched => &[Pane::Dispatched, Pane::HandOrders, Pane::Proposals, Pane::Held],
             Pane::Impl => &[Pane::Impl, Pane::Hands],
-            Pane::Navigators => &[Pane::Navigators],
+            Pane::Charts => &[Pane::Charts],
             Pane::HandOrders => &[Pane::HandOrders],
             Pane::Hands => &[Pane::Hands],
             Pane::Proposals => &[Pane::Proposals],
@@ -241,7 +241,7 @@ impl App {
             Pane::Reviews => f.lookouts().count(),
             Pane::Convoys => f.convoys.len(),
             Pane::Proposals => f.proposals.len(),
-            Pane::Navigators => f.chart().len(),
+            Pane::Charts => f.chart().len(),
             Pane::Held => f.held.len(),
             Pane::Log => f.log.len(),
         }
@@ -256,8 +256,8 @@ impl App {
     ///   fleet/impl         ticket  kind  tmux_session  state  mr_iid
     ///   fleet/merge        ticket  mr_iid  url  sailor_tmux  sailor_state
     ///   fleet/reviews      mr_iid  url  lookout_tmux
-    ///   fleet/convoys      key  title  captain_tmux  navigator_tmux
-    ///   fleet/navigators   key  title  navigator_tmux   (a boatswain's row: fleet/impl)
+    ///   fleet/convoys      key  title  captain_tmux
+    ///   fleet/charts       key  title  captain_tmux   (a boatswain's row: fleet/impl)
     ///   fleet/proposals    kind(proposal|anchored)  ref(proposal id | ticket key)
     fn focused_action(&self) -> Option<(String, Vec<String>)> {
         let pane = self.pane();
@@ -300,12 +300,12 @@ impl App {
             }),
             Pane::Convoys => f.convoys.get(i).map(|c| {
                 let tmux = |cog: Option<&crate::source::CogRow>| cog.map(|s| s.session.tmux_session.clone()).unwrap_or_default();
-                vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), tmux(f.captain_of(&c.key)), tmux(f.navigator_of(&c.key))]
+                vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), tmux(f.captain_of(&c.key))]
             }),
             Pane::Proposals => f.proposals.get(i).map(|p| vec!["proposal".into(), p.id.0.to_string()]),
-            Pane::Navigators => f.chart().into_iter().nth(i).map(|row| match row {
-                source::Charted::Navigator(c) => {
-                    let tmux = f.navigator_of(&c.key).map(|n| n.session.tmux_session.clone()).unwrap_or_default();
+            Pane::Charts => f.chart().into_iter().nth(i).map(|row| match row {
+                source::Charted::Chart(c) => {
+                    let tmux = f.captain_of(&c.key).map(|n| n.session.tmux_session.clone()).unwrap_or_default();
                     vec![c.key.0.clone(), c.title.clone().unwrap_or_default(), tmux]
                 }
                 source::Charted::Boatswain { cog: c, .. } => {

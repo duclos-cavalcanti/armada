@@ -32,7 +32,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc status   --cog <kind> [--ticket <KEY-N>|--convoy <KEY>] --state <state> [--last-action <text>]\n  \
      fleetc dispatch --ticket <KEY-N> --ac <summary> [--hand] [--fork-from <ref>] [--worktree <path>] [--park-at <where>]\n  \
      fleetc hand     [--worktree <path>]   (ticketless operator-driven hand in a worktree; defaults to cwd)\n  \
-     fleetc convoy   open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] | close [<KEY>]   (the plan ties its tickets together; the goal proves its outcome, and its critical path is all it waits on; standing: fleet-wide work, never delivered; delegation: its captain rules each confirmed escalation, referring to you only what has no way out; a convoy with a goal, under way and not standing, has a navigator, which keeps its critical path groomed; re-opening keeps what you leave out; a teammate's ticket in the epic is an ally: never dispatched, still a blocker)\n  \
+     fleetc convoy   open <KEY> [--title <text>] [--plan <file|->] [--goal <KEY-N>] [--standing] [--delegation on|off] | close [<KEY>]   (the plan ties its tickets together; the goal proves its outcome, and its critical path is all it waits on; standing: fleet-wide work, never delivered; delegation: its captain rules each confirmed escalation, referring to you only what has no way out; in a convoy with a goal, under way and not standing, its captain also charts the critical path whenever the convoy moved; re-opening keeps what you leave out; a teammate's ticket in the epic is an ally: never dispatched, still a blocker)\n  \
      fleetc convoy   add <KEY> <KEY-N> [--hand] | remove <KEY> <KEY-N>   (a ticket joins the convoy — its only one, for a hand with --hand — or an added one leaves; only one that's yours or nobody's, assigned to you: a teammate's is refused NOT-OURS)\n  \
      fleetc convoy   list | plan [<KEY>] [--history]   (the active convoys + their open tickets | a convoy's plan; --history: each change as a diff)\n  \
      fleetc anchor   <KEY-N> [--reason <why>] [--not-ready]   (hold everything on it: off the frontier, its cogs stopped, its MR disarmed + drafted; --not-ready: a captain's Ready check failed it, and a boatswain is convened to groom it)\n  \
@@ -69,7 +69,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc ticket   [<KEY-N>] [--where]    (a ticket's full text; --where: its URL or file path)\n  \
      fleetc ticket   new --title <t> --type <story|bug|task|epic> [--convoy <KEY>] [--blocked-by <KEY-N>]… [--component <c>]… [--label <l>]… [--points <N>] [--priority <p>] [--fix-version <v>]… [--body <text>|-]   (prints the new key)\n  \
      fleetc ticket   search <query> | --terms <term>… [--convoy <KEY>] [--full]   (the tickets it matches, one line each, or in full; Jira: the query is JQL; --terms: the open tickets whose title or description holds every term, a hyphen read as a space — the duplicate check)\n  \
-     fleetc ticket   block|unblock <KEY-N> --by <KEY-N> [--why <text>]   (add or remove an 'is blocked by' edge; unblock: never a cog; a captain or navigator says why, commented on the ticket)\n  \
+     fleetc ticket   block|unblock <KEY-N> --by <KEY-N> [--why <text>]   (add or remove an 'is blocked by' edge; unblock: never a cog; a captain says why, commented on the ticket; never a boatswain)\n  \
      fleetc ticket   relate|unrelate <KEY-N> --to <KEY-N>   (add or remove a 'relates to' link, both ways; the fleet never acts on it)\n  \
      fleetc ticket   duplicate|unduplicate <KEY-N> --of <KEY-N>   (mark the first a duplicate of the second, or stop)\n  \
      fleetc ticket   link|unlink <KEY-N> --to <KEY-N> --type <name>   (a link of the tracker's own type, e.g. Jira's \"Work item split\": the first <its outward verb> the second)\n  \
@@ -82,7 +82,7 @@ const USAGE: &str = "usage: fleetc [-C <project-dir>] <verb> …   (the project:
      fleetc propose  --amend <KEY-N> --threads <id>[,<id>…] --body <text|->   (a sailor: ask its convoy's captain to edit another ticket for a reviewer's threads, the exact edit in the body; a newer ask replaces the open one)\n  \
      fleetc amendments [--ticket <KEY-N> | --convoy <KEY> | --all]   (the amendments asked from a ticket, or from a convoy's tickets: open, referred, applied, refused; a cog's own by default)\n  \
      fleetc amendment refuse|refer|applied <N> --why <text>   (a captain: refuse one, its why sent back to the threads, or refer it to the operator; the operator refuses; apply one with ticket edit --amendment, or mark it applied with no description edit: an edge, or a ticket at the tracker's size cap)\n  \
-     fleetc proposal [<id> | --convoy <KEY> | accept <id> [--convoy <KEY>] | drop <id>] [--why <text>]   (the open proposals; --convoy: those bound for it or raised from its tickets; one in full; a navigator settles its convoy's, with why; accept — official, into --convoy; drop — a proposed ticket is cancelled)\n  \
+     fleetc proposal [<id> | --convoy <KEY> | accept <id> [--convoy <KEY>] | drop <id>] [--why <text>]   (the open proposals; --convoy: those bound for it or raised from its tickets; one in full; a captain settles its charted convoy's, with why; accept — official, into --convoy; drop — a proposed ticket is cancelled)\n  \
      fleetc launch   --title <t> --body <text> [--ticket <KEY-N>] [--target <branch>] [--draft] [--worktree <path>]   (open the MR for the worktree's branch; prints its URL)\n  \
      fleetc settings [list | set <key> <value> | env <kind>]   (live config levers, no restart; each cog's provider, read-only; env: the env a cog kind launches with)\n  \
      fleetc project                   (the project checkout's path, from fleet.toml)\n  \
@@ -186,7 +186,7 @@ fn status(args: &[String]) -> Result<()> {
     let kind = CrewKind::parse(&cog).ok_or_else(|| anyhow!("invalid --cog: {cog}"))?;
     // The cog's own key fills in: a captain's convoy, a ticketed cog's ticket, a lookout's MR.
     let (ticket, convoy, iid) = match kind {
-        CrewKind::Captain | CrewKind::Navigator => (ticket, convoy.or_else(|| own("FLEET_CONVOY")), None),
+        CrewKind::Captain => (ticket, convoy.or_else(|| own("FLEET_CONVOY")), None),
         CrewKind::Lookout => (ticket, convoy, own("FLEET_SHIP").and_then(|s| s.parse().ok())),
         _ => (ticket.or_else(|| own("FLEET_TICKET")), convoy, None),
     };
@@ -339,7 +339,7 @@ fn convoy_list() -> Result<()> {
                 })
                 .collect();
             let title = c.title.unwrap_or_default();
-            let marks: String = [(c.standing, " (standing)"), (c.delegation, " (delegated)"), (c.goal.is_some() && !c.standing && c.anchored_at.is_none(), " (navigated)")].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
+            let marks: String = [(c.standing, " (standing)"), (c.delegation, " (delegated)"), (c.goal.is_some() && !c.standing && c.anchored_at.is_none(), " (charted)")].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
             (c.no, c.key.0, format!("{title}{marks}"), tickets)
         })
         .collect();
@@ -1063,7 +1063,7 @@ fn validate_cog_target(t: &wire::CogTarget, verb: &str) -> Result<()> {
                 bail!("{verb} --cog {cog}: --convoy is not valid — use --ticket");
             }
         }
-        "captain" | "navigator" => {
+        "captain" => {
             let c = convoy.ok_or_else(|| anyhow!("{verb} --cog {cog} needs --convoy <KEY>"))?;
             convoy_key(c, verb)?;
             if ticket.is_some() {
@@ -1217,7 +1217,7 @@ fn matches_target(s: &domain::Session, t: &wire::CogTarget, ship: Option<&domain
         CrewKind::Worker | CrewKind::Sailor | CrewKind::Hand | CrewKind::Admiral | CrewKind::Boatswain => {
             s.ticket.as_ref().map(|k| &k.0) == t.ticket.as_ref()
         }
-        CrewKind::Captain | CrewKind::Navigator => s.convoy.as_ref().map(|k| &k.0) == t.convoy.as_ref(),
+        CrewKind::Captain => s.convoy.as_ref().map(|k| &k.0) == t.convoy.as_ref(),
         CrewKind::Lookout => ship.is_none_or(|id| s.ship.as_ref() == Some(id)),
     }
 }
@@ -1756,10 +1756,10 @@ fn render_ticket(d: &serde_json::Value) -> String {
 /// `fleetc ticket new --title <t> --type <type> [--convoy <KEY>] [--blocked-by <KEY-N>]… [--body <text>|-]`
 /// — create a ticket in To Do; `--body -` reads the description from stdin. Prints the new key.
 fn ticket_new(args: &[String]) -> Result<()> {
-    if in_cog() && lane_convoy().is_none() {
+    if in_cog() && captain_convoy().is_none() {
         bail!("a cog doesn't file tickets — propose it for the operator: fleetc propose … (/fleet-propose)");
     }
-    post_and_print("/ticket-new", &wire::TicketNewCmd { captain: lane_convoy(), ..draft_flags(args, "ticket new")? })
+    post_and_print("/ticket-new", &wire::TicketNewCmd { captain: captain_convoy(), ..draft_flags(args, "ticket new")? })
 }
 
 /// The ticket-draft flags `ticket new` and `propose` share: `--title`, `--type`, `--convoy`,
@@ -1868,7 +1868,7 @@ fn amendments(args: &[String]) -> Result<()> {
         [flag, key] if flag == "--ticket" => Scope::Ticket(ticket_key(key, "amendments")?),
         [flag, key] if flag == "--convoy" => Scope::Convoy(convoy_key(key, "amendments")?),
         [flag] if flag == "--all" => Scope::Open,
-        [] => match (own("FLEET_TICKET"), lane_convoy()) {
+        [] => match (own("FLEET_TICKET"), captain_convoy()) {
             (Some(t), _) => Scope::Ticket(ticket_key(&t, "amendments (FLEET_TICKET)")?),
             (None, Some(c)) => Scope::Convoy(convoy_key(&c, "amendments (FLEET_CONVOY)")?),
             (None, None) => Scope::Open,
@@ -1939,7 +1939,7 @@ fn amendment(args: &[String]) -> Result<()> {
 /// cogs' proposals; never another cog.
 fn proposal(args: &[String]) -> Result<()> {
     let settling = args.first().is_some_and(|a| a == "accept" || a == "drop");
-    if settling && below_captain() && !is_navigator() {
+    if settling && below_captain() {
         bail!("a cog doesn't settle proposals — the operator does");
     }
     let (args, why) = match args.iter().position(|a| a == "--why") {
@@ -1947,11 +1947,7 @@ fn proposal(args: &[String]) -> Result<()> {
         None => (args.to_vec(), None),
     };
     let args = args.as_slice();
-    let navigator = is_navigator();
-    if settling && navigator && why.as_deref().is_none_or(|w| w.trim().is_empty()) {
-        bail!("a navigator's settle says why (--why): the path it serves, or the ticket that covers it");
-    }
-    let lane = if navigator { lane_convoy() } else { captain_convoy() };
+    let lane = captain_convoy();
     let id = |s: Option<&String>| -> Result<i64> {
         let s = s.ok_or_else(|| anyhow!("needs a proposal <id>"))?;
         s.parse().map_err(|_| anyhow!("a proposal id is a number, got {s:?}"))
@@ -1971,10 +1967,9 @@ fn proposal(args: &[String]) -> Result<()> {
                 [flag, c] if flag == "--convoy" => Some(convoy_key(c, "proposal accept")?),
                 _ => bail!("usage: fleetc proposal accept <id> [--convoy <KEY>]"),
             };
-            let convoy = if navigator { convoy.or_else(|| lane.clone()) } else { convoy };
-            post_and_print("/proposal-accept", &wire::ProposalCmd { id: id(args.get(1))?, convoy, captain: lane.clone(), navigator, why: why.clone() })?;
+            post_and_print("/proposal-accept", &wire::ProposalCmd { id: id(args.get(1))?, convoy, captain: lane.clone(), why: why.clone() })?;
         }
-        Some("drop") => post_and_print("/proposal-drop", &wire::ProposalCmd { id: id(args.get(1))?, convoy: None, captain: lane.clone(), navigator, why: why.clone() })?,
+        Some("drop") => post_and_print("/proposal-drop", &wire::ProposalCmd { id: id(args.get(1))?, convoy: None, captain: lane.clone(), why: why.clone() })?,
         Some(_) => {
             let want = id(args.first())?;
             let p = pending_proposals()?.into_iter().find(|p| p.id.0 == want).ok_or_else(|| anyhow!("no open proposal {want}"))?;
@@ -2058,7 +2053,7 @@ fn ticket_text(sub: &str, args: &[String]) -> Result<()> {
         points: None,
         priority: None,
         fix_versions: None,
-        captain: lane_convoy(),
+        captain: captain_convoy(),
     };
     let mut it = flags.iter();
     while let Some(flag) = it.next() {
@@ -2086,13 +2081,12 @@ fn ticket_text(sub: &str, args: &[String]) -> Result<()> {
     if body.is_none() && !has_fields {
         bail!("{usage}");
     }
-    let captain = lane_convoy();
+    let captain = captain_convoy();
     if let Some(body) = body {
         if sub == "edit" && captain.is_some() && why.is_none() {
-            bail!("a captain's or navigator's edit says why it keeps the ticket's behaviour and spirit (--why)");
+            bail!("a captain's edit says why it keeps the ticket's behaviour and spirit (--why)");
         }
-        let navigator = is_navigator();
-        submit(&format!("/ticket-{sub}"), &wire::TicketTextCmd { ticket: key, body, captain, why, case, amendment, navigator })?;
+        submit(&format!("/ticket-{sub}"), &wire::TicketTextCmd { ticket: key, body, captain, why, case, amendment })?;
     }
     if has_fields {
         submit("/ticket-fields", &fields)?;
@@ -2102,23 +2096,17 @@ fn ticket_text(sub: &str, args: &[String]) -> Result<()> {
 
 /// The convoy of the captain running fleetc (`FLEET_CONVOY`, no ticket of its own); `None` otherwise.
 fn captain_convoy() -> Option<String> {
-    (!is_navigator()).then(lane_convoy).flatten()
-}
-
-fn lane_convoy() -> Option<String> {
     own("FLEET_TICKET").is_none().then(|| own("FLEET_CONVOY")).flatten()
 }
 
-fn is_navigator() -> bool {
-    own("FLEET_COG").as_deref() == Some("navigator")
-}
+
 
 /// `fleetc ticket block|unblock <KEY-N> --by <KEY-N>` — add or remove the edge "the first ticket is
 /// blocked by the second"; `relate|unrelate <KEY-N> --to <KEY-N>` — relate the two, or stop.
 fn ticket_link(sub: &str, args: &[String]) -> Result<()> {
     // Dropping a blocker reorders the line: the operator's call, the admiral's, or a captain's
     // within its convoy (fleetd holds it to its convoy), never a builder's.
-    if sub == "unblock" && in_cog() && lane_convoy().is_none() {
+    if sub == "unblock" && in_cog() && captain_convoy().is_none() {
         bail!("a cog doesn't remove a blocker — escalate it for the operator");
     }
     let verb = format!("ticket {sub}");
@@ -2144,11 +2132,11 @@ fn ticket_link(sub: &str, args: &[String]) -> Result<()> {
         _ => bail!("usage: fleetc ticket {sub} <KEY-N> {flag} <KEY-N>"),
     };
     let on = !sub.starts_with("un");
-    let captain = lane_convoy();
+    let captain = captain_convoy();
     if captain.is_some() && link == "blocked-by" && why.as_deref().is_none_or(|w| w.trim().is_empty()) {
-        bail!("a captain's or navigator's edge says why it keeps the path sound (--why)");
+        bail!("a captain's edge says why it keeps the path sound (--why)");
     }
-    submit("/ticket-link", &wire::TicketLinkCmd { ticket, other, link, on, captain, why, navigator: is_navigator() })
+    submit("/ticket-link", &wire::TicketLinkCmd { ticket, other, link, on, captain, why, cog: own("FLEET_COG") })
 }
 
 /// `fleetc ticket sprint <KEY-N>` — move the ticket into the active sprint; `backlog <KEY-N>` — back

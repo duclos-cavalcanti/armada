@@ -755,9 +755,8 @@ fn handle_proposal(request: &str, cmds: &Sender<Command>, accept: bool) -> Strin
     let id = domain::ProposalId(dto.id);
     let lane = match parse_captain(dto.captain) {
         Ok(Some(convoy)) => match dto.why.filter(|w| !w.trim().is_empty()) {
-            Some(why) => Some(crate::scheduler::Lane { convoy, why, by: if dto.navigator { CrewKind::Navigator } else { CrewKind::Captain } }),
-            None if dto.navigator => return http_response("400 Bad Request", "text/plain", "a navigator's settle says why (--why)"),
-            None => Some(crate::scheduler::Lane { convoy, why: String::new(), by: CrewKind::Captain }),
+            Some(why) => Some(crate::scheduler::Lane { convoy, why }),
+            None => Some(crate::scheduler::Lane { convoy, why: String::new() }),
         },
         Ok(None) => None,
         Err(r) => return r,
@@ -844,6 +843,9 @@ fn handle_ticket_link(request: &str, cmds: &Sender<Command>) -> String {
     if ticket == other {
         return http_response("400 Bad Request", "text/plain", "a ticket can't link to itself");
     }
+    if link == domain::TicketLink::BlockedBy && dto.cog.as_deref() == Some(CrewKind::Boatswain.as_str()) {
+        return http_response("403 Forbidden", "text/plain", "a boatswain sets no edge: its convoy's captain charts the order. Name the edge in your done report");
+    }
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     let captain = match dto.captain.as_deref().map(ConvoyKey::parse).transpose() {
         Ok(c) => c,
@@ -851,7 +853,7 @@ fn handle_ticket_link(request: &str, cmds: &Sender<Command>) -> String {
     };
     let lane = match captain {
         Some(convoy) => match dto.why.filter(|w| !w.trim().is_empty()) {
-            Some(why) => Some(crate::scheduler::Lane { convoy, why, by: if dto.navigator { CrewKind::Navigator } else { CrewKind::Captain } }),
+            Some(why) => Some(crate::scheduler::Lane { convoy, why }),
             None => return http_response("400 Bad Request", "text/plain", "an in-convoy edge says why (--why)"),
         },
         None => None,
@@ -986,7 +988,7 @@ fn handle_ticket_edit(request: &str, cmds: &Sender<Command>) -> String {
     };
     let amend = match dto.captain.as_deref().map(ConvoyKey::parse).transpose() {
         Ok(Some(captain)) => match dto.why.filter(|w| !w.trim().is_empty()) {
-            Some(why) => Some(crate::scheduler::Amend { captain, why, case: dto.case.map(domain::CaseId), by: if dto.navigator { CrewKind::Navigator } else { CrewKind::Captain } }),
+            Some(why) => Some(crate::scheduler::Amend { captain, why, case: dto.case.map(domain::CaseId) }),
             None => return http_response("400 Bad Request", "text/plain", "an in-convoy edit says why (--why)"),
         },
         Ok(None) => None,
@@ -1328,6 +1330,25 @@ mod tests {
         let raw = format!("POST /launch HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         let got = read_request(&mut Trickle(std::io::Cursor::new(raw.clone().into_bytes()))).unwrap();
         assert_eq!(got, raw, "the whole body, not the first buffer");
+    }
+
+    #[test]
+    fn a_boatswains_edge_is_refused_before_it_reaches_the_writer_and_a_relation_is_not() {
+        let (cmds, rx) = std::sync::mpsc::channel();
+        let post = |link: &str, cog: Option<&str>| {
+            let dto = wire::TicketLinkCmd { ticket: "PROJ-1".into(), other: "PROJ-2".into(), link: link.into(), on: true, captain: None, why: None, cog: cog.map(Into::into) };
+            let body = serde_json::to_string(&dto).unwrap();
+            handle_ticket_link(&format!("POST /ticket-link HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()), &cmds)
+        };
+        let refused = post("blocked-by", Some("boatswain"));
+        assert!(refused.starts_with("HTTP/1.1 403") && refused.contains("its convoy's captain charts the order"), "{refused}");
+        assert!(rx.try_recv().is_err(), "nothing reached the writer");
+        let writer = std::thread::spawn(move || match rx.recv().unwrap() {
+            Command::LinkTicket { reply, .. } => reply.send(Ok(())).unwrap(),
+            _ => panic!("a link"),
+        });
+        assert!(post("relates", Some("boatswain")).starts_with("HTTP/1.1 200"), "a relation is its own to add");
+        writer.join().unwrap();
     }
 
     #[test]

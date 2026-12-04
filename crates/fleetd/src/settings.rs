@@ -60,8 +60,8 @@ pub fn reconcile_secs(cfg: &Config, l: &impl Ledger) -> u64 {
 pub fn captain_sleep_secs(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, Some("FLEET_CAPTAIN_SLEEP_SECS"), "captain_sleep_secs", cfg.policy.captain_sleep_secs)
 }
-pub fn navigator_sleep_secs(cfg: &Config, l: &impl Ledger) -> u64 {
-    resolve_u64(l, None, "navigator_sleep_secs", cfg.policy.navigator_sleep_secs)
+pub fn chart_sleep_secs(cfg: &Config, l: &impl Ledger) -> u64 {
+    resolve_u64(l, None, "chart_sleep_secs", cfg.policy.chart_sleep_secs)
 }
 pub fn review_settle_secs(cfg: &Config, l: &impl Ledger) -> u64 {
     resolve_u64(l, None, "review_settle_secs", cfg.policy.review_settle_secs)
@@ -155,7 +155,7 @@ pub fn thresholds(cfg: &Config, l: &impl Ledger) -> LivenessThresholds {
 pub fn line_policy(cfg: &Config, l: &impl Ledger) -> LinePolicy {
     LinePolicy {
         captain_sleep_secs: captain_sleep_secs(cfg, l),
-        navigator_sleep_secs: navigator_sleep_secs(cfg, l),
+        chart_sleep_secs: chart_sleep_secs(cfg, l),
         review_settle_secs: review_settle_secs(cfg, l),
         boatswains: boatswains(cfg, l),
         lookouts: lookouts(cfg, l),
@@ -216,7 +216,7 @@ const LEVERS: &[Lever] = &[
     Lever { key: "sync_secs", env: Some("FLEET_SYNC_SECS"), ty: Ty::U64 },
     Lever { key: "reconcile_secs", env: Some("FLEET_RECONCILE_SECS"), ty: Ty::U64 },
     Lever { key: "captain_sleep_secs", env: Some("FLEET_CAPTAIN_SLEEP_SECS"), ty: Ty::U64 },
-    Lever { key: "navigator_sleep_secs", env: None, ty: Ty::U64 },
+    Lever { key: "chart_sleep_secs", env: None, ty: Ty::U64 },
     Lever { key: "boatswains", env: None, ty: Ty::I64 },
     Lever { key: "lookouts", env: None, ty: Ty::I64 },
     Lever { key: "self_lookouts", env: None, ty: Ty::I64 },
@@ -295,7 +295,7 @@ fn value_of(cfg: &Config, l: &impl Ledger, key: &str) -> String {
         "sync_secs" => sync_secs(cfg, l).to_string(),
         "reconcile_secs" => reconcile_secs(cfg, l).to_string(),
         "captain_sleep_secs" => captain_sleep_secs(cfg, l).to_string(),
-        "navigator_sleep_secs" => navigator_sleep_secs(cfg, l).to_string(),
+        "chart_sleep_secs" => chart_sleep_secs(cfg, l).to_string(),
         "boatswains" => boatswains(cfg, l).to_string(),
         "lookouts" => lookouts(cfg, l).to_string(),
         "self_lookouts" => self_lookouts(cfg, l).to_string(),
