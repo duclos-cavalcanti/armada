@@ -13,7 +13,7 @@
 # last line on stderr, in red.
 #
 # The keys are fixed, never "smart": enter switches to the row's tmux session (or fails),
-# m copies the MR's link, t opens the ticket, a convenes an admiral on the row: to rule with you on its
+# m copies the MR's link, t the ticket's, a convenes an admiral on the row: to rule with you on its
 # cog's escalation (the cog escalated), else to investigate the ticket, or to take a look at a convoy.
 #
 # Row-field contract per coordinate (coord + key are stripped, so $1 is the first
@@ -69,17 +69,17 @@ admiral() {
 }
 
 fleet()          { fleetc -C "${FLEET_PROJECT_DIR:?the dashboard sets FLEET_PROJECT_DIR}" "$@"; }
-# A ticket opens where its tracker keeps it: a URL (Jira) or a file (ticket files).
-launch_ticket()  { local where; where="$(fleet ticket "$1" --where)" && open "$where"; }
-# Copy <url> into tmux's paste buffer and the clipboard: `pbcopy` on macOS, else OSC 52 (like `y`).
+# Copy <link> into tmux's paste buffer and the clipboard: `pbcopy` on macOS, else OSC 52 (like `y`).
 copy_link() {
-    [ -n "$1" ] || fail "no MR link on this row"
+    [ -n "$1" ] || fail "no link on this row"
     tmux set-buffer -w -- "$1"
     if command -v pbcopy >/dev/null; then printf %s "$1" | pbcopy; fi
     echo "copied $1"
 }
 # An MR's link is the URL the forge reported for it.
 copy_mr()        { local url; url="$(fleet ship --iid "$1" | jq -r '.ship.url')" && copy_link "$url"; }
+# A ticket's link is where its tracker keeps it: a URL (Jira) or a file (ticket files).
+copy_ticket()    { [ -n "$1" ] || fail "no ticket on this row"; local where; where="$(fleet ticket "$1" --where)" && copy_link "$where"; }
 # The fleetc command line for `fleet "$@"`, shell-quoted — for tmux to run.
 fleet_cmd()      { printf '%q ' fleetc -C "${FLEET_PROJECT_DIR:?}" "$@"; }
 # Read `fleet "$@"`'s output in a tmux popup over the dashboard: a proposal, a verdict.
@@ -99,32 +99,32 @@ main() {
         # ---- Fleet · convoys ----------------------------------------------
         fleet/convoys/enter) launch_tmux "${3:-}" "convoy ${1:-} has no captain" ;;
         fleet/convoys/n) launch_tmux "${4:-}" "convoy ${1:-} has no navigator" ;;
-        fleet/convoys/t) launch_ticket "${1:-}" ;;
+        fleet/convoys/t) copy_ticket "${1:-}" ;;
         fleet/convoys/a) [ -n "${1:-}" ] || fail "no convoy on this row"; convene "$1" "Let's take a look at convoy $1." ;;
 
         # ---- Fleet · navigators ----------------------------------------------------
         fleet/navigators/enter) launch_tmux "${3:-}" "convoy ${1:-} has no navigator at sea: it waits for its convoy to move" ;;
-        fleet/navigators/t) launch_ticket "${1:-}" ;;
+        fleet/navigators/t) copy_ticket "${1:-}" ;;
 
         # ---- Fleet · proposals and held tickets ($1 tells them apart) ------------
         # enter reads a proposal, or switches to an anchored ticket's boatswain; a/d settle a
-        # proposal; t opens an anchored ticket, w weighs it.
+        # proposal; t copies an anchored ticket's link, w weighs it.
         fleet/proposals/enter)
             if [ "${1:-}" = proposal ]; then popup proposal "${2:-}"; else launch_tmux "boatswain-${2:-}" "no boatswain on ${2:-}"; fi ;;
-        fleet/proposals/t) [ "${1:-}" = anchored ] || fail "a proposal isn't a ticket yet: enter reads it"; launch_ticket "${2:-}" ;;
+        fleet/proposals/t) [ "${1:-}" = anchored ] || fail "a proposal isn't a ticket yet: enter reads it"; copy_ticket "${2:-}" ;;
         fleet/proposals/a) [ "${1:-}" = proposal ] || fail "only a proposal is accepted"; settle_proposal accept "${2:-}" ;;
         fleet/proposals/d) [ "${1:-}" = proposal ] || fail "only a proposal is dropped"; settle_proposal drop "${2:-}" ;;
         fleet/proposals/w) [ "${1:-}" = anchored ] || fail "only an anchored ticket is weighed"; confirm_fleet "weigh ${2:-}?" weigh "${2:-}" ;;
 
         # ---- Fleet · dispatched / impl / merge (the line, by phase) --------
-        fleet/dispatched/t) launch_ticket "${1:-}" ;;
+        fleet/dispatched/t) copy_ticket "${1:-}" ;;
         fleet/impl/enter) launch_tmux "${3:-}" "${1:-} has no ${2:-cog} session" ;;
-        fleet/impl/t) launch_ticket "${1:-}" ;;
+        fleet/impl/t) copy_ticket "${1:-}" ;;
         fleet/impl/m) [ -n "${5:-}" ] || fail "${1:-} has no MR yet"; copy_mr "${5}" ;;
         fleet/impl/v) popup inspection "${1:-}" ;;
         fleet/impl/a) admiral "${1:-}" "${4:-}" ;;
         fleet/merge/enter) launch_tmux "${4:-}" "${1:-} has no sailor" ;;
-        fleet/merge/t) launch_ticket "${1:-}" ;;
+        fleet/merge/t) copy_ticket "${1:-}" ;;
         fleet/merge/m) copy_link "${3:-}" ;;
         fleet/merge/v) popup inspection "${1:-}" ;;
         fleet/merge/a) admiral "${1:-}" "${5:-}" ;;

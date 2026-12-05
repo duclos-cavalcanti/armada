@@ -26,15 +26,15 @@ Cycle with `Tab` / `S-Tab`:
     is starred beside the convoy (`#2*`);
   - **Navigators** — each convoy with a goal and its navigator: its state and liveness, its last
     report, when its last pass launched, its path's size, held tickets and open proposals (`enter`
-    switches to it, `t` opens the convoy's epic). Under it, each boatswain grooming one of its
+    switches to it, `t` copies the convoy's epic's link). Under it, each boatswain grooming one of its
     convoy's tickets (`└─ 2.1 PROJ-7`); a boatswain on any other ticket gets its own row below
-    (`enter` switches to one, `t` opens its ticket);
+    (`enter` switches to one, `t` copies its ticket's link);
   - **Dispatch** — the workers' orders (auto-implemented), with their phase (waiting /
     implementation / merge) and what they wait on (anchored ⚓ / blocked ⛔). Turn to the hands'
     orders (operator-driven); then to **Proposals**, what waits on you before it can enter the line
     (`enter` reads one, `a` accepts, `d` drops); then to **Held**, the open convoys' tickets held
     before they were dispatched and who moves each next: its boatswain, the queue, or you (`enter`
-    its boatswain, `t` opens one, `w` weighs it). A held ticket that has an order shows in Dispatch
+    its boatswain, `t` copies one's link, `w` weighs it). A held ticket that has an order shows in Dispatch
     instead, `⚓` in its "Waiting on";
   - **Implementation** — builders at work (workers + hands): state (`⚓` when anchored), the
     admiral's on its escalation (as in Merge), liveness, MR + pipeline. A worker in **review** has put its MR up for a lookout and waits for its review;
@@ -80,7 +80,7 @@ check, with why and its fix. Below, its last 5 changes, newest first. `!` or `Es
 | `y` / `Y` | yank the focused pane (every row, in view or not) / the page as drawn: `pbcopy` on macOS, else OSC 52 to your terminal's clipboard (over ssh too; tmux needs `set-clipboard on`) |
 | `enter` | switch to the row's tmux session (its cog) |
 | `m` | copy the row's MR link |
-| `t` | open the row's ticket |
+| `t` | copy the row's ticket link |
 | `v` | read the verdict on the row's escalation (Implementation, Merge) |
 | `e` | switch to the admiral fleetd convened on the row's confirmed escalation |
 | any other | run `handler.sh <tab/pane> <key> <row fields…>` on the focused row |
