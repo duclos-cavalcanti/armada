@@ -330,7 +330,8 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
                     && c.session.convoy.as_ref() == Some(&convoy.key)
             });
         let finished = ledger.last_captain_finish(&convoy.key)?;
-        let due = has_urgent_work(ledger, convoy, finished.as_deref())?
+        let launched = ledger.last_captain_launch(&convoy.key)?;
+        let due = has_urgent_work(ledger, convoy, launched.as_deref())?
             || (rested(finished.as_deref(), captain_sleep_secs) && has_paced_work(ledger, convoy, &armada, stacks, &held_paths)?);
         if !has_live_captain && due {
             actions.push(Action::LaunchCaptain { convoy: convoy.key.0.clone() });
@@ -832,10 +833,6 @@ fn rested(finished: Option<&str>, sleep_secs: u64) -> bool {
     time::OffsetDateTime::now_utc() - at >= time::Duration::seconds(sleep_secs as i64)
 }
 
-/// A worker or sailor in the convoy raised a case after its last captain finished (`finished`): a
-/// pass is due to inspect it. Keyed on the finish, not on a missing verdict, so a pass that fails to
-/// inspect doesn't relaunch every tick — the escalation waits for the convoy's rest. Keyed on the
-/// case, not the report, so a re-report of the same question (a heal's) wakes no one.
 fn settled_amendments(ledger: &impl Ledger, ticket: &TicketKey) -> Result<usize> {
     Ok(ledger.amendments_from(ticket)?.iter().filter(|a| matches!(a.outcome, Some(AmendmentOutcome::Applied | AmendmentOutcome::Refused))).count())
 }
@@ -855,12 +852,14 @@ fn in_convoy_of(ledger: &impl Ledger, ticket: &TicketKey, convoy: &ConvoyKey) ->
 }
 
 /// A captain's URGENT work — an escalation to inspect, a confirmed case to settle in a delegated
-/// convoy, or an open amendment to answer, each RAISED since the captain's last finish (`finished`).
-/// It never waits on the convoy's rest — a blocked cog can't — but the newness guard keeps it from
-/// relaunching on a case a past captain already had its pass at. Iterates the fleet's few live cogs
-/// + open amendments, not the convoy's tickets.
-fn has_urgent_work(ledger: &impl Ledger, convoy: &domain::Convoy, finished: Option<&str>) -> Result<bool> {
-    let since = finished.and_then(instant);
+/// convoy, or an open amendment to answer, each RAISED since the captain's last LAUNCH (`launched`):
+/// a case raised mid-pass came after that pass read the convoy, so it is still new. It never waits on
+/// the convoy's rest — a blocked cog can't — but the newness guard keeps it from relaunching on a case
+/// a past captain already had its pass at. Keyed on the case, not the report, so a re-report of the
+/// same question (a heal's) wakes no one. Iterates the fleet's few live cogs + open amendments, not
+/// the convoy's tickets.
+fn has_urgent_work(ledger: &impl Ledger, convoy: &domain::Convoy, launched: Option<&str>) -> Result<bool> {
+    let since = launched.and_then(instant);
     let fresh = |at: &str| since.is_none_or(|s| instant(at).is_none_or(|t| t > s));
     for s in SessionRepo::live(ledger)? {
         if !matches!(s.kind, CrewKind::Worker | CrewKind::Sailor) {
@@ -4764,9 +4763,10 @@ mod tests {
         let db = db();
         db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
         convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::InProgress);
-        let finish = |at: &str| {
-            let id = SessionRepo::start(&db, &captain_cog("PROJ-100").session).unwrap().expect("session start");
-            SessionRepo::end(&db, &id, at).unwrap();
+        let pass = |launched: &str, finished: &str| {
+            let captain = Session { created_at: launched.into(), ..captain_cog("PROJ-100").session };
+            let id = SessionRepo::start(&db, &captain).unwrap().expect("session start");
+            SessionRepo::end(&db, &id, finished).unwrap();
         };
         session(&db, CrewKind::Worker, "PROJ-1", false);
         let worker = SessionRepo::live(&db).unwrap().into_iter().find(|s| s.kind == CrewKind::Worker).unwrap();
@@ -4777,7 +4777,7 @@ mod tests {
         };
         let launch = vec![Action::LaunchCaptain { convoy: "PROJ-100".into() }];
         escalate("X?", "2000-01-01T00:00:00Z");
-        finish(&now_rfc3339());
+        pass("2000-01-01T00:01:00Z", &now_rfc3339());
         assert!(plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap().is_empty(), "escalated before the last pass: it rests");
         escalate("relaunched; still X?", &now_rfc3339());
         assert!(plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap().is_empty(), "a re-report of a case awaiting its answer (a restart's) wakes no one");
@@ -4785,6 +4785,25 @@ mod tests {
         ReportRepo::record(&db, &Report { session: worker.id.clone(), state, last_action: None, reported_at: now_rfc3339() }).unwrap();
         escalate("Y?", &now_rfc3339());
         assert_eq!(plan(&db, &[], true, &Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE }).unwrap(), launch, "a new case since: a pass is due");
+    }
+
+    #[test]
+    fn a_case_raised_mid_pass_is_still_new_once_that_pass_finishes() {
+        let db = db();
+        db.open(&ConvoyKey("PROJ-100".into()), None, false, "t1").unwrap();
+        convoy_ticket(&db, "PROJ-1", "PROJ-100", TicketStatus::InQa);
+        let sailor = live_cog(&db, CrewKind::Sailor, "PROJ-1", Liveness::Active);
+        let state = CogState::Sailor(SailorState::Escalated);
+        ReportRepo::record(&db, &Report { session: sailor.session.id.clone(), state, last_action: Some("X?".into()), reported_at: "2000-01-01T00:01:00Z".into() }).unwrap();
+        let captain = Session { created_at: "2000-01-01T00:00:00Z".into(), ..captain_cog("PROJ-100").session };
+        let id = SessionRepo::start(&db, &captain).unwrap().expect("session start");
+        SessionRepo::end(&db, &id, &now_rfc3339()).unwrap();
+        let rest = Levers { policy: LinePolicy { captain_sleep_secs: 900, ..LIVE.policy }, ..LIVE };
+        assert_eq!(
+            plan(&db, &[sailor], true, &rest).unwrap(),
+            vec![Action::LaunchCaptain { convoy: "PROJ-100".into() }],
+            "the pass read the convoy before the case: a new captain inspects it"
+        );
     }
 
     #[test]
