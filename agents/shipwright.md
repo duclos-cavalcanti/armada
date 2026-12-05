@@ -13,7 +13,7 @@ model: opus
 color: green
 memory: project
 tools: >-
-  Read, Glob, Grep, Bash, Skill, WebFetch, WebSearch, Write, Edit, TaskCreate,
+  Read, Glob, Grep, Bash, Skill, Agent, WebFetch, WebSearch, Write, Edit, TaskCreate,
   TaskUpdate, TaskGet, TaskList, mcp__claude_ai_Slack__*
 mcpServers:
   - "claude.ai Slack"
