@@ -48,7 +48,7 @@ Cycle with `Tab` / `S-Tab`:
     (your ruling went to the cog, `fleetc ruling`; it clears when the cog moves on). `v` reads
     the verdict;
   - **Reviews** — every lookout on watch: the MR, what it's on (our ticket in review, or `ally`),
-    its author, the lookout's state; `enter` switches to the lookout, `m` opens the MR;
+    its author, the lookout's state; `enter` switches to the lookout, `m` copies the MR's link;
 - **Log** — fleetd's log (`.fleet/fleetd.log`), newest first, warnings yellow and errors red;
   the title says whether fleetd is up. The footer flags a down fleetd from every tab.
 
@@ -79,7 +79,7 @@ check, with why and its fix. Below, its last 5 changes, newest first. `!` or `Es
 | `u` | hide the anchored convoys (toggle): Convoys drops them, Proposals the ones that would join them, and Dispatch, Workers/Hands, Merge, Reviews, Held and the boatswains drop their tickets; the footer says `[UNDER WAY]` |
 | `y` / `Y` | yank the focused pane (every row, in view or not) / the page as drawn: `pbcopy` on macOS, else OSC 52 to your terminal's clipboard (over ssh too; tmux needs `set-clipboard on`) |
 | `enter` | switch to the row's tmux session (its cog) |
-| `m` | open the row's MR |
+| `m` | copy the row's MR link |
 | `t` | open the row's ticket |
 | `v` | read the verdict on the row's escalation (Implementation, Merge) |
 | `e` | switch to the admiral fleetd convened on the row's confirmed escalation |

@@ -13,7 +13,7 @@
 # last line on stderr, in red.
 #
 # The keys are fixed, never "smart": enter switches to the row's tmux session (or fails),
-# m opens the MR, t opens the ticket, a convenes an admiral on the row: to rule with you on its
+# m copies the MR's link, t opens the ticket, a convenes an admiral on the row: to rule with you on its
 # cog's escalation (the cog escalated), else to investigate the ticket, or to take a look at a convoy.
 #
 # Row-field contract per coordinate (coord + key are stripped, so $1 is the first
@@ -68,12 +68,18 @@ admiral() {
     convene "$1" "$order" "$wt"
 }
 
-launch_browser() { open "$1"; }
 fleet()          { fleetc -C "${FLEET_PROJECT_DIR:?the dashboard sets FLEET_PROJECT_DIR}" "$@"; }
 # A ticket opens where its tracker keeps it: a URL (Jira) or a file (ticket files).
 launch_ticket()  { local where; where="$(fleet ticket "$1" --where)" && open "$where"; }
-# An MR opens at the URL the forge reported for it.
-launch_mr()      { local url; url="$(fleet ship --iid "$1" | jq -r '.ship.url')" && launch_browser "$url"; }
+# Copy <url> into tmux's paste buffer and the clipboard: `pbcopy` on macOS, else OSC 52 (like `y`).
+copy_link() {
+    [ -n "$1" ] || fail "no MR link on this row"
+    tmux set-buffer -w -- "$1"
+    if command -v pbcopy >/dev/null; then printf %s "$1" | pbcopy; fi
+    echo "copied $1"
+}
+# An MR's link is the URL the forge reported for it.
+copy_mr()        { local url; url="$(fleet ship --iid "$1" | jq -r '.ship.url')" && copy_link "$url"; }
 # The fleetc command line for `fleet "$@"`, shell-quoted — for tmux to run.
 fleet_cmd()      { printf '%q ' fleetc -C "${FLEET_PROJECT_DIR:?}" "$@"; }
 # Read `fleet "$@"`'s output in a tmux popup over the dashboard: a proposal, a verdict.
@@ -114,16 +120,16 @@ main() {
         fleet/dispatched/t) launch_ticket "${1:-}" ;;
         fleet/impl/enter) launch_tmux "${3:-}" "${1:-} has no ${2:-cog} session" ;;
         fleet/impl/t) launch_ticket "${1:-}" ;;
-        fleet/impl/m) [ -n "${5:-}" ] || fail "${1:-} has no MR yet"; launch_mr "${5}" ;;
+        fleet/impl/m) [ -n "${5:-}" ] || fail "${1:-} has no MR yet"; copy_mr "${5}" ;;
         fleet/impl/v) popup inspection "${1:-}" ;;
         fleet/impl/a) admiral "${1:-}" "${4:-}" ;;
         fleet/merge/enter) launch_tmux "${4:-}" "${1:-} has no sailor" ;;
         fleet/merge/t) launch_ticket "${1:-}" ;;
-        fleet/merge/m) launch_browser "${3:-}" ;;
+        fleet/merge/m) copy_link "${3:-}" ;;
         fleet/merge/v) popup inspection "${1:-}" ;;
         fleet/merge/a) admiral "${1:-}" "${5:-}" ;;
         fleet/reviews/enter) launch_tmux "${3:-}" "no lookout on !${1:-}" ;;
-        fleet/reviews/m) launch_browser "${2:-}" ;;
+        fleet/reviews/m) copy_link "${2:-}" ;;
 
         # enter / m on a row with no session / MR.
         */enter) fail "no tmux session on this row — t ticket · m MR" ;;
