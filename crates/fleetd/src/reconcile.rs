@@ -122,13 +122,13 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
                 actions.push(Action::Reap { ticket: tkey.0.clone() });
             }
         } else if matches!(snap.state, ShipState::Open | ShipState::Draft) {
-            // LaunchSailor — the cold-loop sweep trigger. Two reasons to launch a sailor on an open
-            // ship with no attendant: (1) it CHANGED since the last sweep (fingerprint ≠ swept), or
-            // (2) it still NEEDS WORK — a conflict / open threads / failed pipeline that no sailor is
-            // on. (2) is the safety net: fingerprint-change alone misses a broken-but-unchanged ship
-            // whose escalated attendant was sunk or crashed. Loop-safe via the live-sailor lock — a
-            // sailor that can't resolve a needy ship escalates and holds the slot, so it never re-
-            // fires (a sailor must escalate, never sleep, on a needy ship — see sailor.md).
+            // LaunchSailor — the cold-loop sweep trigger. Three reasons to launch a sailor on an open
+            // ship with no attendant: (1) it CHANGED since the last sweep's launch (fingerprint ≠
+            // swept), (2) a ruling no cog has heard, or (3) the last sweep never FINISHED — its
+            // sailor crashed, was sunk or never spawned before reporting `sleeping`, so the state it
+            // was launched on is still unswept. A sailor that slept has judged this exact state: an
+            // open thread waiting on a referred amendment, or a red that's its blocker's, brings no
+            // relaunch until something on the ship moves.
             // Gated to ships the fleet DISPATCHED as AUTO work: an order with `auto_impl` (a worker's
             // ship, landed by a cold-loop sailor) + a worktree to sweep in. A manual order (a hand,
             // operator-driven) or an un-dispatched ship gets NO sailor — the fleet doesn't land work
@@ -151,8 +151,12 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
             let ticket = TicketRepo::get(ledger, tkey)?;
             let held = ticket.as_ref().is_some_and(|t| t.held);
             let todo = ticket.as_ref().is_some_and(|t| t.status == Some(TicketStatus::Todo));
-            let live: Vec<CrewKind> =
-                SessionRepo::for_ticket(ledger, tkey)?.into_iter().filter(|s| s.ended_at.is_none()).map(|s| s.kind).collect();
+            let sessions = SessionRepo::for_ticket(ledger, tkey)?;
+            let live: Vec<CrewKind> = sessions.iter().filter(|s| s.ended_at.is_none()).map(|s| s.kind).collect();
+            let unfinished = match sessions.iter().filter(|s| s.kind == CrewKind::Sailor).max_by_key(|s| s.id.0) {
+                Some(last) => !ReportRepo::latest(ledger, &last.id)?.is_some_and(|r| r.state.is_done()),
+                None => false,
+            };
             let live_sailor = live.contains(&CrewKind::Sailor);
             let live_builder = live.iter().any(|k| matches!(k, CrewKind::Worker | CrewKind::Hand));
             let blocked = has_open_blocker(ledger, tkey)?;
@@ -160,7 +164,7 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
             let urgent = conflicted(&snap) || snap.pipeline == Some(PipelineStatus::Failed);
             let settled = urgent || rested(ledger.threads_changed_at(&ship.id)?.as_deref(), review_settle_secs);
             let unheard = ledger.unheard_ruling(tkey)?.is_some();
-            if auto && !held && !todo && !live_sailor && !live_builder && settled && (needs_work(&snap, blocked) || changed || unheard) {
+            if auto && !held && !todo && !live_sailor && !live_builder && settled && (changed || unheard || unfinished) {
                 let rulings = ledger.rulings_since_weigh(tkey)?;
                 actions.push(if rulings >= max_rulings {
                     Action::Capped { ticket: tkey.0.clone(), rulings }
@@ -1612,23 +1616,6 @@ fn stand_down_convoy_cog<H: SessionHost>(ledger: &impl Ledger, host: &H, kind: C
         )?;
     }
     Ok(())
-}
-
-/// Does this ship have open work a sailor must act on THIS sweep? The "needs attention" half of
-/// the LaunchSailor trigger (beside fingerprint-change), so a broken-but-unchanged ship with no
-/// attendant still gets one. The signals are the ones `sailor.md` acts on: a conflict (rechart),
-/// open review threads (parley), or a failed pipeline (repair). A ship gated on an upstream MR
-/// (`merge_request_blocked`) is waiting, not working — it re-engages via a fingerprint change when
-/// the block clears, so exclude it to avoid churning sailors on an unfixable-until-upstream failure.
-/// So is a red pipeline while its ticket has an open blocker (`blocked`): the blocker may be the fix
-/// (a repo-wide red), and its landing re-fires the sweep. Conflicts and threads stay its work.
-/// A clean ship is resting: its first arming sweep is driven by fingerprint-change on handoff, not
-/// here, so `needs_work` stays silent on it (no churn on an armed-and-waiting ship).
-fn needs_work(s: &ShipSnapshot, blocked: bool) -> bool {
-    if s.merge_status.as_deref() == Some("merge_request_blocked") {
-        return false;
-    }
-    conflicted(s) || s.open_threads > 0 || (s.pipeline == Some(PipelineStatus::Failed) && !blocked)
 }
 
 /// The MR conflicts with its target: on a merge, or on a rebase the forge tried and couldn't finish
@@ -3483,53 +3470,41 @@ mod tests {
     }
 
     #[test]
-    fn relaunches_a_sailor_on_a_failing_pipeline_even_when_unchanged() {
-        // The needs-work net: a broken ship (failed pipeline) with no live sailor gets one even
-        // though its fingerprint is UNCHANGED — the case fingerprint-change alone misses (an
-        // escalated attendant was sunk/crashed, orphaning the failing ship).
+    fn a_sweep_that_never_finished_is_relaunched_on_an_unchanged_ship() {
         let db = db();
         ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
         order_wt(&db, "PROJ-1", true, Some("/wt/PROJ-1"));
         ship(&db, 10, "PROJ-1", ShipState::Open);
         swept_with(&db, 10, |s| s.pipeline = Some(PipelineStatus::Failed));
+        session(&db, CrewKind::Sailor, "PROJ-1", true);
         assert_eq!(
             plan(&db, &[], true, &LIVE).unwrap(),
-            vec![Action::LaunchSailor { ticket: "PROJ-1".into() }]
+            vec![Action::LaunchSailor { ticket: "PROJ-1".into() }],
+            "its sailor ended without reporting sleeping: crashed, sunk or never spawned"
         );
     }
 
     #[test]
-    fn relaunches_a_sailor_on_a_rebase_the_forge_could_not_finish() {
-        // GitLab's own rebase failed: no merge conflict, but `merge_status` `conflict`. Only a
-        // local rebase resolves it, so it's work for a sailor even when unchanged since its sweep.
+    fn a_sailor_that_slept_on_an_open_thread_is_not_relaunched_until_the_ship_moves() {
         let db = db();
         ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
         order_wt(&db, "PROJ-1", true, Some("/wt/PROJ-1"));
         ship(&db, 10, "PROJ-1", ShipState::Open);
-        swept_with(&db, 10, |s| s.merge_status = Some("conflict".into()));
-        assert_eq!(plan(&db, &[], true, &LIVE).unwrap(), vec![Action::LaunchSailor { ticket: "PROJ-1".into() }]);
+        swept_with(&db, 10, |s| s.open_threads = 1);
+        let sailor = live_cog(&db, CrewKind::Sailor, "PROJ-1", Liveness::Active);
+        report(&db, &sailor, CogState::Sailor(SailorState::Sleeping));
+        SessionRepo::end(&db, &sailor.session.id, &now_rfc3339()).unwrap();
+        assert!(plan(&db, &[], true, &LIVE).unwrap().is_empty(), "the thread waits on a referred amendment: no sweep every tick");
+        let s = db.armada().unwrap().into_iter().find(|s| s.iid == 10).unwrap();
+        let snap = ShipRepo::snapshot(&db, &s.id).unwrap().unwrap();
+        db.sync_snapshot(&ShipSnapshot { notes: snap.notes + 1, ..snap }).unwrap();
+        assert_eq!(plan(&db, &[], true, &LIVE).unwrap(), vec![Action::LaunchSailor { ticket: "PROJ-1".into() }], "a reply moves it");
     }
 
     #[test]
-    fn no_relaunch_on_a_blocked_ship_with_a_failing_pipeline() {
-        // merge_request_blocked = waiting on an upstream MR, not working — needs_work excludes it
-        // so we don't churn sailors on an unfixable-until-upstream failure; it re-engages via a
-        // fingerprint change when the block clears.
-        let db = db();
-        ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
-        order_wt(&db, "PROJ-1", true, Some("/wt/PROJ-1"));
-        ship(&db, 10, "PROJ-1", ShipState::Open);
-        swept_with(&db, 10, |s| {
-            s.pipeline = Some(PipelineStatus::Failed);
-            s.merge_status = Some("merge_request_blocked".into());
-        });
-        assert!(plan(&db, &[], true, &LIVE).unwrap().is_empty(), "a blocked ship doesn't re-launch while unchanged");
-    }
-
-    #[test]
-    fn a_red_pipeline_waits_on_an_open_blocker_but_threads_dont() {
+    fn a_red_pipeline_waits_on_an_open_blocker_until_it_lands() {
         // The red may be the blocker's to fix (a repo-wide failure): no sailor re-launched on it
-        // while unchanged; the blocker landing re-fires the sweep. Open threads are still its work.
+        // while unchanged; the blocker landing re-fires the sweep.
         let db = db();
         ticket(&db, "PROJ-1", TicketStatus::InProgress, false, vec![]);
         ticket(&db, "PROJ-2", TicketStatus::InQa, false, vec!["PROJ-1"]);
@@ -3546,17 +3521,14 @@ mod tests {
         let launch = vec![Action::LaunchSailor { ticket: "PROJ-2".into() }];
         swept(&|s| s.pipeline = Some(PipelineStatus::Failed));
         assert!(plan(&db, &[], true, &LIVE).unwrap().is_empty(), "red, blocked, unchanged: it waits");
-        swept(&|s| s.open_threads = 1);
-        assert_eq!(plan(&db, &[], true, &LIVE).unwrap(), launch, "a thread to answer is its work, blocked or not");
-        swept(&|s| s.open_threads = 0);
         ticket(&db, "PROJ-1", TicketStatus::Done, false, vec![]);
         assert_eq!(plan(&db, &[], true, &LIVE).unwrap(), launch, "the blocker landed");
     }
 
     #[test]
     fn no_relaunch_on_a_needy_ship_while_a_sailor_is_live() {
-        // Loop-safety: a needy ship with a LIVE sailor (e.g. escalated, holding the slot) doesn't
-        // re-launch — the live-sailor lock is what keeps needs_work from looping.
+        // A needy ship with a LIVE sailor (e.g. escalated, holding the slot) doesn't re-launch: one
+        // sailor per ship, its sweep unfinished but not abandoned.
         let db = db();
         ticket(&db, "PROJ-1", TicketStatus::InQa, false, vec![]);
         order_wt(&db, "PROJ-1", true, Some("/wt/PROJ-1"));

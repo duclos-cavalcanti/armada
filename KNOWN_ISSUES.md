@@ -142,6 +142,19 @@ Accepted edge cases: understood, not fixed, each with its workaround.
   *Fix if it bites:* put `own` (scheduler.rs) in front of each of those verbs, on the ticket acted
   on (not a `--by` / `--to` one), and have sync flag a convoy ticket a teammate takes.
 
+- **A sailor that never finishes its sweep is relaunched every tick.**
+  *Scenario:* reconcile relaunches a sailor on an unchanged MR when the last sweep didn't end in
+  `sleeping` (it crashed, was sunk, or never spawned), so a crash, a sink or a restart doesn't leave
+  the MR unswept. A sailor that dies on every launch (a bad env, a broken worktree, a skill that
+  crashes claude) never reports `sleeping`, so each tick (`reconcile_secs`) launches another, and
+  each pays its spawn and first turns.
+  *Workaround:* the dashboard's Merge pane shows the sailor relaunching on one ticket, and
+  `fleetc -C projects/<p> cost` shows its spend climbing. `fleetc anchor <KEY>` stops the relaunches;
+  fix the cause from the sailor's pane or transcript (`fleetc transcript --cog sailor`), then
+  `fleetc weigh` it.
+  *Fix if it bites:* cap the unfinished sweeps on one fingerprint (e.g. 3) and escalate the ticket
+  past it, as `max_rulings` caps rulings.
+
 - **A worker on trials waits for a pipeline that may never come.**
   *Scenario:* a worker reports `trials` and sleeps until the pipeline on its MR's head ends. Two
   cases never end it: (1) a project with no CI, whose MRs get no pipeline at all; (2) a pipeline
