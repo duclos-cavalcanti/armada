@@ -22,8 +22,8 @@
 //!   ruling, which weighs the ticket (restarting the count) and goes to it.
 //! - lookout:   one cog per ALLIED ship under review (not ours), up to `lookouts` at once. An allied
 //!   open ship whose code changed since its last review (head_sha ≠ reviewed) → launch a lookout on
-//!   it, oldest MR first (fleetd marks it reviewed at dispatch); it reviews its one ship and reports
-//!   `reviewed`, and reconcile stands it down.
+//!   it, the `review_priority` MRs first, then oldest MR first (fleetd marks it reviewed at dispatch);
+//!   it reviews its one ship and reports `reviewed`, and reconcile stands it down.
 //! - captain:   one cold captain per ACTIVE convoy — launched once the convoy has rested
 //!   `captain_sleep_secs` since its last captain finished, stood down when it reports `done`.
 
@@ -382,9 +382,9 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
     // `lookouts` at once, or one of ours a worker put up for review, up to `self_lookouts` (-1 = no
     // cap, 0 = none). STAND DOWN one that reported `reviewed`, died, or whose ship merged or closed —
     // unless the operator anchored it. Then, unless the operator anchored the lookouts, LAUNCH on each
-    // ship with no lookout on it whose head isn't reviewed (head_sha ≠ reviewed), oldest MR first: an
-    // ally's open ship once its head has held still `review_settle_secs`, or ours while its worker is in
-    // `review`. fleetd marks it reviewed at launch.
+    // ship with no lookout on it whose head isn't reviewed (head_sha ≠ reviewed), the `review_priority`
+    // MRs first, in their order, then oldest MR first: an ally's open ship once its head has held still
+    // `review_settle_secs`, or ours while its worker is in `review`. fleetd marks it reviewed at launch.
     // A failed health check holds the launches (the guards a lookout relies on are off); stand-downs go on.
     let (mut seated, mut seated_ours, mut watched) = (0, 0, Vec::new());
     for cog in cogs {
@@ -426,8 +426,10 @@ pub fn plan(ledger: &impl Ledger, cogs: &[Cog], stacks: bool, levers: &Levers) -
                 due_ours.push(key); // a draft: the worker's own MR, put up for review
             }
         }
-        due.sort();
-        due_ours.sort();
+        let first = crate::settings::review_priority(ledger);
+        let rank = |(at, iid): &(Option<time::OffsetDateTime>, i64)| (first.iter().position(|p| p == iid).unwrap_or(first.len()), *at, *iid);
+        due.sort_by_key(rank);
+        due_ours.sort_by_key(rank);
         actions.extend(due.into_iter().take(room(lookouts, seated)).map(|(_, iid)| Action::LaunchLookout { iid }));
         actions.extend(due_ours.into_iter().take(room(self_lookouts, seated_ours)).map(|(_, iid)| Action::LaunchLookout { iid }));
     }
@@ -3740,6 +3742,9 @@ mod tests {
         assert!(launched(&[], 0).is_empty(), "0: none");
         let on_77 = Cog { session: Session { ship: Some(watched), ..lookout_cog().session }, ..lookout_cog() };
         assert_eq!(launched(&[on_77], 2), [79], "a live lookout takes a seat, and keeps its ship");
+        db.setting_set("review_priority", "77,!78").unwrap();
+        assert_eq!(launched(&[], 2), [77, 78], "the review_priority MRs first, in their order");
+        assert_eq!(launched(&[], -1), [77, 78, 79], "then the rest, oldest first");
     }
 
     // ── self-review: a lookout on our own MR ───────────────────────────────────────

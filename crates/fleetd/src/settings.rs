@@ -90,13 +90,28 @@ pub fn path_only(l: &impl Ledger) -> Vec<i64> {
     setting(l, "path_only").and_then(|v| convoy_numbers(&v)).unwrap_or_default()
 }
 
+/// The MRs reviewed first, by iid, in order (`"101,102"`; `""` = none): the lookouts take them
+/// ahead of the oldest-first queue.
+pub fn review_priority(l: &impl Ledger) -> Vec<i64> {
+    setting(l, "review_priority").and_then(|v| mr_iids(&v)).unwrap_or_default()
+}
+
 /// A comma-separated list of convoy numbers (`"2, 4"`, `"#2,#4"`); `""` is the empty list.
 fn convoy_numbers(value: &str) -> Option<Vec<i64>> {
+    numbers(value, '#')
+}
+
+/// A comma-separated list of MR iids (`"101, 102"`, `"!101,!102"`); `""` is the empty list.
+fn mr_iids(value: &str) -> Option<Vec<i64>> {
+    numbers(value, '!')
+}
+
+fn numbers(value: &str, sigil: char) -> Option<Vec<i64>> {
     value
         .split(',')
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .map(|v| v.trim_start_matches('#').parse::<i64>().ok().filter(|n| *n > 0))
+        .map(|v| v.trim_start_matches(sigil).parse::<i64>().ok().filter(|n| *n > 0))
         .collect()
 }
 pub fn review_rounds(cfg: &Config, l: &impl Ledger) -> u64 {
@@ -150,6 +165,7 @@ enum Ty {
     I64,
     Bool,
     Convoys,
+    Mrs,
 }
 
 impl Ty {
@@ -159,6 +175,7 @@ impl Ty {
             Ty::I64 => value.parse::<i64>().is_ok(),
             Ty::Bool => config::parse_bool(value).is_some(),
             Ty::Convoys => convoy_numbers(value).is_some(),
+            Ty::Mrs => mr_iids(value).is_some(),
         }
     }
     fn describe(self) -> &'static str {
@@ -167,6 +184,7 @@ impl Ty {
             Ty::I64 => "an integer",
             Ty::Bool => "a boolean (true/false/1/0/on/off)",
             Ty::Convoys => "convoy numbers, comma-separated (\"2,4\"; \"\" for none)",
+            Ty::Mrs => "MR iids, comma-separated (\"101,102\"; \"\" for none)",
         }
     }
 }
@@ -193,6 +211,7 @@ const LEVERS: &[Lever] = &[
     Lever { key: "sailors", env: None, ty: Ty::I64 },
     Lever { key: "priority", env: None, ty: Ty::Convoys },
     Lever { key: "path_only", env: None, ty: Ty::Convoys },
+    Lever { key: "review_priority", env: None, ty: Ty::Mrs },
     Lever { key: "review_rounds", env: None, ty: Ty::U64 },
     Lever { key: "trial_rounds", env: None, ty: Ty::U64 },
     Lever { key: "review_settle_secs", env: None, ty: Ty::U64 },
@@ -271,6 +290,7 @@ fn value_of(cfg: &Config, l: &impl Ledger, key: &str) -> String {
         "sailors" => sailors(cfg, l).to_string(),
         "priority" => priority(cfg, l).iter().map(i64::to_string).collect::<Vec<_>>().join(","),
         "path_only" => path_only(l).iter().map(i64::to_string).collect::<Vec<_>>().join(","),
+        "review_priority" => review_priority(l).iter().map(i64::to_string).collect::<Vec<_>>().join(","),
         "review_rounds" => review_rounds(cfg, l).to_string(),
         "trial_rounds" => trial_rounds(cfg, l).to_string(),
         "review_settle_secs" => review_settle_secs(cfg, l).to_string(),
@@ -330,6 +350,16 @@ mod tests {
         assert!(validate("bogus", "1").is_err(), "unknown lever rejected");
         assert!(validate("priority", "2, #4").is_ok() && validate("priority", "").is_ok());
         assert!(validate("priority", "2,x").is_err() && validate("priority", "0").is_err(), "convoy numbers only");
+    }
+
+    #[test]
+    fn review_priority_resolves_as_an_mr_list() {
+        let l = SqliteLedger::in_memory().unwrap();
+        assert!(review_priority(&l).is_empty(), "none by default");
+        assert!(validate("review_priority", "101, !102").is_ok() && validate("review_priority", "").is_ok());
+        assert!(validate("review_priority", "101,x").is_err() && validate("review_priority", "0").is_err(), "MR iids only");
+        l.setting_set("review_priority", "!101,102").unwrap();
+        assert_eq!(review_priority(&l), [101, 102]);
     }
 
     #[test]
