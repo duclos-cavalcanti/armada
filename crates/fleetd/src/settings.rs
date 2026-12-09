@@ -96,6 +96,19 @@ pub fn review_priority(l: &impl Ledger) -> Vec<i64> {
     setting(l, "review_priority").and_then(|v| mr_iids(&v)).unwrap_or_default()
 }
 
+/// Drop an MR that merged or closed from `review_priority`: no lookout reviews it again. A no-op
+/// when it isn't listed, so the operator's list changes only by what left the forge.
+pub fn drop_from_review_priority(l: &impl Ledger, iid: i64) -> anyhow::Result<()> {
+    let listed = review_priority(l);
+    if !listed.contains(&iid) {
+        return Ok(());
+    }
+    let kept: Vec<String> = listed.iter().filter(|&&p| p != iid).map(i64::to_string).collect();
+    l.setting_set("review_priority", &kept.join(","))?;
+    tracing::info!("review_priority: !{iid} left the forge's open list, dropped");
+    Ok(())
+}
+
 /// A comma-separated list of convoy numbers (`"2, 4"`, `"#2,#4"`); `""` is the empty list.
 fn convoy_numbers(value: &str) -> Option<Vec<i64>> {
     numbers(value, '#')
@@ -360,6 +373,18 @@ mod tests {
         assert!(validate("review_priority", "101,x").is_err() && validate("review_priority", "0").is_err(), "MR iids only");
         l.setting_set("review_priority", "!101,102").unwrap();
         assert_eq!(review_priority(&l), [101, 102]);
+    }
+
+    #[test]
+    fn a_departed_mr_drops_out_of_review_priority_and_the_rest_keep_their_order() {
+        let l = SqliteLedger::in_memory().unwrap();
+        drop_from_review_priority(&l, 7).unwrap();
+        assert_eq!(setting(&l, "review_priority"), None, "nothing set: nothing written");
+        l.setting_set("review_priority", "3,1,2").unwrap();
+        drop_from_review_priority(&l, 9).unwrap();
+        assert_eq!(review_priority(&l), [3, 1, 2], "not listed: untouched");
+        drop_from_review_priority(&l, 1).unwrap();
+        assert_eq!(review_priority(&l), [3, 2]);
     }
 
     #[test]

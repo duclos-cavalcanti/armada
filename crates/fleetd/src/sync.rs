@@ -158,12 +158,13 @@ pub fn record_ship(ledger: &impl Ledger, fs: domain::ForgeShip, now: &str) -> Re
     Ok(id)
 }
 
-/// Ships that left the forge's open list merged or closed — the list never says which. An ally's
-/// just ends. Ours is re-read once for its final state, then ends — unless it merged and its ticket
-/// still has an order or a live cog: reconcile reaps that one (Jira → Done, cleanup) and ends it.
-/// Best-effort per ship: a failed read is retried next sync.
+/// Ships that left the forge's open list merged or closed — the list never says which. Either way
+/// it leaves `review_priority`. An ally's just ends. Ours is re-read once for its final state, then
+/// ends — unless it merged and its ticket still has an order or a live cog: reconcile reaps that one
+/// (Jira → Done, cleanup) and ends it. Best-effort per ship: a failed read is retried next sync.
 fn retire_departed(ledger: &impl Ledger, forge: &dyn Forge, open: &std::collections::HashSet<i64>, now: &str) -> Result<()> {
     for ship in ledger.armada()?.into_iter().filter(|s| !open.contains(&s.iid)) {
+        crate::settings::drop_from_review_priority(ledger, ship.iid)?;
         let Some(ticket) = &ship.ticket else {
             ShipRepo::retire(ledger, &ship.id, now)?;
             continue;
@@ -571,7 +572,9 @@ mod tests {
         closed.state = ShipState::Closed;
         let mut merged = fs(2, Some("PROJ-2"));
         merged.state = ShipState::Merged;
+        db.setting_set("review_priority", "3,9,1").unwrap();
         sync_armada(&db, &FakeForge(vec![], vec![closed, merged], false), "later").unwrap();
+        assert_eq!(crate::settings::review_priority(&db), [9], "every MR that left the open list leaves the queue");
 
         let open: Vec<i64> = db.armada().unwrap().iter().map(|s| s.iid).collect();
         assert_eq!(open, vec![2], "the closed one and the ally end; the merge waits for its reap");
