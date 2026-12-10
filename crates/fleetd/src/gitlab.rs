@@ -615,7 +615,7 @@ fn is_armed(mr: &serde_json::Value) -> bool {
 const MR_FIELDS: &str = "iid title webUrl sourceBranch targetBranch state draft author { username } diffHeadSha \
     conflicts detailedMergeStatus mergeError autoMergeEnabled mergeTrainCar { id } approvalsRequired approvalsLeft \
     resolvableDiscussionsCount resolvedDiscussionsCount userNotesCount headPipeline { status } \
-    blockingMergeRequests { visibleMergeRequests { iid state } }";
+    blockingMergeRequests { visibleMergeRequests { iid state } } notes(last: 5) { nodes { system body } }";
 
 /// One GraphQL MR node (`MR_FIELDS`) → a ship. GraphQL's enums are upper-case (`OPENED`,
 /// `CI_MUST_PASS`, `SUCCESS`); the fleet keeps REST's lower-case vocabulary.
@@ -694,16 +694,29 @@ fn gql_to_ship(m: &serde_json::Value, prefix: &str) -> Option<ForgeShip> {
     })
 }
 
-/// The MR's merge readiness, in REST's vocabulary. GitLab still calls an MR `mergeable` after its
-/// own rebase of it failed (no merge conflict, but a commit that won't replay): that one reads
-/// `conflict`, since only a local rebase resolves it. A push clears GitLab's error.
+/// The MR's merge readiness, in REST's vocabulary. GitLab still calls an MR `mergeable` after a
+/// rebase of it failed (no merge conflict, but a commit that won't replay), its own or the merge
+/// train's: that one reads `conflict`, since only a local rebase resolves it. GitLab's own leaves
+/// `mergeError`; the train's leaves only a system note, its newest until a push adds one.
 fn merge_status(m: &serde_json::Value) -> Option<String> {
     let armed = m.get("autoMergeEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
     let rebase_failed = m.get("mergeError").and_then(|e| e.as_str()).is_some_and(|e| e.starts_with("Rebase failed"));
-    if rebase_failed && !armed {
+    if (rebase_failed || train_rebase_failed(m)) && !armed {
         return Some("conflict".into());
     }
     m.get("detailedMergeStatus").and_then(|v| v.as_str()).map(str::to_lowercase)
+}
+
+/// The MR's newest system note says the merge train dropped it for a rebase it couldn't do.
+fn train_rebase_failed(m: &serde_json::Value) -> bool {
+    let notes = m.pointer("/notes/nodes").and_then(|n| n.as_array());
+    notes
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|n| n.get("system").and_then(|s| s.as_bool()).unwrap_or(false))
+        .and_then(|n| n.get("body")?.as_str())
+        .is_some_and(|b| b.starts_with("removed this merge request from the merge train") && b.contains("failed to rebase"))
 }
 
 /// The downstream pipelines of a pipeline's failed bridge (trigger) jobs.
@@ -856,6 +869,21 @@ mod tests {
         assert_eq!(status(failed).as_deref(), Some("conflict"), "only a local rebase resolves it");
         assert_eq!(status(r#"{"detailedMergeStatus":"MERGEABLE","autoMergeEnabled":false,"mergeError":null}"#).as_deref(), Some("mergeable"), "behind but never failed: the train rebases it");
         assert_eq!(status(r#"{"detailedMergeStatus":"MERGEABLE","autoMergeEnabled":true,"mergeError":"Rebase failed: x"}"#).as_deref(), Some("mergeable"), "armed again since");
+    }
+
+    #[test]
+    fn a_rebase_the_merge_train_could_not_do_reads_as_a_conflict() {
+        let status = |notes: &str| merge_status(&serde_json::from_str(&format!(
+            r#"{{"detailedMergeStatus":"MERGEABLE","autoMergeEnabled":false,"mergeError":null,"notes":{{"nodes":[{notes}]}}}}"#
+        )).unwrap());
+        let added = r#"{"system":true,"body":"added this merge request to the merge train at position 3"}"#;
+        let dropped = r#"{"system":true,"body":"removed this merge request from the merge train because the merge train pipeline could not be prepared: failed to rebase 2c543b0"}"#;
+        let pushed = r#"{"system":true,"body":"added 8 commits"}"#;
+        let reply = r#"{"system":false,"body":"looks good"}"#;
+        assert_eq!(status(&format!("{added},{dropped}")).as_deref(), Some("conflict"), "dropped by the train: only a local rebase helps");
+        assert_eq!(status(&format!("{added},{dropped},{reply}")).as_deref(), Some("conflict"), "a comment since changes nothing");
+        assert_eq!(status(&format!("{dropped},{pushed}")).as_deref(), Some("mergeable"), "a push since: the train tries again");
+        assert_eq!(status(added).as_deref(), Some("mergeable"), "on the train");
     }
 
     #[test]
