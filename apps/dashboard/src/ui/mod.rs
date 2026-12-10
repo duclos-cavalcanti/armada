@@ -402,6 +402,7 @@ fn landing_row(r: &LandingRow, up: bool, convoy: (String, usize, Style), held: b
         Some(s) => s.merge_status.clone().unwrap_or_else(|| "—".into()),
         None => "—".into(),
     };
+    let merge_style = if merge_status == "conflict" { red() } else { Style::default() };
     cells(vec![
         ticket_cell(r.ship.ticket.as_ref(), snap, moored),
         convoy,
@@ -414,7 +415,7 @@ fn landing_row(r: &LandingRow, up: bool, convoy: (String, usize, Style), held: b
         (threads, 6, threads_style),
         (blocked, 14, blocked_style),
         (fmt_age(age), 6, dim()),
-        (merge_status, 0, Style::default()),
+        (merge_status, 0, merge_style),
     ])
 }
 
@@ -873,6 +874,9 @@ fn green() -> Style {
 }
 fn yellow() -> Style {
     Style::default().fg(Color::Yellow)
+}
+fn red() -> Style {
+    Style::default().fg(Color::Red)
 }
 
 fn border_style(focused: bool) -> Style {
