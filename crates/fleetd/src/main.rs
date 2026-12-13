@@ -214,7 +214,7 @@ fn run_daemon(project: &project::Project) -> Result<()> {
 }
 
 fn boot(project: &project::Project, cfg: config::Config) -> Result<()> {
-    let (host, forge, tracker) = (TmuxHost::new(), forge(&cfg), tracker(&cfg));
+    let (host, forge, tracker) = (TmuxHost::with_scratch(project.scratch()), forge(&cfg), tracker(&cfg));
     tracing::info!("preflight · {}", project.root.display());
     preflight::log(&checks(project, &cfg, forge.as_ref(), tracker.as_ref(), &host))?;
     let ledger = SqliteLedger::open(&project.ledger())?;

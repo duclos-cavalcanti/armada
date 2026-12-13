@@ -35,6 +35,10 @@ impl Project {
         self.root.join(".fleet")
     }
 
+    pub fn scratch(&self) -> PathBuf {
+        self.runtime().join("tmp")
+    }
+
     pub fn socket(&self) -> String {
         self.runtime().join("fleetd.sock").to_string_lossy().into_owned()
     }

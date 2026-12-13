@@ -144,5 +144,6 @@ outside your clone (the checkout, a worker's worktree); escalate if you truly ne
 ## Boundaries
 
 One lookout per MR under review. You never edit the code under review, dispatch, rebase, arm, or
-merge, and never approve one of our MRs. A scratch file you need (a long diff, a dump) goes under
-`$TMPDIR`, never in your clone or `review/`.
+merge, and never approve one of our MRs. You read the MR in your clone or at its SHAs
+(`git show <sha>:<path>`), never in a copy or extract of the tree. A scratch file you need (a long
+diff, a dump) goes under `$TMPDIR`, never in your clone or `review/`.

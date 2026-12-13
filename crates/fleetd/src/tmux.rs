@@ -13,12 +13,27 @@ use std::process::{Command, Output};
 /// per-cog OpenTelemetry *attribution* at spawn. The static OTEL env (enable + endpoint + interval)
 /// lives in `~/.claude/settings.json` `env`, so it covers EVERY claude session (fleet + one-off);
 /// only the attribution — which a static settings map can't vary per session — is injected here.
-/// Liveness/kill/send also shell to tmux.
-pub struct TmuxHost;
+/// Each cog's `TMPDIR` is the project's `scratch` folder, beside the ledger, so its scratch and
+/// Claude Code's own stay off a host's system temp dir. Liveness/kill/send also shell to tmux.
+pub struct TmuxHost {
+    scratch: Option<std::path::PathBuf>,
+}
 
 impl TmuxHost {
     pub fn new() -> Self {
-        TmuxHost
+        TmuxHost { scratch: None }
+    }
+
+    pub fn with_scratch(scratch: std::path::PathBuf) -> Self {
+        TmuxHost { scratch: Some(scratch) }
+    }
+}
+
+impl TmuxHost {
+    fn session_env(&self, name: &str) -> Vec<(&'static str, String)> {
+        let mut env = otel_attribution(name);
+        env.extend(self.scratch.as_ref().map(|s| ("TMPDIR", s.display().to_string())));
+        env
     }
 }
 
@@ -70,7 +85,10 @@ impl SessionHost for TmuxHost {
         tmux.args(["new-session", "-d", "-s", name, "-n", "main"]);
         // Per-cog OpenTelemetry attribution (tmux 3.0+ `-e`) — tags the cog's emissions by role
         // + ticket. Inert when telemetry is off; the enable/endpoint come from settings.json.
-        for (k, v) in otel_attribution(name) {
+        if let Some(scratch) = &self.scratch {
+            std::fs::create_dir_all(scratch)?;
+        }
+        for (k, v) in self.session_env(name) {
             tmux.arg("-e").arg(format!("{k}={v}"));
         }
         tmux.arg("-c").arg(cwd).arg(cmd);
@@ -138,6 +156,14 @@ impl SessionHost for TmuxHost {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_cog_gets_the_projects_scratch_as_its_tmpdir() {
+        let env: HashMap<_, _> = TmuxHost::with_scratch("/p/.fleet/tmp".into()).session_env("worker-PROJ-1").into_iter().collect();
+        assert_eq!(env["TMPDIR"], "/p/.fleet/tmp");
+        assert_eq!(env["OTEL_SERVICE_NAME"], "fleet-worker", "beside its attribution");
+        assert!(!TmuxHost::new().session_env("worker-PROJ-1").iter().any(|(k, _)| *k == "TMPDIR"), "no scratch: the host's own");
+    }
 
     #[test]
     fn attribution_tags_role_and_ticket_from_the_session_name() {
