@@ -20,8 +20,8 @@ Forward backlog: [`TODO.md`](TODO.md).
 
 ### 1. Dependencies
 
-Homebrew is the install path for every prerequisite; the `Brewfile` is the
-canonical list. The installer gates on it.
+On macOS, the `Brewfile` installs every prerequisite. `install.sh` checks the ones the fleet
+runs on (stow, tmux, jq, git, sqlite3, claude, cargo) are on PATH, however they got there.
 
 ```bash
 # 1. Install Homebrew (skip if present): https://brew.sh/
@@ -30,8 +30,8 @@ brew bundle --file=./Brewfile
 
 # 3. Set up a project — a folder projects/<name>/ holding its fleet.toml (forge, tracker,
 #    cadences) and its checkout. `/fleet-new-project` (in Claude, from the repo root) asks
-#    what it needs, writes the folder, and runs preflight; the tracked showcase
-#    projects/armada-test/ is the worked example of every field.
+#    what it needs, writes the folder, and runs preflight; the generated fleet.toml carries a
+#    worked comment on every field.
 
 # 4. Third-party backends live in third-party/
 #    Keep current: re-clone, or `git -C third-party/<repo> pull`.
@@ -48,7 +48,7 @@ Integrations are chosen in `fleet.toml` (`[forge]`, `[tracker]`); initialize eac
 ### 2. Install
 
 ```bash
-make install      # gate on the Brewfile, copy the agents + skills, stow the Claude config, put fleetc on PATH
+make install      # check the prerequisites, copy the agents + skills, stow the Claude config, put fleetc on PATH
 make uninstall    # reverse it (assumes the fleet is stopped)
 ```
 
@@ -57,28 +57,10 @@ fleet only when you run it again: it's the deploy. fleetd's health check warns w
 differs from the repo. The loose Claude config is linked with
 [stow](https://www.gnu.org/software/stow/).
 
-Per-deployment harness settings (auto-mode trust, permissions for *your* work or
-personal systems) live in a gitignored profile, applied onto `.claude/settings.json`:
-
-```bash
-harness/apply.sh harness/profiles/<name>.json   # rebuild = committed base + profile
-```
-
-The applied file is what `make install` stows into `~/.claude`. The committed base
-stays frozen: `apply.sh` marks the file `skip-worktree`, so git ignores the applied
-copy. To un-apply (or to edit the base itself), clear the flag first:
-
-```bash
-git update-index --no-skip-worktree .claude/settings.json
-git checkout .claude/settings.json
-```
-
-Each project's checkout carries the kit's ref guard, linked into its `.git/hooks` (every
-worktree of the checkout runs it). fleetd refuses to start without it:
-
-```bash
-FLEET_PROJECT=<name> ./install.sh --hooks   # link hooks/git-hook-* into the project's checkout
-```
+Your deployment's own settings (auto-mode trust, permissions for *your* work or personal
+systems) go in `harness/profile.json`, gitignored; start from `harness/profile.example.json`.
+`make install` writes `~/.claude/settings.json` as `.claude/settings.json` with the profile merged
+over it: objects merge deeply, arrays concatenate.
 
 ### 3. Run
 
@@ -137,12 +119,12 @@ For Claude to render them, and to draw in your Excalidraw+ workspace:
 ```bash
 npm install -g @excalidraw/cli               # (needs Node) `excalidraw render` a scene (or a Mermaid diagram) to PNG/SVG
 export EXCALIDRAW_API_KEY=<key>              # Excalidraw+ → Account settings → MCP/API key (the CLI reads it too)
-claude --mcp-config harness/mcp.json         # a session with the Excalidraw+ MCP, from the repo root
+harness/claude.sh [--bedrock]                # a root session with the Excalidraw+ MCP; --bedrock: on Amazon Bedrock, through your AWS_PROFILE
 ```
 
-`harness/mcp.json` loads only into a session started with the flag, never a cog. Not a `.mcp.json`:
-Claude Code reads one from every parent folder, so each cog under `projects/` would open on its
-approval prompt.
+Without the variable, `harness/claude.sh` reads the key from the macOS Keychain
+(`security add-generic-password -a "$USER" -s EXCALIDRAW_API_KEY -w`); with neither, the session
+runs without the server. It loads into that session only, never a cog's.
 
 ---
 
@@ -153,24 +135,22 @@ armada/
 ├── crates/      the fleet — domain, ledger, wire, fleetd (daemon), fleetc (client)
 ├── apps/        the dashboard, a standalone TUI
 ├── agents/      the cogs + standing collaborators, copied to ~/.claude/agents/ by make install
-├── skills/      the kit's skills, copied to ~/.claude/skills/ by make install
-├── local/       your own skills (local/skills/<name>/), copied alike but never committed
-├── .claude/     Claude config (settings, CLAUDE.md, scripts), stowed to ~/.claude/
-├── harness/     apply.sh + gitignored per-deployment settings profiles + mcp.json (MCP servers a
-│                root session adds with `--mcp-config`)
-├── hooks/       the guards: git's ref guard (linked into each checkout by `install.sh --hooks`)
-│                and the lookouts' command guard (attached to each lookout by fleetd)
+├── skills/      the kit's skills, copied to ~/.claude/skills/ by make install; your own in
+│                skills/local/<name>/, copied alike
+├── .claude/     Claude config (CLAUDE.md, scripts), stowed to ~/.claude/; settings.json written there
+├── harness/     claude.sh (a root session, with the Excalidraw+ MCP) + your profile.json (the
+│                settings merged over .claude/settings.json)
 ├── demos/       one folder per project (fleet/ is the factory's own), each with scenes/: its
 │                Excalidraw drawings, the live copies in Excalidraw+
-├── Brewfile     dependency manifest
-├── install.sh   install / --uninstall (gates on Brewfile, copies the kit, stows the config, installs fleetc) / --hooks
+├── Brewfile     the prerequisites, for macOS (brew bundle)
+├── install.sh   install / --uninstall (checks the prerequisites, copies the kit, stows the config, installs fleetc)
 ├── fleet.sh     start, stop and watch a project's fleet (`make` wraps it)
 ├── Makefile     one-word wrappers (run `make` for the cheat sheet)
 ├── TODO.md      the forward backlog
 ├── KNOWN_ISSUES.md  accepted edge cases + workarounds
 ├── projects/    one folder per project: fleet.toml + .fleet/ state + checkout + impl/ (the ticket
-│                worktrees) + review/ (the lookouts' review worktrees)
-│                (gitignored, except the armada-test showcase's config + tickets)
+│                worktrees) + review/ (the lookouts' review clones)
+│                (gitignored, except each project's own .gitignore re-includes, e.g. its fleet.toml)
 └── reports/     the skills' reports, one folder per project (convoy progress, fleet spend):
                  gitignored; each a self-contained HTML page
 ```
